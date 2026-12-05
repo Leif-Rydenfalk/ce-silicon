@@ -82,3 +82,33 @@ python3 -m http.server 8765 --directory visualizer
 ```
 
 See [docs/IDEAS-AND-ROADMAP.md](docs/IDEAS-AND-ROADMAP.md) for the complete 7-Layer Sign-Off Pyramid, Self-Assessing BIST & Core Harvesting architecture, Retargetable Compiler roadmap, and industrial extrapolation notes.
+
+---
+
+## Intel / AMD Cache, 3D V-Cache, BPU, TLB & NoC Slowdown Ablation (`ops-1`, TSMC N3E)
+
+| Variant (Real NMOS/PMOS Transistors) | MOSFETs | Tiers | Depth | TT MHz | SS Sign-Off MHz | Slowdown vs Bare | Compile ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1. Bare 8-bit Compute Core (`Alu8 + RegFile4x8`) | 4,554 | 1 | 51 | 3,725.6 | 2,691.3 | +0.0% | 2.08 ms |
+| 2. `+ L1 Direct-Mapped Cache (4×8)` | 7,368 | 1 | 53 | 3,573.6 | 2,572.6 | +4.4% | 3.23 ms |
+| 3. `+ L1 2-Way Set-Assoc Cache + LRU` | 7,466 | 1 | 53 | 3,573.6 | 2,572.2 | +4.4% | 3.21 ms |
+| 4. `+ L1 (2-Way) + L2 Unified Cache (8×8)` | 12,654 | 1 | 53 | 3,532.7 | 2,529.0 | +6.0% | 5.44 ms |
+| 5. `+ L1 + L2 + L3 Planar Cache (16×8)` | 22,274 | 1 | 53 | 3,532.0 | 2,495.5 | +7.3% | 9.71 ms |
+| 6. `+ L1 + L2 + L3 3D V-Cache (2-Tier SoIC-X)` | 22,274 | 2 | 53 | 3,530.1 | 2,450.0 | +9.0% (`-50%` area) | 9.57 ms |
+| 7. **Full `MiniIntelCore` (+ BPU + TLB + 2×SIMD + RingNoC + DMA)** | **28,672** | **2** | **59** | **3,147.5** | **2,158.2** | **+19.8%** | **12.25 ms** |
+
+- **NoC Comparison**: `RingNoC4` (`1,384 T` raw, `10.2 µm` avg wire, `28.37 GHz` SS, `1.35 ms` compile) vs `MeshNoC2x2` (`2,712 T` raw, `14.0 µm` avg wire, `27.71 GHz` SS, `2.06 ms` compile).
+
+## NVIDIA GPU SM & 4 → 8 → 16 → 64-Bit Scaling + Compile-Time Telemetry (`ops-1`, Release)
+
+| Design | Bits | MOSFETs | Compiled Ops | Depth | Build ms | Compile ms | TT MHz | SS Sign-Off MHz | Verified Highlights |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `AddSub<4/8/16>` | 4→16 | 182→710 | 33→129 | 16→44 | 0.02→0.04 | 0.09→0.28 | 11.6→4.3 GHz | 8.4→3.2 GHz | Linear `O(W)` scaling |
+| `ArrayMultiplierLow<4/8/16>` | 4→16 | 192→3,996 | 41→737 | 14→74 | 0.02→0.19 | 0.07→1.60 | 13.2→2.6 GHz | 9.6→1.9 GHz | Exact quadratic `O(W²)` |
+| `SiCore-8` | 8 | 19,600 | 3,920 | 56 | 1.15 | 7.12 | 3,298 | 2,363 | 32B RAM, Fib/Fact/Collatz |
+| `SiCore-16` | 16 | 20,124 | 3,937 | 95 | 1.02 | 7.92 | 1,983 | 1,416 | `F(24)=46,368`, `8!=40,320` |
+| **`MiniNvidiaSm`** | 8 | **23,390** | — | 43 | — | **9.12** | **4,201** | **3,015** | 4× CUDA + 2×2 Tensor (**60.3 GOPS**, **9,582 GOPS/W**) |
+| **`SiCore-64` (Kogge-Stone CPU)** | **64** | **61,800** | **13,386** | **63** | **3.89** | **23.42** | **2,978** | **2,045** | `F(60)=1,548,008,755,920`, `1<<60`, L1+TLB+FP8 |
+| **`MiniGpu-64` (2×64b SIMT)** | **64** | **60,486** | **14,421** | **55** | **2.89** | **21.12** | **3,486** | **2,355** | 64-bit masked SIMT divergence + FP8 Tensor |
+
+See [docs/FEATURE-GAP-MATRIX.md](docs/FEATURE-GAP-MATRIX.md) for the full 1:1 feature matrix vs Intel, AMD, Apple, NVIDIA, and Cerebras.
