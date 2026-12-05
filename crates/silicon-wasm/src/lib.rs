@@ -5,7 +5,8 @@
 
 use silicon_core::prelude::*;
 use silicon_cpu::{
-    program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniTpu3D, SiCore8, WavePipeChip,
+    program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
+    MiniTpu3D, SiCore64, SiCore8, WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
@@ -20,6 +21,10 @@ enum ActiveChip {
     Wave(WavePipeChip),
     Center(CenterMemChip),
     Cpu(SiCore8, Vec<u16>),
+    IntelVCache(MiniIntelCore),
+    NvidiaSm(MiniNvidiaSm),
+    Cpu64(SiCore64),
+    Gpu64(MiniGpu64),
 }
 
 struct SignOffWasmApp {
@@ -67,7 +72,11 @@ impl SignOffWasmApp {
             1 => ActiveChip::Tpu(MiniTpu3D::build()),
             2 => ActiveChip::Wave(WavePipeChip::build()),
             3 => ActiveChip::Center(CenterMemChip::build()),
-            _ => ActiveChip::Cpu(SiCore8::build(), program_fibonacci()),
+            4 => ActiveChip::Cpu(SiCore8::build(), program_fibonacci()),
+            5 => ActiveChip::IntelVCache(MiniIntelCore::build()),
+            6 => ActiveChip::NvidiaSm(MiniNvidiaSm::build()),
+            7 => ActiveChip::Cpu64(SiCore64::build()),
+            _ => ActiveChip::Gpu64(MiniGpu64::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -76,6 +85,10 @@ impl SignOffWasmApp {
             ActiveChip::Wave(w) => (&w.circuit, w.topology3d(foundry, routing_scale), 16.0),
             ActiveChip::Center(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 0.0),
             ActiveChip::Cpu(c, _) => (&c.circuit, c.topology3d(foundry, routing_scale), 0.0),
+            ActiveChip::IntelVCache(i) => (&i.circuit, i.topology3d_vcache(foundry, routing_scale), 0.0),
+            ActiveChip::NvidiaSm(n) => (&n.circuit, n.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::Cpu64(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 0.0),
+            ActiveChip::Gpu64(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -134,6 +147,10 @@ impl SignOffWasmApp {
             ActiveChip::Wave(w) => &w.circuit,
             ActiveChip::Center(c) => &c.circuit,
             ActiveChip::Cpu(c, _) => &c.circuit,
+            ActiveChip::IntelVCache(i) => &i.circuit,
+            ActiveChip::NvidiaSm(n) => &n.circuit,
+            ActiveChip::Cpu64(c) => &c.circuit,
+            ActiveChip::Gpu64(g) => &g.circuit,
         }
     }
 
@@ -169,6 +186,49 @@ impl SignOffWasmApp {
                     }
                     c.step_fast_instrumented(&mut self.sim, rom, 0);
                 }
+                ActiveChip::IntelVCache(i) => {
+                    self.sim.set_bus(i.simd_a0, s as u64);
+                    self.sim.set_bus(i.simd_b0, s.wrapping_mul(3) as u64);
+                    self.sim.set_bus(i.simd_a1, (s ^ 0x55) as u64);
+                    self.sim.set_bus(i.simd_b1, (s.wrapping_add(11)) as u64);
+                    self.sim.set_bus(i.alu_op, (s & 7) as u64);
+                    self.sim.set_bus(i.mem_addr, (s & 63) as u64);
+                    self.sim.set_bus(i.cache_wdata, s as u64);
+                    self.sim.set_input(i.l1_we, (s & 1) != 0);
+                    self.sim.set_input(i.l2_we, (s & 3) == 0);
+                    self.sim.set_input(i.l3_we, (s & 7) == 0);
+                    self.sim.set_input(i.bpu_update_en, true);
+                    self.sim.set_input(i.bpu_actual_taken, (s & 2) != 0);
+                    self.sim.set_bus(i.noc_inject_en, 0b0101);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(i.clk);
+                }
+                ActiveChip::NvidiaSm(n) => {
+                    let _ = n.step_warp(
+                        &mut self.sim,
+                        silicon_cpu::SM_OP_ADD,
+                        0b1111,
+                        [s, s.wrapping_add(1), s.wrapping_add(2), s.wrapping_add(3)],
+                        true,
+                        true,
+                    );
+                }
+                ActiveChip::Cpu64(c) => {
+                    self.sim.set_bus(c.instr, silicon_cpu::enc64(silicon_cpu::Op64::Add, 0, 1, 0) as u64);
+                    self.sim.set_bus(c.fp8_a, 0x3C);
+                    self.sim.set_bus(c.fp8_b, 0x40);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(c.clk);
+                }
+                ActiveChip::Gpu64(g) => {
+                    self.sim.set_bus(g.op, (s & 7) as u64);
+                    self.sim.set_bus(g.warp_mask, 0b11);
+                    self.sim.set_input(g.load_b, (s & 3) == 0);
+                    self.sim.set_bus(g.in_lanes[0], (s as u64) << 32 | (s as u64));
+                    self.sim.set_bus(g.in_lanes[1], (s as u64) << 24 | 0x55);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(g.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -192,7 +252,11 @@ impl SignOffWasmApp {
             1 => 32.0,
             2 => 6.0,
             3 => 4.0,
-            _ => 1.0,
+            4 => 1.0,
+            5 => 2.0,  // 2-lane SIMD Intel/AMD core
+            6 => 20.0, // 4 CUDA + 16 Tensor ops/cycle
+            7 => 2.0,  // 64-bit CPU + FP8 unit
+            _ => 3.0,  // 2x 64-bit CUDA + FP8
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -364,6 +428,24 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
         ActiveChip::Wave(w) => w.reset_fast(sim),
         ActiveChip::Center(c) => c.reset_fast(sim),
         ActiveChip::Cpu(c, _) => c.reset_fast(sim),
+        ActiveChip::IntelVCache(i) => {
+            sim.set_input(i.clk, false);
+            sim.set_input(i.rst_n, false);
+            sim.settle();
+            sim.set_input(i.rst_n, true);
+            sim.settle();
+        }
+        ActiveChip::NvidiaSm(n) => n.reset_fast(sim),
+        ActiveChip::Cpu64(c) => c.reset_fast(sim),
+        ActiveChip::Gpu64(g) => {
+            sim.set_input(g.clk, false);
+            sim.set_input(g.rst_n, false);
+            sim.set_bus(g.lane_fuse_ok, 0b11);
+            sim.set_bus(g.warp_mask, 0b11);
+            sim.settle();
+            sim.set_input(g.rst_n, true);
+            sim.settle();
+        }
     }
 }
 

@@ -1,7 +1,9 @@
 use silicon_core::prelude::*;
 use silicon_cpu::{
-    program_collatz, program_factorial_and_sum, program_fibonacci, program_silicon_pong,
-    program_silicon_tetris, Brain3DCheckerboard, CenterMemChip, MiniTpu3D, SiCore8, WavePipeChip,
+    compare_ring_vs_mesh_noc, format_scaling_table, program_collatz, program_factorial_and_sum,
+    program_fibonacci, program_silicon_pong, program_silicon_tetris, run_bitwidth_scaling_bench,
+    run_cache_noc_ablation, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore,
+    MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, WavePipeChip,
 };
 use silicon_std::prelude::*;
 use std::time::Instant;
@@ -361,7 +363,74 @@ fn run_full_signoff_suite() {
         mask_pkg.cif_geometry.len()
     );
 
-    let _ = program_silicon_pong;
+    // 9. INTEL / AMD CACHE (L1/L2/L3/3D-VCACHE), BPU, TLB/MMU, RING vs MESH NoC ABLATION
+    banner("9. INTEL / AMD SUBSYSTEM ABLATION (CACHE L1/L2/L3, 3D V-CACHE, BPU, TLB, NoC)");
+    let intel = MiniIntelCore::build();
+    intel.verify_all_subsystems().expect("MiniIntelCore subsystem verification failed");
+    let ablation = run_cache_noc_ablation(foundry);
+    println!(
+        "  {:<46} | {:>7} | {:>5} | {:>5} | {:>8} | {:>8} | {:>7} | {:>7}",
+        "Variant", "MOSFETs", "Tiers", "Depth", "TT MHz", "SS MHz", "Slowdn", "Comp ms"
+    );
+    println!("  {:-<112}", "");
+    for r in &ablation {
+        println!(
+            "  {:<46} | {:>7} | {:>5} | {:>5} | {:>8.1} | {:>8.1} | {:>+6.1}% | {:>7.2}",
+            &r.variant_name[..r.variant_name.len().min(46)],
+            r.total_transistors,
+            r.tiers,
+            r.critical_depth_stages,
+            r.tt_fmax_mhz,
+            r.signoff_fmax_mhz,
+            r.slowdown_vs_bare_pct,
+            r.compile_time_ms
+        );
+    }
+    let noc_cmp = compare_ring_vs_mesh_noc(foundry);
+    for n in &noc_cmp {
+        println!(
+            "  [NoC] {:<28} | {:>5} T (raw {:>4} T) | avgWire={:4.1}um | SS={:7.1} MHz | comp={:.2} ms",
+            n.noc_name, n.fabric_total_transistors, n.noc_transistors, n.avg_wire_um, n.signoff_fmax_mhz, n.compile_time_ms
+        );
+    }
+
+    // 10. NVIDIA GPU SM (`MiniNvidiaSm`: 4x CUDA SIMT + 2x2 INT8 Tensor Core + Shared Mem + Harvesting)
+    banner("10. MINI-NVIDIA GPU SM (SIMT DIVERGENCE, 2x2 TENSOR CORE, SHARED MEM & HARVESTING)");
+    let nv = MiniNvidiaSm::build();
+    let nv_b = nv.verify_gpu_features().expect("MiniNvidiaSm verification failed");
+    println!(
+        "  [PASS] MiniNvidiaSm: {} T ({}P/{}N) | depth {} | compile {:.2} ms | TT={:.1} MHz | SS={:.1} MHz",
+        nv_b.transistors, nv_b.pmos_count, nv_b.nmos_count, nv_b.critical_depth_stages,
+        nv_b.compile_ms, nv_b.tt_fmax_mhz, nv_b.ss_fmax_mhz
+    );
+    println!(
+        "         CUDA={:.2} GOPS + Tensor2x2={:.2} GOPS = {:.2} GOPS | {:.1} GOPS/mm^2 | {:.1} GOPS/W | {:.0} SMs/H100",
+        nv_b.cuda_peak_gops, nv_b.tensor_peak_gops, nv_b.combined_peak_gops,
+        nv_b.gops_per_mm2, nv_b.gops_per_watt, nv_b.sms_per_h100_die
+    );
+
+    // 11. BIT-WIDTH SCALING (4 -> 8 -> 16 -> 64-BIT CPU & 64-BIT GPU!) + COMPILATION PERFORMANCE
+    banner("11. 4 -> 8 -> 16 -> 64-BIT SCALING & COMPILATION BENCHMARK (SiCore-16, SiCore-64, MiniGpu-64)");
+    let scaling = run_bitwidth_scaling_bench(foundry);
+    print!("{}", format_scaling_table(&scaling));
+
+    let s64 = SiCore64::verify_and_benchmark(foundry).expect("SiCore64 verification failed");
+    println!(
+        "  [PASS] SiCore-64 (64b Kogge-Stone CPU + L1 + BPU + TLB + FP8): {:>6} T | {:>5} ops | depth {:>2} | build {:.2}ms | compile {:.2}ms | TT={:.1} MHz | SS={:.1} MHz",
+        s64.transistors, s64.compiled_ops, s64.critical_stages, s64.build_ms, s64.compile_ms, s64.tt_fmax_mhz, s64.ss_fmax_mhz
+    );
+    println!(
+        "         Verified 64-bit F(60)={} | (1<<60)={:#x} | L1Hit={} BPU={} TLBFault={} FP8Mul={}",
+        s64.fib60_result, s64.shift60_result, s64.l1_cache_hit_ok, s64.bpu_trained_ok, s64.tlb_fault_ok, s64.fp8_mul_ok
+    );
+
+    let g64 = MiniGpu64::verify_and_benchmark(foundry).expect("MiniGpu64 verification failed");
+    println!(
+        "  [PASS] MiniGpu-64 (2x64b Kogge-Stone SIMT + FP8 Tensor):       {:>6} T | {:>5} ops | depth {:>2} | build {:.2}ms | compile {:.2}ms | TT={:.1} MHz | SS={:.1} MHz | SIMT64={} FP8={}",
+        g64.transistors, g64.compiled_ops, g64.critical_stages, g64.build_ms, g64.compile_ms, g64.tt_fmax_mhz, g64.ss_fmax_mhz, g64.simt_64b_divergence_ok, g64.fp8_tensor_ok
+    );
+
+    let _ = (program_silicon_pong, SiCore16::build);
 }
 
 fn print_defect_report(rep: &DefectCampaignReport) {

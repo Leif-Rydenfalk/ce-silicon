@@ -1,11 +1,19 @@
+pub mod arch_64bit;
 pub mod arch_brain;
+pub mod arch_intel_like;
+pub mod arch_nvidia_gpu;
+pub mod arch_sicore16;
 pub mod arch_tpu;
 pub mod arch_wave;
 pub mod games;
 pub mod isa;
 pub mod sicore8;
 
+pub use arch_64bit::*;
 pub use arch_brain::*;
+pub use arch_intel_like::*;
+pub use arch_nvidia_gpu::*;
+pub use arch_sicore16::*;
 pub use arch_tpu::*;
 pub use arch_wave::*;
 pub use games::*;

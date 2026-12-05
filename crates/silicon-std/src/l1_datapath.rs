@@ -134,18 +134,68 @@ silicon_module! {
     }
 }
 
-/// Bus-wide zero detector (`y = 1` iff every bit of `bus` is 0).
+/// Balanced O(log2 W) tree bus-wide zero detector (`y = 1` iff every bit of `bus` is 0).
+/// Keeps 64-bit zero-flag depth at ~6 stages instead of 128 linear stages!
 pub fn is_zero<const W: usize>(b: &mut CircuitBuilder, bus: Bus<W>) -> Signal {
     if W == 8 {
         let lo = nor4(b, bus.0[0], bus.0[1], bus.0[2], bus.0[3]);
         let hi = nor4(b, bus.0[4], bus.0[5], bus.0[6], bus.0[7]);
         return and2(b, lo, hi);
     }
-    let mut acc = bus.0[0];
-    for i in 1..W {
-        acc = or2(b, acc, bus.0[i]);
+    let mut layer: Vec<Signal> = bus.0.to_vec();
+    while layer.len() > 1 {
+        let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+        let mut i = 0;
+        while i + 1 < layer.len() {
+            next.push(or2(b, layer[i], layer[i + 1]));
+            i += 2;
+        }
+        if i < layer.len() {
+            next.push(layer[i]);
+        }
+        layer = next;
     }
-    inv(b, acc)
+    inv(b, layer[0])
+}
+
+/// 16-bit Logical CMOS Barrel Shifter (4-stage mux tree, shift by `0..15` bits).
+pub fn barrel_shift_16(
+    b: &mut CircuitBuilder,
+    a: Bus<16>,
+    shamt: Bus<4>,
+    right: bool,
+) -> Bus<16> {
+    let mut cur = a;
+    for stage in 0..4 {
+        let shift = 1usize << stage;
+        let sel = shamt.0[stage];
+        let sel_n = inv(b, sel);
+        cur = Bus::from_fn(|i| {
+            let shifted = if right {
+                if i + shift < 16 {
+                    cur.0[i + shift]
+                } else {
+                    Signal::GND
+                }
+            } else if i >= shift {
+                cur.0[i - shift]
+            } else {
+                Signal::GND
+            };
+            mux2_with_inv(b, sel, sel_n, cur.0[i], shifted)
+        });
+    }
+    cur
+}
+
+/// Bus-wide equality comparator (`y = 1` iff `a == b`), built from 10T XNOR2 + AND tree.
+pub fn bus_eq<const W: usize>(b: &mut CircuitBuilder, a: Bus<W>, c: Bus<W>) -> Signal {
+    let mut acc = crate::l0_cmos::xnor2(b, a.0[0], c.0[0]);
+    for i in 1..W {
+        let eq_i = crate::l0_cmos::xnor2(b, a.0[i], c.0[i]);
+        acc = and2(b, acc, eq_i);
+    }
+    acc
 }
 
 /// 8-bit Logical CMOS Barrel Shifter (3-stage mux tree, shift by `0..7` bits).
