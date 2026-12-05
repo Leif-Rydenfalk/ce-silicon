@@ -23,7 +23,7 @@ pub struct SiCore8 {
     pub flag_n: Signal,
     pub flag_v: Signal,
     pub regs: [Bus<8>; 4],
-    pub ram: [Bus<8>; 16],
+    pub ram: [Bus<8>; 32],
     pub alu_res: Bus<8>,
 }
 
@@ -33,7 +33,7 @@ pub struct CpuSnapshot {
     pub halted: bool,
     pub flags: (bool, bool, bool, bool),
     pub regs: [u8; 4],
-    pub ram: [u8; 16],
+    pub ram: [u8; 32],
 }
 
 impl SiCore8 {
@@ -133,9 +133,9 @@ impl SiCore8 {
         let flag_n = flags_q.bit::<2>();
         let flag_v = flags_q.bit::<3>();
 
-        // 6. On-Chip 16x8 Static CMOS Data RAM + 8x8 Framebuffer (`RAM[0..8]`)
-        let ram_addr = bus_slice!(regfile.rdata_b, 0, 4);
-        let ram = StaticRam16x8::wire(&mut b, clk, rst_n, ram_we, ram_addr, regfile.rdata_a);
+        // 6. On-Chip 32x8 Static CMOS Data RAM (256 real 7474 DFFs: 8x12 Tetris / 8x8 Pong framebuffer + game state!)
+        let ram_addr = bus_slice!(regfile.rdata_b, 0, 5);
+        let ram = StaticRam32x8::wire(&mut b, clk, rst_n, ram_we, ram_addr, regfile.rdata_a);
 
         // 7. Writeback Mux (ALU / LDI / LD / Hardware IN port -> `reg_wdata_in`)
         b.with_scope("writeback_mux", |b| {
@@ -204,6 +204,21 @@ impl SiCore8 {
         }
     }
 
+    /// Physical 2D monolithic die topology of `SiCore-8` mapped onto the unified `Topology3D` grid
+    /// (1 tier, 4x3 grid placing ALU, Register File, 32x8 On-Chip RAM, Control Unit, PC, Writeback Mux).
+    pub fn topology3d(&self, foundry: FoundrySpec, routing_scale: f64) -> Topology3D {
+        let hints = vec![
+            PlacementHint { scope_match: "sram_32x8".into(), label: "SRAM 32x8".into(), role: BlockRole::Memory, tier_z: 0, grid_x: 0, grid_y: 0, grid_w: 2, grid_h: 2 },
+            PlacementHint { scope_match: "alu8".into(), label: "ALU8 + Mul".into(), role: BlockRole::Compute, tier_z: 0, grid_x: 2, grid_y: 0, grid_w: 2, grid_h: 1 },
+            PlacementHint { scope_match: "regfile_4x8".into(), label: "RegFile 4x8".into(), role: BlockRole::Memory, tier_z: 0, grid_x: 2, grid_y: 1, grid_w: 1, grid_h: 1 },
+            PlacementHint { scope_match: "program_counter".into(), label: "PC + Branch".into(), role: BlockRole::Control, tier_z: 0, grid_x: 3, grid_y: 1, grid_w: 1, grid_h: 1 },
+            PlacementHint { scope_match: "control_unit".into(), label: "Control Unit".into(), role: BlockRole::Control, tier_z: 0, grid_x: 0, grid_y: 2, grid_w: 2, grid_h: 1 },
+            PlacementHint { scope_match: "writeback_mux".into(), label: "WB Mux".into(), role: BlockRole::Router, tier_z: 0, grid_x: 2, grid_y: 2, grid_w: 1, grid_h: 1 },
+            PlacementHint { scope_match: "flags_reg".into(), label: "Flags/AluMux".into(), role: BlockRole::Router, tier_z: 0, grid_x: 3, grid_y: 2, grid_w: 1, grid_h: 1 },
+        ];
+        Topology3D::build_from_grid(&self.circuit, foundry, 1, 4, 3, &hints, routing_scale)
+    }
+
     pub fn snapshot_fast(&self, sim: &FastSiliconSim) -> CpuSnapshot {
         let regs = std::array::from_fn(|i| sim.get_bus(self.regs[i]) as u8);
         let ram = std::array::from_fn(|i| sim.get_bus(self.ram[i]) as u8);
@@ -226,8 +241,8 @@ impl SiCore8 {
         for i in 0..4 {
             regs[i] = sim.get_bus(self.regs[i])? as u8;
         }
-        let mut ram = [0u8; 16];
-        for i in 0..16 {
+        let mut ram = [0u8; 32];
+        for i in 0..32 {
             ram[i] = sim.get_bus(self.ram[i])? as u8;
         }
         Ok(CpuSnapshot {

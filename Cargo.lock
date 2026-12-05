@@ -3,8 +3,40 @@
 version = 4
 
 [[package]]
-name = "ce-silicon"
-version = "0.1.0"
+name = "silicon-cli"
+version = "0.2.0"
+dependencies = [
+ "silicon-core",
+ "silicon-cpu",
+ "silicon-std",
+]
+
+[[package]]
+name = "silicon-core"
+version = "0.2.0"
+
+[[package]]
+name = "silicon-cpu"
+version = "0.2.0"
+dependencies = [
+ "silicon-core",
+ "silicon-std",
+]
+
+[[package]]
+name = "silicon-std"
+version = "0.2.0"
+dependencies = [
+ "silicon-core",
+]
+
+[[package]]
+name = "silicon-wasm"
+version = "0.2.0"
+dependencies = [
+ "silicon-core",
+ "silicon-cpu",
+]
 
 [[patch.unused]]
 name = "ce-cap"

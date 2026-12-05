@@ -1,165 +1,200 @@
-//! Zero-dependency WebAssembly (`wasm32-unknown-unknown`) bridge for the live Silicon Visualizer
-//! & Real-Time Browser Game (`Silicon Pong` on the real NMOS/PMOS `SiCore-8` microprocessor!).
+//! Zero-dependency WebAssembly (`wasm32-unknown-unknown`) Sign-Off & 3D Architecture Engine.
+//! Runs ALL 5 real-transistor architectures live in the browser with 3D multi-tier thermal physics,
+//! physical cooling topology, ASML UV/EUV lithography, PVT + IR-Drop sign-off, SAT formal proof,
+//! Monte Carlo defect harvesting, and industry hardware comparisons!
 
 use silicon_core::prelude::*;
 use silicon_cpu::{
-    disassemble, program_collatz, program_factorial_and_sum, program_fibonacci,
-    program_silicon_pong, SiCore8,
+    program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniTpu3D, SiCore8, WavePipeChip,
 };
+use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-const THERMAL_W: usize = 28;
-const THERMAL_H: usize = 22;
+const GRID_W: usize = 16;
+const GRID_H: usize = 12;
 
-struct WasmSiliconApp {
-    cpu: SiCore8,
+enum ActiveChip {
+    Brain(Brain3DCheckerboard),
+    Tpu(MiniTpu3D),
+    Wave(WavePipeChip),
+    Center(CenterMemChip),
+    Cpu(SiCore8, Vec<u16>),
+}
+
+struct SignOffWasmApp {
+    arch_id: u32,
+    chip: ActiveChip,
     report: SiliconReport,
-    topo: DieTopology,
-    sim: FastSiliconSim,
-    thermal: ThermalEngine,
-    rom: Vec<u16>,
-    program_id: u32,
-    buttons: u8,
+    foundry: FoundrySpec,
+    scanner: LithographyScanner,
+    cooling_loc: CoolingLocation3D,
     routing_scale: f64,
+    topo: Topology3D,
+    sim: FastSiliconSim,
+    thermal: Thermal3DEngine,
+    sat_proof: FormalEquivReport,
+    defects: DefectCampaignReport,
     total_cycles: u64,
-    // Zero-copy live buffers exposed to JS via WASM linear memory pointers
-    ram_buf: [u8; 16],
-    regs_buf: [u8; 8],
-    metrics_buf: [f32; 16],
+    step_seed: u8,
     block_activity: Vec<f32>,
+    metrics_buf: [f32; 16],
     meta_json: Vec<u8>,
 }
 
-impl WasmSiliconApp {
+impl SignOffWasmApp {
     fn new() -> Self {
-        let cpu = SiCore8::build();
-        let report = analyze_silicon(&cpu.circuit);
-        let node = ProcessNode::FINFET_7NM;
-        let routing_scale = 2.0;
-        let topo = DieTopology::build(&cpu.circuit, node, 1, routing_scale);
+        let sat_proof = run_quick_sat_proof();
+        let foundry = FoundrySpec::TSMC_N3E_SOIC3D;
+        let scanner = LithographyScanner::ASML_NXE_3800E_EUV;
+        let cooling_loc = CoolingLocation3D::InterTierMicrochannels;
+        Self::build_for(0, foundry, scanner, cooling_loc, 2.0, 1800.0, 25.0, sat_proof)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_for(
+        arch_id: u32,
+        foundry: FoundrySpec,
+        scanner: LithographyScanner,
+        cooling_loc: CoolingLocation3D,
+        routing_scale: f64,
+        target_mhz: f64,
+        ambient_c: f64,
+        sat_proof: FormalEquivReport,
+    ) -> Self {
+        let chip = match arch_id {
+            0 => ActiveChip::Brain(Brain3DCheckerboard::build()),
+            1 => ActiveChip::Tpu(MiniTpu3D::build()),
+            2 => ActiveChip::Wave(WavePipeChip::build()),
+            3 => ActiveChip::Center(CenterMemChip::build()),
+            _ => ActiveChip::Cpu(SiCore8::build(), program_fibonacci()),
+        };
+
+        let (circuit, topo, spare_budget) = match &chip {
+            ActiveChip::Brain(b) => (&b.circuit, b.topology3d(foundry, routing_scale), 20.0),
+            ActiveChip::Tpu(t) => (&t.circuit, t.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::Wave(w) => (&w.circuit, w.topology3d(foundry, routing_scale), 16.0),
+            ActiveChip::Center(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 0.0),
+            ActiveChip::Cpu(c, _) => (&c.circuit, c.topology3d(foundry, routing_scale), 0.0),
+        };
+
+        let report = analyze_silicon(circuit);
         let compiled = CompiledSilicon::compile_with_blocks(
-            &cpu.circuit,
+            circuit,
             &topo.net_to_block,
             topo.blocks.len(),
         )
-        .expect("SiCore8 compile failed");
-        let mut sim = FastSiliconSim::from_compiled(compiled);
-        cpu.reset_fast(&mut sim);
-        let thermal = ThermalEngine::new(&topo, THERMAL_W, THERMAL_H);
-        let rom = program_silicon_pong();
-        let block_activity = vec![0.0f32; topo.blocks.len()];
+        .expect("Compile failed");
 
+        // Fast browser-side Monte Carlo defect & NVIDIA-style tile-harvesting study (120 scenarios!)
+        let defects = run_defect_campaign(&report.name, &compiled, spare_budget, |_f, per_blk| {
+            let exact = per_blk.iter().all(|&c| c == 0);
+            let good = per_blk.iter().filter(|&&c| c == 0).count();
+            (exact, good as f64 / per_blk.len().max(1) as f64)
+        });
+
+        let mut sim = FastSiliconSim::from_compiled(compiled);
+        init_chip_sim(&chip, &mut sim);
+
+        let mut thermal = Thermal3DEngine::new(&topo, GRID_W, GRID_H);
+        thermal.cooling_loc = cooling_loc;
+        thermal.target_freq_mhz = target_mhz;
+        thermal.effective_freq_mhz = target_mhz;
+        thermal.ambient_c = ambient_c;
+
+        let block_activity = vec![0.0f32; topo.blocks.len()];
         let mut app = Self {
-            cpu,
+            arch_id,
+            chip,
             report,
+            foundry,
+            scanner,
+            cooling_loc,
+            routing_scale,
             topo,
             sim,
             thermal,
-            rom,
-            program_id: 0,
-            buttons: silicon_cpu::BTN_AI_AUTO, // Start in AI Auto-Pilot so game plays immediately on load!
-            routing_scale,
+            sat_proof,
+            defects,
             total_cycles: 0,
-            ram_buf: [0; 16],
-            regs_buf: [0; 8],
-            metrics_buf: [0.0; 16],
+            step_seed: 1,
             block_activity,
+            metrics_buf: [0.0; 16],
             meta_json: Vec::new(),
         };
+        app.step_frame(12, 0.05);
         app.rebuild_meta_json();
-        app.sync_live_buffers(0);
         app
     }
 
-    fn load_program(&mut self, id: u32) {
-        self.program_id = id;
-        self.rom = match id {
-            0 => program_silicon_pong(),
-            1 => program_fibonacci(),
-            2 => program_factorial_and_sum(),
-            _ => program_collatz(19),
-        };
-        self.reset();
-        self.rebuild_meta_json();
-    }
-
-    fn reset(&mut self) {
-        self.cpu.reset_fast(&mut self.sim);
-        self.sim.clear_block_toggles();
-        self.sim.total_toggles = 0;
-        self.total_cycles = 0;
-        self.block_activity.fill(0.0);
-        self.sync_live_buffers(0);
-    }
-
-    fn rebuild_topology(&mut self, node: ProcessNode, routing_scale: f64) {
-        self.routing_scale = routing_scale.clamp(1.0, 50.0);
-        self.topo = DieTopology::build(&self.cpu.circuit, node, 1, self.routing_scale);
-        let compiled = CompiledSilicon::compile_with_blocks(
-            &self.cpu.circuit,
-            &self.topo.net_to_block,
-            self.topo.blocks.len(),
-        )
-        .expect("SiCore8 recompile failed");
-        // Preserve architectural silicon state only on reset; rebind cleanly
-        let old_vals = self.sim.vals.clone();
-        self.sim = FastSiliconSim::from_compiled(compiled);
-        if old_vals.len() == self.sim.vals.len() {
-            self.sim.vals = old_vals;
+    fn circuit_ref(&self) -> &Circuit {
+        match &self.chip {
+            ActiveChip::Brain(b) => &b.circuit,
+            ActiveChip::Tpu(t) => &t.circuit,
+            ActiveChip::Wave(w) => &w.circuit,
+            ActiveChip::Center(c) => &c.circuit,
+            ActiveChip::Cpu(c, _) => &c.circuit,
         }
-        self.thermal.rebind_topology(&self.topo);
-        self.block_activity.resize(self.topo.blocks.len(), 0.0);
-        self.rebuild_meta_json();
-        self.sync_live_buffers(0);
     }
 
     fn step_frame(&mut self, cycles: u32, dt_s: f32) {
-        let cyc = cycles.min(20_000);
+        let cyc = cycles.clamp(1, 200);
         self.sim.clear_block_toggles();
-        let before_toggles = self.sim.total_toggles;
+        let before = self.sim.total_toggles;
 
         for _ in 0..cyc {
-            self.cpu
-                .step_fast_instrumented(&mut self.sim, &self.rom, self.buttons);
+            self.step_seed = self.step_seed.wrapping_add(7);
+            let s = self.step_seed;
+            match &self.chip {
+                ActiveChip::Brain(b) => {
+                    let stim = 0x55u8.rotate_left((s & 7) as u32) | 0x0F;
+                    let _ = b.step_brain(&mut self.sim, stim, s & 63, 10 + (s & 5), true);
+                }
+                ActiveChip::Tpu(t) => {
+                    let _ = t.step_inference(
+                        &mut self.sim,
+                        [s.wrapping_mul(3) & 15, (s ^ 0x5A) & 15],
+                        true,
+                    );
+                }
+                ActiveChip::Wave(w) => {
+                    let _ = w.step_wave(&mut self.sim, s, true);
+                }
+                ActiveChip::Center(c) => {
+                    let _ = c.step_fast(&mut self.sim, s & 15, (s & 1) != 0, (s & 2) != 0, s, (s >> 2) & 3, true);
+                }
+                ActiveChip::Cpu(c, rom) => {
+                    if self.sim.get(c.halted) {
+                        c.reset_fast(&mut self.sim);
+                    }
+                    c.step_fast_instrumented(&mut self.sim, rom, 0);
+                }
+            }
             self.total_cycles += 1;
         }
-        let frame_toggles = self.sim.total_toggles.saturating_sub(before_toggles);
+        let frame_toggles = self.sim.total_toggles.saturating_sub(before);
 
-        // Update smoothed per-block switching activity (0..1) for live glowing die & wire pulses
-        let cyc_f = (cyc.max(1)) as f64;
+        let cyc_f = cyc as f64;
         for (i, blk) in self.topo.blocks.iter().enumerate() {
-            let t_per_cyc = self.sim.block_toggles[i] as f64 / cyc_f;
-            let norm = (t_per_cyc / (blk.transistors().max(1) as f64 * 0.45)).clamp(0.0, 1.0) as f32;
-            self.block_activity[i] = self.block_activity[i] * 0.65 + norm * 0.35;
+            let t_per_c = self.sim.block_toggles[i] as f64 / cyc_f;
+            let norm = (t_per_c / (blk.transistors().max(1) as f64 * 0.40)).clamp(0.0, 1.0) as f32;
+            self.block_activity[i] = self.block_activity[i] * 0.60 + norm * 0.40;
         }
 
-        // Advance real 2D silicon die thermal diffusion & cooling model
         self.thermal
             .step(&self.topo, &self.sim.block_toggles, cyc as u64, dt_s as f64);
 
-        self.sync_live_buffers(frame_toggles);
-    }
-
-    fn sync_live_buffers(&mut self, frame_toggles: u64) {
-        let snap = self.cpu.snapshot_fast(&self.sim);
-        self.ram_buf = snap.ram;
-        self.regs_buf[0] = snap.regs[0];
-        self.regs_buf[1] = snap.regs[1];
-        self.regs_buf[2] = snap.regs[2];
-        self.regs_buf[3] = snap.regs[3];
-        self.regs_buf[4] = snap.pc;
-        self.regs_buf[5] = snap.halted as u8;
-        self.regs_buf[6] = (snap.flags.0 as u8)
-            | ((snap.flags.1 as u8) << 1)
-            | ((snap.flags.2 as u8) << 2)
-            | ((snap.flags.3 as u8) << 3);
-        let cur_word = self.rom.get(snap.pc as usize).copied().unwrap_or(0xF000);
-        self.regs_buf[7] = ((cur_word >> 12) & 0xF) as u8;
-
-        let gate_ps = self.report.gate_delay_ps(self.topo.node);
+        let gate_ps = self.report.gate_delay_ps(self.foundry.process_node);
         let wire_ps = self.topo.critical_wire_delay_ps();
-        let fmax = self.report.estimated_fmax_mhz(self.topo.node, wire_ps);
+        let fmax = self.report.estimated_fmax_mhz(self.foundry.process_node, wire_ps);
+        let ops_per_cyc = match self.arch_id {
+            0 => 64.0,
+            1 => 32.0,
+            2 => 6.0,
+            3 => 4.0,
+            _ => 1.0,
+        };
+        let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
         self.metrics_buf[0] = self.total_cycles as f32;
         self.metrics_buf[1] = (self.sim.total_toggles as f64 / 1e6) as f32;
@@ -170,72 +205,148 @@ impl WasmSiliconApp {
         self.metrics_buf[6] = self.thermal.total_power_mw as f32;
         self.metrics_buf[7] = self.thermal.effective_freq_mhz as f32;
         self.metrics_buf[8] = if self.thermal.throttled { 1.0 } else { 0.0 };
-        self.metrics_buf[9] = self.thermal.peak_power_density_w_cm2 as f32;
+        self.metrics_buf[9] = eff_gops as f32;
         self.metrics_buf[10] = gate_ps as f32;
         self.metrics_buf[11] = self.topo.max_lightspeed_ps as f32;
-        self.metrics_buf[12] = self.topo.max_rc_wire_ps as f32;
+        self.metrics_buf[12] = self.topo.max_rc_ps as f32;
         self.metrics_buf[13] = fmax as f32;
-        self.metrics_buf[14] = self.topo.node.lightspeed_um_per_ps() as f32;
+        self.metrics_buf[14] = self.foundry.process_node.lightspeed_um_per_ps() as f32;
         self.metrics_buf[15] = frame_toggles as f32;
     }
 
     fn rebuild_meta_json(&mut self) {
-        let mut j = String::with_capacity(8192);
+        let drc = self.topo.foundry_drc(self.cooling_loc, self.thermal.peak_temp_c);
+        let signoff = SignOffReport::evaluate(
+            &self.report,
+            &self.topo,
+            self.foundry,
+            self.thermal.total_power_mw.max(2.0),
+        );
+        let litho = LithographyReport::analyze(
+            self.circuit_ref(),
+            self.foundry.process_node.feature_nm,
+            self.scanner,
+        );
+
+        let mut j = String::with_capacity(20_000);
         let _ = write!(
             j,
-            "{{\"name\":\"{}\",\"node\":\"{}\",\"node_id\":{},\"feature_nm\":{:.1},\"transistors\":{},\"pmos\":{},\"nmos\":{},\"nets\":{},\"cccs\":{},\"latches\":{},\"erc_pass\":{},\"critical_stages\":{},\"die_w_um\":{:.2},\"die_h_um\":{:.2},\"area_um2\":{:.2},\"longest_wire_um\":{:.2},\"total_wire_um\":{:.1},\"lightspeed_um_ps\":{:.2},\"lightspeed_horizon_1ghz_mm\":{:.2},\"program_id\":{},",
-            self.cpu.circuit.name,
-            self.topo.node.name,
-            self.topo.node.id,
-            self.topo.node.feature_nm,
+            "{{\"arch_id\":{},\"name\":\"{}\",\"foundry\":\"{}\",\"foundry_id\":{},\"cooling_id\":{},\"cooling_name\":\"{}\",\"num_tiers\":{},\"tier_z_um\":{:.1},\"transistors\":{},\"pmos\":{},\"nmos\":{},\"nets\":{},\"cccs\":{},\"erc_pass\":{},\"crit_stages\":{},\"die_w_um\":{:.2},\"die_h_um\":{:.2},\"footprint_mm2\":{:.6},\"avg_wire_um\":{:.2},\"longest_wire_um\":{:.2},\"vert_wires\":{},\"c_si_um_ps\":{:.2},",
+            self.arch_id,
+            self.report.name,
+            self.foundry.name,
+            self.foundry.id,
+            self.cooling_loc as u8,
+            self.cooling_loc.name(),
+            self.topo.num_tiers,
+            self.topo.tier_thickness_um,
             self.report.total_transistors,
             self.report.pmos_count,
             self.report.nmos_count,
             self.report.total_nets,
             self.report.ccc_count,
-            self.report.stateful_scc_count,
             self.report.erc_passed(),
             self.report.critical_depth_stages,
             self.topo.die_w_um,
             self.topo.die_h_um,
-            self.topo.total_area_um2,
-            self.topo.longest_wire_um,
-            self.topo.total_wire_length_um,
-            self.topo.node.lightspeed_um_per_ps(),
-            self.topo.lightspeed_horizon_1ghz_mm,
-            self.program_id,
+            self.topo.footprint_um2() * 1e-6,
+            self.topo.avg_link_um,
+            self.topo.longest_link_um,
+            self.topo.vertical_3d_wire_count,
+            self.foundry.process_node.lightspeed_um_per_ps(),
         );
 
+        // Blocks
         j.push_str("\"blocks\":[");
         for (i, b) in self.topo.blocks.iter().enumerate() {
-            if i > 0 {
-                j.push(',');
-            }
+            if i > 0 { j.push(','); }
             let _ = write!(
                 j,
-                "{{\"id\":{},\"name\":\"{}\",\"pmos\":{},\"nmos\":{},\"x\":{:.3},\"y\":{:.3},\"w\":{:.3},\"h\":{:.3},\"area\":{:.2}}}",
-                b.id, b.name, b.pmos, b.nmos, b.x_um, b.y_um, b.w_um, b.h_um, b.area_um2
+                "{{\"id\":{},\"name\":\"{}\",\"role\":{},\"z\":{},\"pmos\":{},\"nmos\":{},\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2}}}",
+                b.id, b.name, b.role as u8, b.tier_z, b.pmos, b.nmos, b.x_um, b.y_um, b.w_um, b.h_um
             );
         }
 
+        // Links
         j.push_str("],\"links\":[");
-        for (i, l) in self.topo.links.iter().enumerate() {
-            if i > 0 {
-                j.push(',');
-            }
+        for (i, l) in self.topo.links.iter().take(64).enumerate() {
+            if i > 0 { j.push(','); }
             let _ = write!(
                 j,
-                "{{\"src\":{},\"dst\":{},\"wires\":{},\"len_um\":{:.2},\"c_ps\":{:.4},\"rc_ps\":{:.4},\"tot_ps\":{:.4}}}",
-                l.src_block, l.dst_block, l.wire_count, l.manhattan_um, l.lightspeed_ps, l.rc_delay_ps, l.total_delay_ps
+                "{{\"src\":{},\"dst\":{},\"sz\":{},\"dz\":{},\"wires\":{},\"len\":{:.2},\"c_ps\":{:.4},\"rc_ps\":{:.3},\"vert\":{},\"long\":{}}}",
+                l.src_block, l.dst_block, l.src_tier, l.dst_tier, l.wire_count, l.total_len_um, l.lightspeed_ps, l.rc_delay_ps, l.is_vertical_3d, l.is_long_range
             );
         }
 
-        j.push_str("],\"rom\":[");
-        for (i, &w) in self.rom.iter().enumerate() {
-            if i > 0 {
-                j.push(',');
-            }
-            let _ = write!(j, "\"{:02}: {}\"", i, disassemble(w));
+        // Foundry DRC & Process Flow
+        let _ = write!(
+            j,
+            "],\"drc\":{{\"passed\":{},\"yield_pct\":{:.2},\"good_dies\":{},\"cost_usd\":{:.3},\"vert_dens\":{:.1},\"max_vert_dens\":{:.1},\"tsv_koz_pct\":{:.2},\"violations\":[",
+            drc.passed, drc.yield_pct, drc.good_dies_per_wafer, drc.est_cost_per_good_die_usd, drc.vertical_density_per_mm2, drc.max_vertical_density_per_mm2, drc.tsv_area_overhead_pct
+        );
+        for (i, v) in drc.violations.iter().enumerate() {
+            if i > 0 { j.push(','); }
+            let _ = write!(j, "\"{}\"", v.replace('"', "'"));
+        }
+        j.push_str("],\"flow\":[");
+        for (i, step) in self.foundry.process_flow.iter().enumerate() {
+            if i > 0 { j.push(','); }
+            let _ = write!(j, "\"{}\"", step);
+        }
+
+        // PVT Sign-Off & IR-Drop
+        let _ = write!(
+            j,
+            "]}},\"pvt\":{{\"signoff_fmax\":{:.1},\"all_pass\":{},\"pdn\":\"{}\",\"ir_mv\":{:.2},\"ir_pct\":{:.2},\"ir_pass\":{},\"corners\":[",
+            signoff.signoff_fmax_mhz, signoff.all_corners_pass, signoff.ir_drop.pdn_type, signoff.ir_drop.ir_drop_mv, signoff.ir_drop.ir_drop_pct_vdd, signoff.ir_drop.passed
+        );
+        for (i, c) in signoff.corners.iter().enumerate() {
+            if i > 0 { j.push(','); }
+            let _ = write!(
+                j,
+                "{{\"name\":\"{}\",\"t\":{:.0},\"vdd\":{:.2},\"gate_ps\":{:.1},\"wire_ps\":{:.2},\"fmax\":{:.1},\"hold_ps\":{:.2},\"hold_ok\":{}}}",
+                c.corner_name, c.temp_c, c.vdd_volts, c.gate_delay_ps, c.wire_delay_ps, c.fmax_mhz, c.hold_slack_ps, c.hold_pass
+            );
+        }
+
+        // Lithography
+        let _ = write!(
+            j,
+            "]}},\"litho\":{{\"scanner\":\"{}\",\"lambda\":{:.1},\"cd_min\":{:.2},\"dof\":{:.1},\"gate_nm\":{:.1},\"pitch_nm\":{:.1},\"passes\":{},\"epe_pct\":{:.1},\"ok\":{},\"notes\":\"{}\"}}",
+            litho.scanner_name, litho.wavelength_nm, litho.rayleigh_cd_min_nm, litho.depth_of_focus_nm, litho.design_min_gate_nm, litho.design_min_pitch_nm, litho.patterning_passes_needed, litho.epe_margin_pct, litho.resolvable, litho.notes.replace('"', "'")
+        );
+
+        // SAT Formal Proof
+        let _ = write!(
+            j,
+            ",\"sat\":{{\"label\":\"{}\",\"vars\":{},\"clauses\":{},\"decisions\":{},\"proven\":{}}}",
+            self.sat_proof.label, self.sat_proof.cnf_vars, self.sat_proof.cnf_clauses, self.sat_proof.decisions, self.sat_proof.proven_equivalent
+        );
+
+        // 120-Scenario Monte Carlo Defects
+        let _ = write!(
+            j,
+            ",\"defects\":{{\"scenarios\":{},\"spare_pct\":{:.1},\"regimes\":[",
+            self.defects.total_scenarios, self.defects.spare_tile_budget_pct
+        );
+        for (i, r) in self.defects.regimes.iter().enumerate() {
+            if i > 0 { j.push(','); }
+            let _ = write!(
+                j,
+                "{{\"label\":\"{}\",\"p_pct\":{:.4},\"broken\":{:.1},\"raw\":{:.1},\"harv\":{:.1},\"live\":{:.1}}}",
+                r.label, r.transistor_fail_rate_pct, r.avg_broken_gates, r.raw_yield_pct(), r.harvested_yield_pct(), r.avg_functional_tiles_pct
+            );
+        }
+
+        // Industry Hardware Reference Benchmarks
+        j.push_str("]},\"industry\":[");
+        for (i, r) in ReferenceHardware::INDUSTRY_REFS.iter().enumerate() {
+            if i > 0 { j.push(','); }
+            let _ = write!(
+                j,
+                "{{\"name\":\"{}\",\"node\":\"{}\",\"t_b\":{:.1},\"area\":{:.1},\"ghz\":{:.2},\"w\":{:.0},\"mt_mm2\":{:.1},\"gops_mm2\":{:.1},\"gops_w\":{:.1},\"harv\":{:.1}}}",
+                r.name, r.fab_node, r.transistors_billions, r.die_area_mm2, r.clock_ghz, r.tdp_watts, r.mt_per_mm2(), r.gops_per_mm2(), r.gops_per_watt(), r.active_tile_harvest_pct
+            );
         }
         j.push_str("]}");
 
@@ -243,14 +354,69 @@ impl WasmSiliconApp {
     }
 }
 
-thread_local! {
-    static APP: RefCell<Option<WasmSiliconApp>> = const { RefCell::new(None) };
+fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
+    match chip {
+        ActiveChip::Brain(b) => b.reset_and_program(sim),
+        ActiveChip::Tpu(t) => {
+            let w = [[[1, 2], [3, 1]], [[2, 1], [1, 2]], [[1, 3], [2, 1]], [[1, 1], [2, 3]]];
+            t.reset_and_load_weights(sim, &w);
+        }
+        ActiveChip::Wave(w) => w.reset_fast(sim),
+        ActiveChip::Center(c) => c.reset_fast(sim),
+        ActiveChip::Cpu(c, _) => c.reset_fast(sim),
+    }
 }
 
-fn with_app<R>(f: impl FnOnce(&mut WasmSiliconApp) -> R) -> R {
+fn run_quick_sat_proof() -> FormalEquivReport {
+    let mut b1 = CircuitBuilder::new("MirrorFA_Ripple4");
+    let a1 = b1.input_bus::<4>("a");
+    let c1 = b1.input_bus::<4>("b");
+    let cin1 = b1.input("cin");
+    let r1 = RippleAdder::<4>::wire(&mut b1, a1, c1, cin1);
+    b1.output_bus("s", r1.sum);
+    b1.output("co", r1.cout);
+    let comp1 = CompiledSilicon::compile(&b1.build()).unwrap();
+
+    let mut b2 = CircuitBuilder::new("HalfAdder_Ref4");
+    let a2 = b2.input_bus::<4>("a");
+    let c2 = b2.input_bus::<4>("b");
+    let cin2 = b2.input("cin");
+    let mut sum2 = [Signal::GND; 4];
+    let mut carry = cin2;
+    for i in 0..4 {
+        let ha1 = HalfAdder::wire(&mut b2, a2.0[i], c2.0[i]);
+        let ha2 = HalfAdder::wire(&mut b2, ha1.sum, carry);
+        sum2[i] = ha2.sum;
+        carry = or2(&mut b2, ha1.carry, ha2.carry);
+    }
+    b2.output_bus("s", Bus::new(sum2));
+    b2.output("co", carry);
+    let comp2 = CompiledSilicon::compile(&b2.build()).unwrap();
+
+    let in1: Vec<NetId> = a1.to_net_vec().into_iter().chain(c1.to_net_vec()).chain([cin1.0]).collect();
+    let out1: Vec<NetId> = r1.sum.to_net_vec().into_iter().chain([r1.cout.0]).collect();
+    let in2: Vec<NetId> = a2.to_net_vec().into_iter().chain(c2.to_net_vec()).chain([cin2.0]).collect();
+    let out2: Vec<NetId> = Bus::new(sum2).to_net_vec().into_iter().chain([carry.0]).collect();
+
+    prove_combinational_equivalence(
+        "28T-Mirror-Adder<4> == Dual-HA<4> (All 512 states)",
+        &comp1,
+        &in1,
+        &out1,
+        &comp2,
+        &in2,
+        &out2,
+    )
+}
+
+thread_local! {
+    static APP: RefCell<Option<SignOffWasmApp>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut SignOffWasmApp) -> R) -> R {
     APP.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let app = borrow.get_or_insert_with(WasmSiliconApp::new);
+        let app = borrow.get_or_insert_with(SignOffWasmApp::new);
         f(app)
     })
 }
@@ -261,54 +427,91 @@ pub extern "C" fn wasm_init() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn wasm_load_program(program_id: u32) {
-    with_app(|a| a.load_program(program_id));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wasm_reset() {
-    with_app(|a| a.reset());
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wasm_set_buttons(mask: u32) {
-    with_app(|a| a.buttons = mask as u8);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wasm_set_process_node(node_id: u32) {
+pub extern "C" fn wasm_select_arch(arch_id: u32) {
     with_app(|a| {
-        let scale = a.routing_scale;
-        a.rebuild_topology(ProcessNode::from_id(node_id as u8), scale);
+        let sat = a.sat_proof.clone();
+        *a = SignOffWasmApp::build_for(
+            arch_id,
+            a.foundry,
+            a.scanner,
+            a.cooling_loc,
+            a.routing_scale,
+            a.thermal.target_freq_mhz,
+            a.thermal.ambient_c,
+            sat,
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_set_foundry(foundry_id: u32) {
+    with_app(|a| {
+        let sat = a.sat_proof.clone();
+        *a = SignOffWasmApp::build_for(
+            a.arch_id,
+            FoundrySpec::from_id(foundry_id as u8),
+            a.scanner,
+            a.cooling_loc,
+            a.routing_scale,
+            a.thermal.target_freq_mhz,
+            a.thermal.ambient_c,
+            sat,
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_set_cooling_loc(loc_id: u32) {
+    with_app(|a| {
+        a.cooling_loc = CoolingLocation3D::from_id(loc_id as u8);
+        a.thermal.cooling_loc = a.cooling_loc;
+        a.rebuild_meta_json();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_set_scanner(scanner_id: u32) {
+    with_app(|a| {
+        a.scanner = LithographyScanner::from_id(scanner_id as u8);
+        a.rebuild_meta_json();
     });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_set_routing_scale(scale: f32) {
     with_app(|a| {
-        let node = a.topo.node;
-        a.rebuild_topology(node, scale as f64);
+        let sat = a.sat_proof.clone();
+        *a = SignOffWasmApp::build_for(
+            a.arch_id,
+            a.foundry,
+            a.scanner,
+            a.cooling_loc,
+            (scale as f64).clamp(1.0, 25.0),
+            a.thermal.target_freq_mhz,
+            a.thermal.ambient_c,
+            sat,
+        );
     });
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn wasm_set_cooling(cooling_id: u32) {
-    with_app(|a| a.thermal.cooling = CoolingSystem::from_id(cooling_id as u8));
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn wasm_set_target_freq_mhz(mhz: f32) {
-    with_app(|a| a.thermal.target_freq_mhz = (mhz as f64).clamp(10.0, 8000.0));
+    with_app(|a| a.thermal.target_freq_mhz = (mhz as f64).clamp(100.0, 8000.0));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_set_ambient_c(c: f32) {
-    with_app(|a| a.thermal.ambient_c = (c as f64).clamp(-40.0, 75.0));
+    with_app(|a| a.thermal.ambient_c = (c as f64).clamp(-40.0, 65.0));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_step_frame(cycles: u32, dt_s: f32) {
     with_app(|a| a.step_frame(cycles, dt_s));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_refresh_meta() {
+    with_app(|a| a.rebuild_meta_json());
 }
 
 #[unsafe(no_mangle)]
@@ -322,18 +525,28 @@ pub extern "C" fn wasm_meta_json_len() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn wasm_thermal_ptr() -> *const f32 {
+pub extern "C" fn wasm_thermal3d_ptr() -> *const f32 {
     with_app(|a| a.thermal.temp_c.as_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_thermal_w() -> u32 {
-    THERMAL_W as u32
+    GRID_W as u32
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_thermal_h() -> u32 {
-    THERMAL_H as u32
+    GRID_H as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_num_tiers() -> u32 {
+    with_app(|a| a.topo.num_tiers as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_tier_peaks_ptr() -> *const f32 {
+    with_app(|a| a.thermal.tier_peak_c.as_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -344,16 +557,6 @@ pub extern "C" fn wasm_block_activity_ptr() -> *const f32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_block_count() -> u32 {
     with_app(|a| a.block_activity.len() as u32)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wasm_ram_ptr() -> *const u8 {
-    with_app(|a| a.ram_buf.as_ptr())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn wasm_regs_ptr() -> *const u8 {
-    with_app(|a| a.regs_buf.as_ptr())
 }
 
 #[unsafe(no_mangle)]

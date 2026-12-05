@@ -1,7 +1,7 @@
 //! Layer 3: Real Transistor Memory Macros (6T SRAM, Dual-Port Register File, On-Chip Static RAM).
 
 use crate::l0_cmos::{and2, inv, sram_6t_cell};
-use crate::l1_datapath::{mux16_bus, mux4_bus, Decoder2, Decoder4, RegWe};
+use crate::l1_datapath::{mux16_bus, mux32_bus, mux4_bus, Decoder2, Decoder4, RegWe};
 use silicon_core::prelude::*;
 
 /// Complete real 6T SRAM macro (16 words x 8 bits = 128 real 6T cells + decoder + precharge
@@ -148,6 +148,38 @@ silicon_module! {
             });
             let rdata = cir.with_scope("read_mux", |cir| mux16_bus(cir, inp.addr, words));
             StaticRam16x8Out { words, rdata }
+        }
+    }
+}
+
+silicon_module! {
+    /// 32 x 8-bit Synchronous Static CMOS On-Chip RAM (256 real 7474 DFFs + 5:32 Decoder + 32:1 Read Mux).
+    /// Powers real-time 8x12 Silicon Tetris (`RAM[0..12]` display, `RAM[12..24]` board, `RAM[24..32]` state)!
+    pub module StaticRam32x8 (name = "sram_32x8") {
+        inputs StaticRam32x8In {
+            clk: Signal,
+            rst_n: Signal,
+            we: Signal,
+            addr: Bus<5>,
+            wdata: Bus<8>,
+        }
+        outputs StaticRam32x8Out {
+            words: [Bus<8>; 32],
+            rdata: Bus<8>,
+        }
+        build(cir, inp) {
+            let dec_lo = Decoder4::wire(cir, inp.addr.slice::<0, 4>()).one_hot;
+            let hi = inp.addr.bit::<4>();
+            let hi_n = inv(cir, hi);
+            let we_lo = and2(cir, inp.we, hi_n);
+            let we_hi = and2(cir, inp.we, hi);
+            let words: [Bus<8>; 32] = std::array::from_fn(|i| {
+                let bank_we = if i < 16 { we_lo } else { we_hi };
+                let en = and2(cir, bank_we, dec_lo.0[i & 15]);
+                RegWe::<8>::wire(cir, inp.clk, inp.rst_n, en, inp.wdata).q
+            });
+            let rdata = cir.with_scope("read_mux", |cir| mux32_bus(cir, inp.addr, &words));
+            StaticRam32x8Out { words, rdata }
         }
     }
 }

@@ -1,30 +1,25 @@
-// Zero-dependency browser driver for `silicon_wasm.wasm` (compiled on ops-1 from pure Rust!).
+// Zero-dependency 3D Silicon Architecture & Foundry Sign-Off Workbench driving `silicon_wasm.wasm`.
 
-const BTN_LEFT = 1 << 0;
-const BTN_RIGHT = 1 << 1;
-const BTN_RESET = 1 << 2;
-const BTN_AI_AUTO = 1 << 3;
-
-const BLOCK_COLORS = [
-  "#38bdf8", "#34d399", "#a78bfa", "#fb923c",
-  "#f472b6", "#facc15", "#2dd4bf", "#818cf8",
-  "#fb7185", "#4ade80", "#60a5fa", "#e879f9"
-];
+const ROLE_COLORS = {
+  0: "#38bdf8", // Compute
+  1: "#34d399", // Memory
+  2: "#f59e0b", // Control
+  3: "#94a3b8", // Router
+  4: "#a78bfa", // Neuron
+  5: "#2dd4bf", // Synapse
+  6: "#60a5fa", // SystolicPE
+};
 
 let wasm = null;
 let meta = null;
-let viewMode = "hybrid"; // "hybrid" | "thermal" | "floorplan"
-let paused = false;
-let autoPilot = true;
-let keyMask = 0;
-let cyclesPerFrame = 140;
-let hoverPos = null;
+let layerMode = "hybrid"; // "hybrid" | "topology" | "heat"
+let yaw = 0.62;
+let pitch = 0.56;
+let explodeFactor = 1.0;
+let dragging = false;
+let dragLast = null;
 let animTime = 0;
-
-// Sparkline history (last 120 frames)
-const tempHist = [];
-const powerHist = [];
-const MAX_HIST = 140;
+let frameCounter = 0;
 
 const $ = (id) => document.getElementById(id);
 
@@ -34,116 +29,114 @@ async function boot() {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   wasm = instance.exports;
   wasm.wasm_init();
-  refreshMeta();
   setupUI();
-  buildRamGrid();
+  refreshMeta();
   requestAnimationFrame(tick);
 }
 
 function refreshMeta() {
   const ptr = wasm.wasm_meta_json_ptr();
   const len = wasm.wasm_meta_json_len();
-  const slice = new Uint8Array(wasm.memory.buffer, ptr, len);
-  meta = JSON.parse(new TextDecoder().decode(slice));
+  meta = JSON.parse(new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, ptr, len)));
 
-  $("bTransistors").textContent = `${meta.transistors.toLocaleString()} T (${meta.pmos}P / ${meta.nmos}N)`;
+  $("bTransistors").textContent = `${meta.transistors.toLocaleString()} T (${meta.num_tiers}-Tier 3D)`;
   $("bErc").textContent = meta.erc_pass ? `ERC: PASS (${meta.cccs} CCCs)` : "ERC: FAIL";
-  $("bNode").textContent = meta.node;
-  $("vDieDims").textContent = `${meta.die_w_um.toFixed(1)} × ${meta.die_h_um.toFixed(1)} µm (${meta.area_um2.toFixed(0)} µm²)`;
-  $("vLightSpeed").textContent = `c_Si = ${meta.lightspeed_um_ps.toFixed(1)} µm/ps`;
-  $("vLongWire").textContent = `${meta.longest_wire_um.toFixed(1)} µm`;
-  $("vHorizon").textContent = `${meta.lightspeed_horizon_1ghz_mm.toFixed(1)} mm`;
+  $("bErc").className = "badge " + (meta.erc_pass ? "ok" : "fail");
+  $("bSat").textContent = meta.sat.proven ? `SAT: PROVEN UNSAT (${meta.sat.clauses} cl)` : "SAT: FAIL";
+  $("bDrc").textContent = meta.drc.passed ? `Foundry DRC: PASS (${meta.drc.yield_pct.toFixed(1)}% Y)` : `Foundry DRC: FAIL`;
+  $("bDrc").className = "badge " + (meta.drc.passed ? "ok" : "fail");
+  $("bSignOffFmax").textContent = `SS Fmax: ${(meta.pvt.signoff_fmax / 1000).toFixed(2)} GHz`;
+  $("vArchTag").textContent = `${meta.name} | ${meta.die_w_um.toFixed(1)}×${meta.die_h_um.toFixed(1)} µm × ${meta.num_tiers} tiers`;
+  $("vFoundryShort").textContent = meta.foundry.split("+")[0].trim();
+  $("vCoolShort").textContent = meta.cooling_name;
 
-  // Populate ROM disassembly view
-  const romEl = $("romView");
-  romEl.innerHTML = "";
-  meta.rom.forEach((line, idx) => {
-    const div = document.createElement("div");
-    div.className = "rom-line";
-    div.id = "rom_" + idx;
-    div.textContent = line;
-    romEl.appendChild(div);
-  });
-}
-
-function buildRamGrid() {
-  const g = $("ramGrid");
-  g.innerHTML = "";
-  for (let i = 0; i < 16; i++) {
-    const c = document.createElement("div");
-    c.className = "ram-cell" + (i < 8 ? " fb" : "");
-    c.innerHTML = `<div class="ra">M${i.toString(16).toUpperCase()}</div><div class="rv" id="ram_${i}">00</div>`;
-    g.appendChild(c);
+  // DRC violations + Fab Process Flow
+  const vEl = $("drcViolations");
+  if (meta.drc.violations.length > 0) {
+    vEl.innerHTML = meta.drc.violations.map((v) => `<div class="viol">✖ ${v}</div>`).join("");
+  } else {
+    vEl.innerHTML = `<div style="color:#34d399;font-family:monospace;font-size:11px">✔ All Foundry DRC Rules Satisfied (${meta.vert_wires} vertical 3D bonds)</div>`;
   }
-}
+  $("fabFlow").innerHTML = meta.drc.flow.map((s) => `<div>${s}</div>`).join("");
 
-function syncButtons() {
-  let mask = keyMask;
-  if (autoPilot && (keyMask & (BTN_LEFT | BTN_RIGHT)) === 0) {
-    mask |= BTN_AI_AUTO;
-  }
-  wasm.wasm_set_buttons(mask);
+  // PVT Sign-Off Table
+  $("pvtBody").innerHTML = meta.pvt.corners.map((c) => `
+    <tr>
+      <td>${c.name}</td>
+      <td>${c.t}°C</td>
+      <td>${c.vdd.toFixed(2)}V</td>
+      <td>${c.gate_ps.toFixed(1)}</td>
+      <td>${c.wire_ps.toFixed(2)}</td>
+      <td>${c.fmax >= 1000 ? (c.fmax / 1000).toFixed(2) + " GHz" : c.fmax.toFixed(0) + " MHz"}</td>
+      <td style="color:${c.hold_ok ? '#34d399' : '#fb7185'}">${c.hold_ps.toFixed(1)} ps ${c.hold_ok ? 'PASS' : 'FAIL'}</td>
+    </tr>`).join("");
+
+  $("mPdn").textContent = meta.pvt.pdn;
+  $("mIr").textContent = `${meta.pvt.ir_mv.toFixed(1)} mV (${meta.pvt.ir_pct.toFixed(2)}%)`;
+  $("mIr").className = "v " + (meta.pvt.ir_pass ? "ok" : "hot");
+  $("mSat").textContent = `${meta.sat.proven ? "PROVEN" : "FAIL"} (${meta.sat.decisions} dec)`;
+
+  // Lithography Panel
+  const L = meta.litho;
+  $("vLithoStatus").textContent = L.ok ? `${L.passes}x Mask PASS` : "UNRESOLVABLE";
+  $("vLithoStatus").style.color = L.ok ? "#34d399" : "#fb7185";
+  $("mCdMin").textContent = `${L.cd_min.toFixed(1)} nm (λ=${L.lambda}nm)`;
+  $("mDof").textContent = `${L.dof.toFixed(1)} nm`;
+  $("mGatePitch").textContent = `${L.gate_nm.toFixed(0)} / ${L.pitch_nm.toFixed(0)} nm`;
+  $("mMasks").textContent = L.ok ? `${L.passes}x | ${L.epe_pct.toFixed(0)}% EPE` : "FAIL";
+  $("mMasks").className = "v " + (L.ok ? "ok" : "hot");
+  $("lithoNotes").textContent = L.notes;
+
+  // Wafer & 120-Defect Table
+  $("mYield").textContent = `${meta.drc.yield_pct.toFixed(1)}% (${meta.drc.good_dies} dies)`;
+  $("mCost").textContent = `$${meta.drc.cost_usd.toFixed(2)}`;
+  $("mVertDens").textContent = `${meta.drc.vert_dens.toFixed(0)} / ${meta.drc.max_vert_dens.toFixed(0)} /mm²`;
+  $("mTsvKoz").textContent = `${meta.drc.tsv_koz_pct.toFixed(1)}%`;
+
+  $("defectBody").innerHTML = meta.defects.regimes.map((r) => `
+    <tr>
+      <td>${r.label}</td>
+      <td>${r.p_pct < 0.01 ? r.p_pct.toFixed(4) : r.p_pct.toFixed(2)}%</td>
+      <td>${r.broken.toFixed(1)}</td>
+      <td style="color:${r.raw > 50 ? '#34d399' : '#fb7185'}">${r.raw.toFixed(0)}%</td>
+      <td style="color:${r.harv > 50 ? '#38e8ff' : '#fbbf24'}">${r.harv.toFixed(0)}%</td>
+      <td>${r.live.toFixed(1)}%</td>
+    </tr>`).join("");
+
+  $("vCSi").textContent = `${meta.c_si_um_ps.toFixed(1)} µm/ps`;
+  $("vWireLens").textContent = `${meta.avg_wire_um.toFixed(1)} / ${meta.longest_wire_um.toFixed(1)} µm`;
+
+  renderWaferCanvas();
+  renderDefectCanvas();
 }
 
 function setupUI() {
-  // Program tabs
-  const progNames = ["SILICON PONG", "FIBONACCI", "FACTORIAL (MUL)", "COLLATZ(19)"];
-  document.querySelectorAll("#progBtns button").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("#progBtns button").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      const pid = Number(btn.dataset.prog);
-      $("progTag").textContent = progNames[pid];
-      wasm.wasm_load_program(pid);
-      if (pid === 0) {
-        cyclesPerFrame = 140;
-        $("sSpeed").value = 140;
-        $("vSpeed").textContent = "140 cyc/f";
-      } else {
-        cyclesPerFrame = 4;
-        $("sSpeed").value = 4;
-        $("vSpeed").textContent = "4 cyc/f";
-      }
-      refreshMeta();
-      syncButtons();
-    };
+  const bindGroup = (selector, attr, fn) => {
+    document.querySelectorAll(selector).forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll(selector).forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        fn(btn.getAttribute(attr));
+      };
+    });
+  };
+
+  bindGroup("#archBtns button", "data-arch", (v) => { wasm.wasm_select_arch(Number(v)); refreshMeta(); });
+  bindGroup("[data-layer]", "data-layer", (v) => { layerMode = v; });
+  bindGroup("#foundryBtns button", "data-foundry", (v) => { wasm.wasm_set_foundry(Number(v)); refreshMeta(); });
+  bindGroup("#coolBtns button", "data-cool", (v) => { wasm.wasm_set_cooling_loc(Number(v)); refreshMeta(); });
+  bindGroup("#scannerBtns button", "data-scan", (v) => { wasm.wasm_set_scanner(Number(v)); refreshMeta(); });
+  bindGroup("#deckTabs button", "data-tab", (v) => {
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+    $("tab-" + v).classList.add("active");
+    if (v === "wafer") { renderWaferCanvas(); renderDefectCanvas(); }
+    if (v === "bench") { renderParetoAndBench(); }
   });
 
-  // View mode buttons
-  document.querySelectorAll("[data-view]").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("[data-view]").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      viewMode = btn.dataset.view;
-    };
-  });
-
-  // Process node buttons
-  document.querySelectorAll("#nodeBtns button").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("#nodeBtns button").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      wasm.wasm_set_process_node(Number(btn.dataset.node));
-      refreshMeta();
-    };
-  });
-
-  // Cooling buttons
-  const coolNames = ["Passive Heatsink", "Active Air Fan", "Liquid Microchannel", "Cryogenic LN2 (-196°C)"];
-  document.querySelectorAll("#coolBtns button").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("#coolBtns button").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      const cid = Number(btn.dataset.cool);
-      $("vCoolName").textContent = coolNames[cid];
-      wasm.wasm_set_cooling(cid);
-    };
-  });
-
-  // Sliders
-  $("sSpeed").oninput = (e) => {
-    cyclesPerFrame = Number(e.target.value);
-    $("vSpeed").textContent = `${cyclesPerFrame} cyc/f`;
+  $("sFreq").oninput = (e) => {
+    const v = Number(e.target.value);
+    $("vFreq").textContent = v >= 1000 ? `${(v / 1000).toFixed(2)} GHz` : `${v} MHz`;
+    wasm.wasm_set_target_freq_mhz(v);
   };
   $("sScale").oninput = (e) => {
     const v = Number(e.target.value);
@@ -151,104 +144,22 @@ function setupUI() {
     wasm.wasm_set_routing_scale(v);
     refreshMeta();
   };
-  $("sFreq").oninput = (e) => {
-    const v = Number(e.target.value);
-    $("vFreq").textContent = v >= 1000 ? `${(v / 1000).toFixed(2)} GHz` : `${v} MHz`;
-    wasm.wasm_set_target_freq_mhz(v);
-  };
-  $("sAmb").oninput = (e) => {
-    const v = Number(e.target.value);
-    $("vAmb").textContent = `${v} °C`;
-    wasm.wasm_set_ambient_c(v);
+  $("sExplode").oninput = (e) => {
+    explodeFactor = Number(e.target.value);
+    $("vExplode").textContent = `${explodeFactor.toFixed(1)}×`;
   };
 
-  // Pause / Step / Reset / Auto-pilot
-  $("btnPause").onclick = () => {
-    paused = !paused;
-    $("btnPause").textContent = paused ? "Paused" : "Running";
-    $("btnPause").classList.toggle("active", !paused);
-  };
-  $("btnStep").onclick = () => {
-    paused = true;
-    $("btnPause").textContent = "Paused";
-    $("btnPause").classList.remove("active");
-    syncButtons();
-    wasm.wasm_step_frame(1, 0.016);
-  };
-  $("btnReset").onclick = () => {
-    wasm.wasm_reset();
-    tempHist.length = 0;
-    powerHist.length = 0;
-  };
-  $("btnAuto").onclick = () => {
-    autoPilot = !autoPilot;
-    $("btnAuto").textContent = autoPilot ? "AI Auto-Pilot: ON" : "AI Auto-Pilot: OFF";
-    $("btnAuto").classList.toggle("active", autoPilot);
-    syncButtons();
-  };
-
-  // On-screen directional buttons
-  const bindHold = (el, bit) => {
-    const down = () => {
-      autoPilot = false;
-      $("btnAuto").textContent = "AI Auto-Pilot: OFF";
-      $("btnAuto").classList.remove("active");
-      keyMask |= bit;
-      el.classList.add("active");
-      syncButtons();
-    };
-    const up = () => {
-      keyMask &= ~bit;
-      el.classList.remove("active");
-      syncButtons();
-    };
-    el.addEventListener("pointerdown", down);
-    window.addEventListener("pointerup", up);
-  };
-  bindHold($("btnLeft"), BTN_LEFT);
-  bindHold($("btnRight"), BTN_RIGHT);
-
-  // Keyboard controls (ArrowLeft / ArrowRight / A / D / R)
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") {
-      autoPilot = false;
-      $("btnAuto").textContent = "AI Auto-Pilot: OFF";
-      $("btnAuto").classList.remove("active");
-      keyMask |= BTN_LEFT;
-      $("btnLeft").classList.add("active");
-      syncButtons();
-    } else if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") {
-      autoPilot = false;
-      $("btnAuto").textContent = "AI Auto-Pilot: OFF";
-      $("btnAuto").classList.remove("active");
-      keyMask |= BTN_RIGHT;
-      $("btnRight").classList.add("active");
-      syncButtons();
-    } else if (e.key === "r" || e.key === "R") {
-      wasm.wasm_reset();
-    }
-  });
-  window.addEventListener("keyup", (e) => {
-    if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") {
-      keyMask &= ~BTN_LEFT;
-      $("btnLeft").classList.remove("active");
-      syncButtons();
-    } else if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") {
-      keyMask &= ~BTN_RIGHT;
-      $("btnRight").classList.remove("active");
-      syncButtons();
-    }
-  });
-
-  // Die hover tooltip
-  const dieCanvas = $("dieCanvas");
-  dieCanvas.addEventListener("mousemove", (e) => {
-    const rect = dieCanvas.getBoundingClientRect();
-    hoverPos = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-  });
-  dieCanvas.addEventListener("mouseleave", () => {
-    hoverPos = null;
-    $("dieTooltip").style.display = "none";
+  // 3D Orbit Drag on Isometric Canvas
+  const c = $("isoCanvas");
+  c.addEventListener("pointerdown", (e) => { dragging = true; dragLast = { x: e.clientX, y: e.clientY }; });
+  window.addEventListener("pointerup", () => { dragging = false; });
+  window.addEventListener("pointermove", (e) => {
+    if (!dragging || !dragLast) return;
+    const dx = e.clientX - dragLast.x;
+    const dy = e.clientY - dragLast.y;
+    dragLast = { x: e.clientX, y: e.clientY };
+    yaw += dx * 0.008;
+    pitch = Math.max(0.22, Math.min(1.25, pitch + dy * 0.006));
   });
 }
 
@@ -257,114 +168,42 @@ function tick(ts) {
   const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 0.016;
   lastTs = ts;
   animTime += dt;
+  frameCounter++;
 
-  if (!paused) {
-    syncButtons();
-    wasm.wasm_step_frame(cyclesPerFrame, dt);
+  wasm.wasm_step_frame(16, dt);
+  if (frameCounter % 40 === 0) {
+    wasm.wasm_refresh_meta();
+    refreshMeta();
   }
 
-  // Read live zero-copy views from WASM linear memory
   const mem = wasm.memory.buffer;
-  const ram = new Uint8Array(mem, wasm.wasm_ram_ptr(), 16);
-  const regs = new Uint8Array(mem, wasm.wasm_regs_ptr(), 8);
-  const metrics = new Float32Array(mem, wasm.wasm_metrics_ptr(), 16);
+  const m = new Float32Array(mem, wasm.wasm_metrics_ptr(), 16);
   const tw = wasm.wasm_thermal_w();
   const th = wasm.wasm_thermal_h();
-  const thermal = new Float32Array(mem, wasm.wasm_thermal_ptr(), tw * th);
+  const nz = wasm.wasm_num_tiers();
+  const therm = new Float32Array(mem, wasm.wasm_thermal3d_ptr(), tw * th * nz);
+  const tierPeaks = new Float32Array(mem, wasm.wasm_tier_peaks_ptr(), nz);
   const act = new Float32Array(mem, wasm.wasm_block_activity_ptr(), wasm.wasm_block_count());
 
-  renderGame(ram);
-  renderDie(thermal, tw, th, act);
-  renderTelemetry(regs, ram, metrics);
-  renderChart(metrics);
+  renderIso3D(therm, tw, th, nz, act);
+  renderLiveTelemetry(m, tierPeaks);
+  if ($("tab-bench").classList.contains("active") && frameCounter % 20 === 0) {
+    renderParetoAndBench(m);
+  }
 
   requestAnimationFrame(tick);
 }
 
-function renderGame(ram) {
-  const canvas = $("gameCanvas");
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width;
-  const H = canvas.height;
-  ctx.fillStyle = "#040810";
-  ctx.fillRect(0, 0, W, H);
-
-  const cell = W / 8;
-  const isPong = meta.program_id === 0;
-
-  for (let y = 0; y < 8; y++) {
-    const rowByte = ram[y];
-    for (let x = 0; x < 8; x++) {
-      const on = ((rowByte >> x) & 1) !== 0;
-      const px = x * cell;
-      const py = y * cell;
-
-      // Subtle dark LED bezel
-      ctx.fillStyle = "#0c1424";
-      ctx.fillRect(px + 3, py + 3, cell - 6, cell - 6);
-
-      if (on) {
-        let color = "#38f29e";
-        let glow = "rgba(56, 242, 158, 0.7)";
-        if (isPong) {
-          if (y === 7) {
-            color = "#38e8ff";
-            glow = "rgba(56, 232, 255, 0.85)";
-          } else {
-            color = "#ffb84d";
-            glow = "rgba(255, 184, 77, 0.95)";
-          }
-        }
-        ctx.save();
-        ctx.shadowColor = glow;
-        ctx.shadowBlur = 14;
-        ctx.fillStyle = color;
-        ctx.fillRect(px + 5, py + 5, cell - 10, cell - 10);
-        ctx.restore();
-      }
-    }
-  }
-
-  // Update score & ball readout
-  if (isPong) {
-    $("gScore").textContent = ram[13];
-    $("gHigh").textContent = ram[15];
-    $("gBall").textContent = `${ram[8]},${ram[9]}`;
-  } else {
-    $("gScore").textContent = ram[13];
-    $("gHigh").textContent = ram[15];
-    $("gBall").textContent = "MEM";
-  }
+function tempColor(t, alpha) {
+  const u = Math.max(0, Math.min(1, (t - 20) / 95));
+  const r = Math.round(25 + u * 230);
+  const g = Math.round(u < 0.5 ? 120 + u * 160 : 200 - (u - 0.5) * 320);
+  const b = Math.round(230 * (1 - u));
+  return `rgba(${r},${Math.max(20, g)},${b},${alpha})`;
 }
 
-function tempToRgba(t, tMin, tMax, alpha) {
-  const u = Math.max(0, Math.min(1, (t - tMin) / Math.max(1, tMax - tMin)));
-  // Cryo cyan -> deep blue -> purple -> red -> orange -> white-hot yellow
-  const stops = [
-    [0.0, [0, 212, 255]],
-    [0.22, [29, 78, 216]],
-    [0.45, [109, 40, 217]],
-    [0.70, [220, 38, 38]],
-    [0.86, [245, 158, 11]],
-    [1.0, [254, 240, 138]],
-  ];
-  let lo = stops[0], hi = stops[stops.length - 1];
-  for (let i = 0; i < stops.length - 1; i++) {
-    if (u >= stops[i][0] && u <= stops[i + 1][0]) {
-      lo = stops[i];
-      hi = stops[i + 1];
-      break;
-    }
-  }
-  const f = (u - lo[0]) / Math.max(1e-6, hi[0] - lo[0]);
-  const r = Math.round(lo[1][0] + (hi[1][0] - lo[1][0]) * f);
-  const g = Math.round(lo[1][1] + (hi[1][1] - lo[1][1]) * f);
-  const b = Math.round(lo[1][2] + (hi[1][2] - lo[1][2]) * f);
-  return `rgba(${r},${g},${b},${alpha})`;
-}
-
-function renderDie(thermal, tw, th, act) {
-  const canvas = $("dieCanvas");
+function renderIso3D(therm, tw, th, nz, act) {
+  const canvas = $("isoCanvas");
   const dpr = window.devicePixelRatio || 1;
   const cw = canvas.clientWidth;
   const ch = canvas.clientHeight;
@@ -375,235 +214,174 @@ function renderDie(thermal, tw, th, act) {
   const ctx = canvas.getContext("2d");
   ctx.save();
   ctx.scale(dpr, dpr);
-
-  ctx.fillStyle = "#050912";
+  ctx.fillStyle = "#040810";
   ctx.fillRect(0, 0, cw, ch);
 
-  const pad = 28;
-  const availW = cw - pad * 2;
-  const availH = ch - pad * 2;
-  const scale = Math.min(availW / meta.die_w_um, availH / meta.die_h_um);
-  const ox = (cw - meta.die_w_um * scale) * 0.5;
-  const oy = (ch - meta.die_h_um * scale) * 0.5;
-  const diePxW = meta.die_w_um * scale;
-  const diePxH = meta.die_h_um * scale;
+  const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+  const sinP = Math.sin(pitch), cosP = Math.cos(pitch);
+  const span = Math.max(meta.die_w_um, meta.die_h_um, 1);
+  const baseScale = Math.min(cw * 0.42, ch * 0.44) / (span * 0.65);
+  const tierGapPx = (nz > 1 ? Math.min(82, (ch * 0.52) / Math.max(1, nz - 1)) : 0) * explodeFactor;
+  const cx0 = cw * 0.5;
+  const cy0 = ch * 0.52 + (nz - 1) * tierGapPx * 0.42;
 
-  // Silicon substrate frame + micrometer rulers
-  ctx.strokeStyle = "#263b5c";
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(ox - 2, oy - 2, diePxW + 4, diePxH + 4);
-  ctx.fillStyle = "#6c84a6";
-  ctx.font = "10px monospace";
-  ctx.fillText(`0 µm`, ox, oy - 8);
-  ctx.fillText(`${meta.die_w_um.toFixed(1)} µm`, ox + diePxW - 48, oy - 8);
-  ctx.fillText(`${meta.die_h_um.toFixed(1)} µm`, ox, oy + diePxH + 14);
+  const proj = (xUm, yUm, zTier) => {
+    const nx = xUm - meta.die_w_um * 0.5;
+    const ny = yUm - meta.die_h_um * 0.5;
+    const rx = nx * cosY - ny * sinY;
+    const ry = nx * sinY + ny * cosY;
+    return [
+      cx0 + rx * baseScale,
+      cy0 + ry * baseScale * sinP - zTier * tierGapPx * cosP,
+    ];
+  };
 
-  // Determine dynamic color range (supports Cryo LN2 down to -196C AND hot thermal runs!)
-  let minT = Infinity, maxT = -Infinity;
-  for (let i = 0; i < thermal.length; i++) {
-    if (thermal[i] < minT) minT = thermal[i];
-    if (thermal[i] > maxT) maxT = thermal[i];
+  const drawQuad = (x, y, w, h, z, fill, stroke, lw = 1) => {
+    const p0 = proj(x, y, z);
+    const p1 = proj(x + w, y, z);
+    const p2 = proj(x + w, y + h, z);
+    const p3 = proj(x, y + h, z);
+    ctx.beginPath();
+    ctx.moveTo(p0[0], p0[1]);
+    ctx.lineTo(p1[0], p1[1]);
+    ctx.lineTo(p2[0], p2[1]);
+    ctx.lineTo(p3[0], p3[1]);
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+  };
+
+  // Bottom Coldplate if Dual-Side Cooling
+  if (meta.cooling_id === 1) {
+    drawQuad(-meta.die_w_um * 0.08, -meta.die_h_um * 0.08, meta.die_w_um * 1.16, meta.die_h_um * 1.16, -0.35, "rgba(180, 110, 60, 0.28)", "#d97706", 1.5);
   }
-  const scaleMin = Math.min(0, Math.floor(minT / 20) * 20);
-  const scaleMax = Math.max(115, Math.ceil(maxT / 10) * 10);
-  $("heatMin").textContent = `${scaleMin}°C`;
-  $("heatMax").textContent = `${scaleMax}°C`;
 
-  // 1. Draw 2D Thermal Field (underlay in hybrid/thermal modes)
-  if (viewMode === "thermal" || viewMode === "hybrid") {
-    const cellW = diePxW / tw;
-    const cellH = diePxH / th;
-    const alpha = viewMode === "thermal" ? 0.92 : 0.48;
-    for (let gy = 0; gy < th; gy++) {
-      for (let gx = 0; gx < tw; gx++) {
-        const t = thermal[gy * tw + gx];
-        ctx.fillStyle = tempToRgba(t, scaleMin, scaleMax, alpha);
-        ctx.fillRect(ox + gx * cellW, oy + gy * cellH, cellW + 0.7, cellH + 0.7);
+  // Draw tiers from bottom (0) to top (nz - 1)
+  for (let z = 0; z < nz; z++) {
+    // Silicon substrate slab
+    drawQuad(0, 0, meta.die_w_um, meta.die_h_um, z, "rgba(12, 20, 36, 0.86)", "#2c4670", 1.5);
+
+    // Tier label
+    const lp = proj(-meta.die_w_um * 0.08, meta.die_h_um * 0.5, z);
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "bold 10px monospace";
+    ctx.fillText(`T${z}`, lp[0] - 18, lp[1] + 3);
+
+    // Thermal overlay on tier z
+    if (layerMode !== "topology") {
+      const cwUm = meta.die_w_um / tw;
+      const chUm = meta.die_h_um / th;
+      const alpha = layerMode === "heat" ? 0.78 : 0.42;
+      const sliceOff = z * tw * th;
+      for (let gy = 0; gy < th; gy += 2) {
+        for (let gx = 0; gx < tw; gx += 2) {
+          const t = therm[sliceOff + gy * tw + gx];
+          drawQuad(gx * cwUm, gy * chUm, cwUm * 2, chUm * 2, z, tempColor(t, alpha), null);
+        }
       }
     }
-  }
 
-  // 2. Draw Physical Floorplan Blocks
-  let hoveredBlock = null;
-  for (let i = 0; i < meta.blocks.length; i++) {
-    const b = meta.blocks[i];
-    const bx = ox + b.x * scale;
-    const by = oy + b.y * scale;
-    const bw = b.w * scale;
-    const bh = b.h * scale;
-    const col = BLOCK_COLORS[i % BLOCK_COLORS.length];
-    const activity = act[i] || 0;
-
-    if (hoverPos && hoverPos.x >= bx && hoverPos.x <= bx + bw && hoverPos.y >= by && hoverPos.y <= by + bh) {
-      hoveredBlock = { b, bx, by, bw, bh, activity, i };
-    }
-
-    if (viewMode === "floorplan") {
-      ctx.fillStyle = `rgba(14, 24, 42, 0.88)`;
-      ctx.fillRect(bx, by, bw, bh);
-    } else if (viewMode === "hybrid") {
-      ctx.fillStyle = `rgba(8, 14, 26, ${0.42 - activity * 0.18})`;
-      ctx.fillRect(bx, by, bw, bh);
-    }
-
-    // Glowing active silicon border
-    ctx.strokeStyle = col;
-    ctx.lineWidth = hoveredBlock && hoveredBlock.i === i ? 2.5 : (1.1 + activity * 1.4);
-    ctx.strokeRect(bx, by, bw, bh);
-
-    // Block label if large enough
-    if (bw > 44 && bh > 22) {
-      ctx.fillStyle = "#f1f5f9";
-      ctx.font = "bold 10px monospace";
-      const label = b.name.length > 16 ? b.name.slice(0, 15) + "…" : b.name;
-      ctx.fillText(label, bx + 5, by + 13);
-      if (bh > 34) {
-        ctx.fillStyle = "#a5b8d4";
+    // Blocks on tier z
+    for (let i = 0; i < meta.blocks.length; i++) {
+      const b = meta.blocks[i];
+      if (b.z !== z) continue;
+      const col = ROLE_COLORS[b.role] || "#38bdf8";
+      const a = act[i] || 0;
+      const fill = layerMode === "heat" ? `rgba(10,16,30,0.18)` : `${col}${Math.round(35 + a * 95).toString(16).padStart(2, "0")}`;
+      drawQuad(b.x, b.y, b.w, b.h, z, fill, col, 1.0 + a * 1.4);
+      if (meta.blocks.length <= 24) {
+        const cp = proj(b.x + b.w * 0.5, b.y + b.h * 0.5, z);
+        ctx.fillStyle = "#f8fafc";
         ctx.font = "9px monospace";
-        ctx.fillText(`${b.pmos + b.nmos}T`, bx + 5, by + 25);
+        ctx.fillText(b.name.slice(0, 11), cp[0] - 24, cp[1] + 3);
+      }
+    }
+
+    // Inter-Tier Silicon Microfluidic Water Channels between tier z and z+1!
+    if (meta.cooling_id === 2 && z + 1 < nz) {
+      const zm = z + 0.5;
+      for (let k = 1; k <= 4; k++) {
+        const y = (k / 5) * meta.die_h_um;
+        const pA = proj(0, y, zm);
+        const pB = proj(meta.die_w_um, y, zm);
+        ctx.strokeStyle = "rgba(56, 232, 255, 0.35)";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(pA[0], pA[1]);
+        ctx.lineTo(pB[0], pB[1]);
+        ctx.stroke();
       }
     }
   }
 
-  // 3. Draw Manhattan Interconnect Links + Animated Speed-of-Light EM Wave Packets!
-  if (viewMode !== "thermal") {
-    const topLinks = meta.links.slice(0, 18);
-    for (let li = 0; li < topLinks.length; li++) {
-      const l = topLinks[li];
+  // Draw 3D Interconnects (Vertical SoIC-X Copper Pillars + Long-Range 3D Axons + Signal Pulses!)
+  if (layerMode !== "heat") {
+    for (let li = 0; li < meta.links.length; li++) {
+      const l = meta.links[li];
       const a = meta.blocks[l.src];
       const c = meta.blocks[l.dst];
       if (!a || !c) continue;
-      const ax = ox + (a.x + a.w * 0.5) * scale;
-      const ay = oy + (a.y + a.h * 0.5) * scale;
-      const cx = ox + (c.x + c.w * 0.5) * scale;
-      const cy = oy + (c.y + c.h * 0.5) * scale;
-      const mx = cx;
-      const my = ay;
+      const pA = proj(a.x + a.w * 0.5, a.y + a.h * 0.5, a.z);
+      const pC = proj(c.x + c.w * 0.5, c.y + c.h * 0.5, c.z);
 
-      const wireActivity = Math.max(act[l.src] || 0, act[l.dst] || 0);
-      ctx.strokeStyle = `rgba(56, 232, 255, ${0.14 + Math.min(0.45, l.wires * 0.025) + wireActivity * 0.25})`;
-      ctx.lineWidth = Math.min(3.0, 0.8 + Math.log2(l.wires + 1) * 0.55);
+      ctx.strokeStyle = l.long
+        ? "rgba(244, 114, 182, 0.45)"
+        : l.vert
+        ? "rgba(251, 191, 36, 0.55)"
+        : "rgba(56, 232, 255, 0.28)";
+      ctx.lineWidth = l.vert ? 1.5 : 1.0;
+      if (l.vert && !l.long) ctx.setLineDash([3, 2]);
       ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(mx, my);
-      ctx.lineTo(cx, cy);
+      ctx.moveTo(pA[0], pA[1]);
+      ctx.lineTo(pC[0], pC[1]);
       ctx.stroke();
+      ctx.setLineDash([]);
 
-      // Animated EM photon/signal pulse traveling along the Manhattan wire!
-      const speed = 1.4 / Math.max(0.3, Math.sqrt(l.len_um / 25));
-      const u = (animTime * speed + li * 0.17) % 1.0;
-      const seg1 = Math.abs(mx - ax);
-      const seg2 = Math.abs(cy - my);
-      const tot = Math.max(1e-3, seg1 + seg2);
-      const dist = u * tot;
-      let px, py;
-      if (dist <= seg1) {
-        const f = dist / Math.max(1e-3, seg1);
-        px = ax + (mx - ax) * f;
-        py = ay;
-      } else {
-        const f = (dist - seg1) / Math.max(1e-3, seg2);
-        px = mx;
-        py = my + (cy - my) * f;
-      }
-      ctx.fillStyle = wireActivity > 0.12 ? "#fde047" : "#38e8ff";
+      // Speed-of-light EM wave packet traveling along 3D wire!
+      const u = (animTime * 1.25 + li * 0.13) % 1.0;
+      const px = pA[0] + (pC[0] - pA[0]) * u;
+      const py = pA[1] + (pC[1] - pA[1]) * u;
+      ctx.fillStyle = l.long ? "#f472b6" : l.vert ? "#fde047" : "#38e8ff";
       ctx.beginPath();
-      ctx.arc(px, py, 2.2 + wireActivity * 1.4, 0, Math.PI * 2);
+      ctx.arc(px, py, l.vert ? 2.4 : 1.8, 0, Math.PI * 2);
       ctx.fill();
     }
   }
 
-  // 4. Hotspot crosshair indicator
-  let hotIdx = 0;
-  for (let i = 1; i < thermal.length; i++) {
-    if (thermal[i] > thermal[hotIdx]) hotIdx = i;
-  }
-  const hx = ox + ((hotIdx % tw) + 0.5) / tw * diePxW;
-  const hy = oy + (Math.floor(hotIdx / tw) + 0.5) / th * diePxH;
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.arc(hx, hy, 5, 0, Math.PI * 2);
-  ctx.stroke();
-
-  // Hover tooltip
-  const tip = $("dieTooltip");
-  if (hoveredBlock) {
-    const { b, activity } = hoveredBlock;
-    const gx = Math.min(tw - 1, Math.max(0, Math.floor(((b.x + b.w * 0.5) / meta.die_w_um) * tw)));
-    const gy = Math.min(th - 1, Math.max(0, Math.floor(((b.y + b.h * 0.5) / meta.die_h_um) * th)));
-    const locT = thermal[gy * tw + gx];
-    tip.textContent =
-      `Module : ${b.name}\n` +
-      `MOSFETs: ${b.pmos + b.nmos} (${b.pmos}P / ${b.nmos}N)\n` +
-      `Area   : ${b.area.toFixed(1)} µm²\n` +
-      `Switch : ${(activity * 100).toFixed(1)}% active\n` +
-      `Temp   : ${locT.toFixed(1)} °C`;
-    tip.style.display = "block";
-    tip.style.left = Math.min(cw - 190, hoverPos.x + 14) + "px";
-    tip.style.top = Math.max(8, hoverPos.y - 10) + "px";
-  } else {
-    tip.style.display = "none";
+  // Top Coldplate / Two-Phase Immersion Hardware Visual
+  if (meta.cooling_id === 0 || meta.cooling_id === 1) {
+    drawQuad(-meta.die_w_um * 0.08, -meta.die_h_um * 0.08, meta.die_w_um * 1.16, meta.die_h_um * 1.16, nz - 0.58, "rgba(217, 119, 6, 0.22)", "#f59e0b", 1.6);
+    const tp = proj(meta.die_w_um * 0.5, 0, nz - 0.58);
+    ctx.fillStyle = "#fbbf24";
+    ctx.font = "bold 10px monospace";
+    ctx.fillText("COPPER COLDPLATE (TOP)", tp[0] - 68, tp[1] - 6);
+  } else if (meta.cooling_id === 3) {
+    ctx.strokeStyle = "rgba(56, 232, 255, 0.35)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(10, 10, cw - 20, ch - 20);
+    ctx.fillStyle = "#38e8ff";
+    ctx.font = "bold 10px monospace";
+    ctx.fillText("TWO-PHASE DIELECTRIC IMMERSION BATH", 18, 26);
   }
 
   ctx.restore();
 }
 
-let lastPcEl = null;
-function renderTelemetry(regs, ram, m) {
-  const [r0, r1, r2, r3, pc, halted, flags] = regs;
-  $("rPC").textContent = pc.toString().padStart(2, "0") + (halted ? " HLT" : "");
-  $("r0").textContent = r0.toString(16).toUpperCase().padStart(2, "0") + ` (${r0})`;
-  $("r1").textContent = r1.toString(16).toUpperCase().padStart(2, "0") + ` (${r1})`;
-  $("r23").textContent = `${r2.toString(16).toUpperCase().padStart(2, "0")} / ${r3.toString(16).toUpperCase().padStart(2, "0")}`;
-  $("vFlags").textContent = `Z:${flags & 1} C:${(flags >> 1) & 1} N:${(flags >> 2) & 1} V:${(flags >> 3) & 1}`;
-
-  // Highlight active ROM line
-  if (lastPcEl) lastPcEl.classList.remove("cur");
-  const curEl = $("rom_" + pc);
-  if (curEl) {
-    curEl.classList.add("cur");
-    lastPcEl = curEl;
-  }
-
-  // Update 16-byte RAM hex grid
-  for (let i = 0; i < 16; i++) {
-    const el = $("ram_" + i);
-    if (el) el.textContent = ram[i].toString(16).toUpperCase().padStart(2, "0");
-  }
-
+function renderLiveTelemetry(m, tierPeaks) {
   const peakT = m[2];
-  const dynP = m[4];
-  const leakP = m[5];
   const totP = m[6];
   const effFreq = m[7];
-  const throttled = m[8] > 0.5;
-  const peakPd = m[9];
+  const effGops = m[9];
   const gatePs = m[10];
-  const lightPs = m[11] * 2.5;
-  const rcPs = m[12] * 2.5;
-  const fmax = m[13];
-  const totTogglesM = m[1];
+  const lightPs = m[11] * 1.6;
+  const rcPs = m[12] * 1.6;
 
-  $("bFmax").textContent = fmax >= 1000 ? `Fmax: ${(fmax / 1000).toFixed(2)} GHz` : `Fmax: ${fmax.toFixed(0)} MHz`;
-  $("bThrottle").classList.toggle("hidden", !throttled);
-
-  const elT = $("mPeakT");
-  elT.textContent = `${peakT.toFixed(1)} °C`;
-  elT.className = "v " + (peakT >= 95 ? "hot" : peakT >= 65 ? "warm" : peakT < 10 ? "cool" : "ok");
-
+  $("mPeakT").textContent = `${peakT.toFixed(1)} °C`;
+  $("mPeakT").className = "v " + (peakT >= 100 ? "hot" : peakT >= 70 ? "warm" : "ok");
   $("mEffFreq").textContent = effFreq >= 1000 ? `${(effFreq / 1000).toFixed(2)} GHz` : `${effFreq.toFixed(0)} MHz`;
-  // Realizable sustained performance: bounded by BOTH silicon Fmax (gate+lightspeed+RC) AND thermal throttle!
-  const sustainedMhz = Math.min(effFreq, fmax);
-  $("mMips").textContent = sustainedMhz >= 1000 ? `${(sustainedMhz / 1000).toFixed(2)} GIPS` : `${sustainedMhz.toFixed(0)} MIPS`;
-  const gopsPerW = totP > 0.001 ? sustainedMhz / totP : 0; // MIPS / mW == GOPS / W!
-  $("mEff").textContent = `${gopsPerW.toFixed(0)} GOPS/W`;
-  $("mDynP").textContent = `${dynP.toFixed(2)} mW`;
-  $("mLeakP").textContent = `${leakP.toFixed(3)} mW`;
-  $("mPd").textContent = `${peakPd.toFixed(1)} W/cm²`;
-  $("mToggles").textContent = `${totTogglesM.toFixed(2)} M`;
+  $("mGops").textContent = `${effGops.toFixed(1)} GOPS`;
+  $("mPower").textContent = `${totP.toFixed(2)} mW`;
 
-  // Timing stacked bar (Gate vs Lightspeed EM vs Elmore RC)
   const totPs = Math.max(0.1, gatePs + lightPs + rcPs);
   $("barGate").style.width = `${(gatePs / totPs) * 100}%`;
   $("barLight").style.width = `${Math.max(1.5, (lightPs / totPs) * 100)}%`;
@@ -612,75 +390,164 @@ function renderTelemetry(regs, ram, m) {
   $("vLightPs").textContent = `${lightPs.toFixed(3)} ps`;
   $("vRcPs").textContent = `${rcPs.toFixed(2)} ps`;
 
-  if (!paused) {
-    tempHist.push(peakT);
-    powerHist.push(totP);
-    if (tempHist.length > MAX_HIST) {
-      tempHist.shift();
-      powerHist.shift();
-    }
+  const strip = $("tierStrip");
+  strip.innerHTML = "";
+  for (let z = 0; z < tierPeaks.length; z++) {
+    const t = tierPeaks[z];
+    const col = t >= 100 ? "#fb7185" : t >= 70 ? "#fbbf24" : "#34d399";
+    const div = document.createElement("div");
+    div.className = "tier-pill";
+    div.innerHTML = `<span style="color:#7c93b2">Tier Z${z}</span><b style="color:${col}">${t.toFixed(1)}°C</b>`;
+    strip.appendChild(div);
   }
 }
 
-function renderChart(m) {
-  const c = $("chartCanvas");
+function renderWaferCanvas() {
+  const c = $("waferCanvas");
   const ctx = c.getContext("2d");
-  const W = c.width;
-  const H = c.height;
-  ctx.fillStyle = "#060a12";
+  const W = c.width, H = c.height, R = W * 0.45, cx = W * 0.5, cy = H * 0.5;
+  ctx.fillStyle = "#050912";
   ctx.fillRect(0, 0, W, H);
 
-  if (tempHist.length < 2) return;
-
-  const minT = Math.min(-10, ...tempHist) - 5;
-  const maxT = Math.max(120, ...tempHist) + 5;
-  const yOfT = (t) => H - 10 - ((t - minT) / Math.max(1, maxT - minT)) * (H - 22);
-
-  // Red Tj_max = 105C throttle threshold line
-  const yThr = yOfT(105);
-  ctx.strokeStyle = "rgba(255, 77, 109, 0.55)";
-  ctx.setLineDash([4, 3]);
+  // 300mm Silicon Wafer outline + notch
+  ctx.fillStyle = "#0e1a30";
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.moveTo(0, yThr);
-  ctx.lineTo(W, yThr);
+  ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.fill();
   ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.fillStyle = "rgba(255, 77, 109, 0.85)";
+
+  // Draw reticle dies with deterministic Stapper clustered defects!
+  const step = 14;
+  const yieldFrac = meta.drc.yield_pct / 100;
+  let idx = 0;
+  for (let y = -R + 8; y < R - 8; y += step) {
+    for (let x = -R + 8; x < R - 8; x += step) {
+      if ((x + step * 0.5) ** 2 + (y + step * 0.5) ** 2 > (R - 5) ** 2) continue;
+      idx++;
+      // Pseudo-random clustered defect pattern
+      const h = Math.abs(Math.sin(idx * 12.9898 + meta.arch_id * 78.233) * 43758.5453) % 1;
+      const radialPen = Math.sqrt(x * x + y * y) / R;
+      const p = h * (1.12 - radialPen * 0.25);
+      let col = "#34d399"; // Gold 100% die
+      if (p > yieldFrac + 0.08) col = "#fb7185"; // Scrap
+      else if (p > yieldFrac * 0.88) col = "#fbbf24"; // NVIDIA-style Harvested bin!
+      ctx.fillStyle = col;
+      ctx.fillRect(cx + x, cy + y, step - 2, step - 2);
+    }
+  }
+  ctx.fillStyle = "#e2ecf8";
+  ctx.font = "bold 10px monospace";
+  ctx.fillText("300mm WAFER MAP", 8, 14);
+}
+
+function renderDefectCanvas() {
+  const c = $("defectCanvas");
+  const ctx = c.getContext("2d");
+  const W = c.width, H = c.height;
+  ctx.fillStyle = "#050912";
+  ctx.fillRect(0, 0, W, H);
+
+  const regs = meta.defects.regimes;
+  const n = regs.length;
+  const bw = (W - 36) / n;
+  for (let i = 0; i < n; i++) {
+    const r = regs[i];
+    const x = 20 + i * bw;
+    const hRaw = (r.raw / 100) * (H - 34);
+    const hHarv = (r.harv / 100) * (H - 34);
+    ctx.fillStyle = "#34d399";
+    ctx.fillRect(x, H - 18 - hRaw, bw * 0.36, hRaw);
+    ctx.fillStyle = "#38e8ff";
+    ctx.fillRect(x + bw * 0.4, H - 18 - hHarv, bw * 0.36, hHarv);
+    ctx.fillStyle = "#7c93b2";
+    ctx.font = "9px monospace";
+    const lbl = r.p_pct < 0.01 ? "Fab" : `${r.p_pct < 1 ? r.p_pct : Math.round(r.p_pct)}%`;
+    ctx.fillText(lbl, x + 4, H - 5);
+  }
+  ctx.fillStyle = "#34d399";
   ctx.font = "9px monospace";
-  ctx.fillText("Tj_max 105°C", 4, Math.max(10, yThr - 3));
-
-  // Peak Temp curve
-  ctx.strokeStyle = "#ffb84d";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  for (let i = 0; i < tempHist.length; i++) {
-    const x = (i / (MAX_HIST - 1)) * W;
-    const y = yOfT(tempHist[i]);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-
-  // Power curve (scaled to bottom half)
-  const maxP = Math.max(1, ...powerHist) * 1.15;
-  ctx.strokeStyle = "#38e8ff";
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  for (let i = 0; i < powerHist.length; i++) {
-    const x = (i / (MAX_HIST - 1)) * W;
-    const y = H - 8 - (powerHist[i] / maxP) * (H * 0.45);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-
-  ctx.fillStyle = "#ffb84d";
-  ctx.fillText(`Tj ${m[2].toFixed(1)}°C`, W - 78, 12);
+  ctx.fillText("■ Raw Monolithic Yield", 8, 12);
   ctx.fillStyle = "#38e8ff";
-  ctx.fillText(`P ${m[6].toFixed(1)}mW`, W - 78, 24);
+  ctx.fillText(`■ Harvested Yield (${meta.defects.spare_pct}% spare)`, 155, 12);
+}
+
+function renderParetoAndBench(liveMetrics) {
+  const m = liveMetrics || new Float32Array(wasm.memory.buffer, wasm.wasm_metrics_ptr(), 16);
+  const fmaxGhz = m[13] / 1000;
+  const opsPerCyc = meta.arch_id === 0 ? 64 : meta.arch_id === 1 ? 32 : meta.arch_id === 2 ? 6 : meta.arch_id === 3 ? 4 : 1;
+  const peakGops = fmaxGhz * opsPerCyc;
+  const powerW = Math.max(0.002, m[6] / 1000);
+  const myArea = Math.max(1e-5, meta.footprint_mm2);
+  const myRow = {
+    name: `★ ${meta.name} (ACTIVE)`,
+    node: meta.foundry.split("+")[0].trim(),
+    t_str: `${(meta.transistors / 1e3).toFixed(1)}K`,
+    area: myArea,
+    ghz: fmaxGhz,
+    mt_mm2: (meta.transistors / 1e6) / myArea,
+    gops_mm2: peakGops / myArea,
+    gops_w: peakGops / powerW,
+    isSelf: true,
+  };
+
+  const rows = [myRow, ...meta.industry.map((r) => ({
+    name: r.name,
+    node: r.node,
+    t_str: r.t_b >= 1000 ? `${(r.t_b / 1000).toFixed(1)}T` : `${r.t_b.toFixed(1)}B`,
+    area: r.area,
+    ghz: r.ghz,
+    mt_mm2: r.mt_mm2,
+    gops_mm2: r.gops_mm2,
+    gops_w: r.gops_w,
+    isSelf: false,
+  }))];
+
+  $("benchBody").innerHTML = rows.map((r) => `
+    <tr class="${r.isSelf ? 'highlight' : ''}">
+      <td>${r.name}</td>
+      <td>${r.node}</td>
+      <td>${r.t_str}</td>
+      <td>${r.area < 0.1 ? r.area.toFixed(5) : r.area.toFixed(1)}</td>
+      <td>${r.ghz.toFixed(2)} GHz</td>
+      <td>${r.mt_mm2.toFixed(1)}</td>
+      <td>${r.gops_mm2.toFixed(1)}</td>
+      <td>${r.gops_w.toFixed(0)}</td>
+    </tr>`).join("");
+
+  // Log-Log Pareto Scatter Plot: GOPS/mm^2 (X) vs GOPS/W (Y)
+  const c = $("paretoCanvas");
+  const ctx = c.getContext("2d");
+  const W = c.width, H = c.height;
+  ctx.fillStyle = "#050912";
+  ctx.fillRect(0, 0, W, H);
+
+  const padL = 54, padB = 26, padT = 16, padR = 24;
+  ctx.strokeStyle = "#1d2c46";
+  ctx.strokeRect(padL, padT, W - padL - padR, H - padT - padB);
+  ctx.fillStyle = "#7c93b2";
+  ctx.font = "10px monospace";
+  ctx.fillText("LOG10(GOPS / mm² Area Density) →", W * 0.4, H - 7);
+  ctx.fillText("GOPS/W", 6, padT + 10);
+
+  const lx = (v) => padL + ((Math.log10(Math.max(1, v)) - 0) / 6.5) * (W - padL - padR);
+  const ly = (v) => H - padB - ((Math.log10(Math.max(1, v)) - 0) / 5.5) * (H - padT - padB);
+
+  for (const r of rows) {
+    const x = Math.max(padL + 6, Math.min(W - padR - 6, lx(r.gops_mm2)));
+    const y = Math.max(padT + 8, Math.min(H - padB - 6, ly(r.gops_w)));
+    ctx.fillStyle = r.isSelf ? "#38e8ff" : "#fbbf24";
+    ctx.beginPath();
+    ctx.arc(x, y, r.isSelf ? 6 : 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = r.isSelf ? "#38e8ff" : "#cbd5e1";
+    ctx.font = r.isSelf ? "bold 10px monospace" : "9.5px monospace";
+    ctx.fillText(r.name.replace("★ ", "").split(" (")[0], x + 8, y + 3);
+  }
 }
 
 boot().catch((err) => {
   console.error(err);
-  $("bTransistors").textContent = "WASM load error: " + err.message;
+  $("bTransistors").textContent = "WASM error: " + err.message;
 });

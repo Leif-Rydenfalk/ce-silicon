@@ -9,4 +9,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 silicon-core = { path = "../silicon-core" }
+silicon-std = { path = "../silicon-std" }
 silicon-cpu = { path = "../silicon-cpu" }

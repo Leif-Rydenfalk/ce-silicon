@@ -58,6 +58,17 @@ pub fn mux16_bus<const W: usize>(
     mux2_bus(b, sel.bit::<3>(), m0, m1)
 }
 
+pub fn mux32_bus<const W: usize>(
+    b: &mut CircuitBuilder,
+    sel: Bus<5>,
+    d: &[Bus<W>; 32],
+) -> Bus<W> {
+    let lo_sel = sel.slice::<0, 4>();
+    let m0 = mux16_bus(b, lo_sel, std::array::from_fn(|i| d[i]));
+    let m1 = mux16_bus(b, lo_sel, std::array::from_fn(|i| d[i + 16]));
+    mux2_bus(b, sel.bit::<4>(), m0, m1)
+}
+
 silicon_module! {
     /// 2-to-4 One-Hot CMOS Decoder (`Bus<2> -> Bus<4>`).
     pub module Decoder2 (name = "decoder2") {
