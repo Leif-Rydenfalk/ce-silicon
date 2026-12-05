@@ -1,0 +1,9 @@
+[package]
+name = "silicon-cpu"
+version.workspace = true
+edition.workspace = true
+description = "Layer 4: Real-transistor SiCore-8 microprocessor, macro assembler, and playable Silicon Pong game built on silicon-core + silicon-std"
+
+[dependencies]
+silicon-core = { path = "../silicon-core" }
+silicon-std = { path = "../silicon-std" }

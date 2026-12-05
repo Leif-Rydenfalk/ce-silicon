@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ce-silicon — Real-Transistor Silicon Designer, Thermal &amp; Lightspeed Emulator</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <h1>ce-silicon <span>// Zero-Dep Rust Silicon Designer, Thermal &amp; Lightspeed WASM Studio</span></h1>
+    </div>
+    <div class="badges">
+      <div class="badge cyan" id="bTransistors">Loading WASM...</div>
+      <div class="badge ok" id="bErc">ERC: —</div>
+      <div class="badge" id="bNode">7nm FinFET</div>
+      <div class="badge" id="bFmax">Fmax: —</div>
+      <div class="badge warn hidden" id="bThrottle">THERMAL THROTTLE ACTIVE</div>
+    </div>
+  </header>
+
+  <main>
+    <!-- LEFT COLUMN: PLAYABLE TRANSISTOR GAME & ARCHITECTURAL INSPECTOR -->
+    <section class="col">
+      <div class="card">
+        <div class="card-title">
+          <span>Real-Transistor Display (RAM[0..7] Flip-Flops)</span>
+          <strong id="progTag">SILICON PONG</strong>
+        </div>
+
+        <div class="btn-row" id="progBtns">
+          <button class="active" data-prog="0">Pong Game</button>
+          <button data-prog="1">Fibonacci</button>
+          <button data-prog="2">Factorial</button>
+          <button data-prog="3">Collatz</button>
+        </div>
+
+        <div class="game-wrap">
+          <canvas id="gameCanvas" width="320" height="320"></canvas>
+          <div class="score-bar">
+            <span>SCORE: <b id="gScore">0</b></span>
+            <span class="hi">HIGH: <b id="gHigh">0</b></span>
+            <span>BALL: <b id="gBall">3,2</b></span>
+          </div>
+          <div class="btn-row" style="width:100%">
+            <button class="pad-btn" id="btnLeft">&larr; LEFT</button>
+            <button class="pad-btn" id="btnRight">RIGHT &rarr;</button>
+          </div>
+          <div class="btn-row" style="width:100%">
+            <button class="green active" id="btnAuto" style="flex:1">AI Auto-Pilot: ON</button>
+            <button id="btnReset">Reset CPU</button>
+          </div>
+          <div class="hint">Keys: <b>&larr;/&rarr;</b> or <b>A/D</b> to take manual control &bull; <b>R</b> to reset</div>
+        </div>
+
+        <div class="btn-row">
+          <button id="btnPause" class="active" style="flex:1">Running</button>
+          <button id="btnStep">Step +1 Cyc</button>
+        </div>
+        <div class="slider-group">
+          <div class="slider-head">
+            <span>Emulation Speed (cycles/frame)</span>
+            <span class="val" id="vSpeed">140 cyc/f</span>
+          </div>
+          <input type="range" id="sSpeed" min="1" max="800" value="140" />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Live Silicon Registers &amp; Instruction Stream</span>
+          <strong id="vFlags">Z:0 C:0 N:0 V:0</strong>
+        </div>
+        <div class="regs-grid">
+          <div class="reg-box"><div class="rn">PC</div><div class="rv" id="rPC">00</div></div>
+          <div class="reg-box"><div class="rn">R0</div><div class="rv" id="r0">00</div></div>
+          <div class="reg-box"><div class="rn">R1</div><div class="rv" id="r1">00</div></div>
+          <div class="reg-box"><div class="rn">R2 / R3</div><div class="rv" id="r23">00 / 00</div></div>
+        </div>
+        <div class="rom-view" id="romView"></div>
+        <div class="ram-grid" id="ramGrid"></div>
+      </div>
+    </section>
+
+    <!-- CENTER COLUMN: 2D DIE FLOORPLAN + LIGHTSPEED TOPOLOGY + LIVE THERMAL HEATMAP -->
+    <section class="col">
+      <div class="card">
+        <div class="card-title">
+          <span>2D Physical Silicon Die, Speed-of-Light Wires &amp; Thermal Heatmap</span>
+          <div class="btn-row">
+            <button class="active" data-view="hybrid">Hybrid</button>
+            <button data-view="thermal">Thermal</button>
+            <button data-view="floorplan">Topology</button>
+          </div>
+        </div>
+
+        <div class="die-stage">
+          <canvas id="dieCanvas"></canvas>
+          <div class="tooltip" id="dieTooltip"></div>
+        </div>
+
+        <div class="heat-scale">
+          <span id="heatMin">-20&deg;C</span>
+          <div class="heat-bar"></div>
+          <span id="heatMax">120&deg;C</span>
+        </div>
+
+        <div class="card-title" style="margin-top:4px">
+          <span>Critical Path &amp; Speed-of-Light Interconnect Budget</span>
+          <strong id="vLightSpeed">c_Si = 182.4 &mu;m/ps</strong>
+        </div>
+
+        <div class="timing-bar">
+          <div class="t-seg t-gate" id="barGate" style="width:70%"></div>
+          <div class="t-seg t-light" id="barLight" style="width:15%"></div>
+          <div class="t-seg t-rc" id="barRc" style="width:15%"></div>
+        </div>
+
+        <div class="legend">
+          <span><i class="dot" style="background:#38bdf8"></i>CMOS Gate Delay: <b id="vGatePs">—</b></span>
+          <span><i class="dot" style="background:#fde047"></i>Lightspeed EM Flight: <b id="vLightPs">—</b></span>
+          <span><i class="dot" style="background:#f43f5e"></i>Metal Elmore RC: <b id="vRcPs">—</b></span>
+          <span>Longest Bus: <b id="vLongWire">—</b></span>
+          <span>1 GHz Light Horizon: <b id="vHorizon">—</b></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT COLUMN: PROCESS NODE, COOLING, THERMAL OSCILLOSCOPE & TELEMETRY -->
+    <section class="col">
+      <div class="card">
+        <div class="card-title">
+          <span>Process Technology &amp; Die Topology</span>
+          <strong id="vDieDims">—</strong>
+        </div>
+        <div class="btn-row" id="nodeBtns">
+          <button data-node="0">130nm SkyWater</button>
+          <button data-node="1">28nm CMOS</button>
+          <button class="active" data-node="2">7nm FinFET</button>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-head">
+            <span>Die / Chiplet Routing Scale</span>
+            <span class="val" id="vScale">2.0&times;</span>
+          </div>
+          <input type="range" id="sScale" min="1" max="30" step="0.5" value="2" />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Thermal &amp; Cooling Physics</span>
+          <strong id="vCoolName">Active Air Fan</strong>
+        </div>
+
+        <div class="btn-row" id="coolBtns">
+          <button data-cool="0">Passive Fin</button>
+          <button class="active" data-cool="1">Air Fan</button>
+          <button data-cool="2">Liquid Loop</button>
+          <button data-cool="3">Cryo LN2</button>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-head">
+            <span>Target Clock Frequency</span>
+            <span class="val" id="vFreq">800 MHz</span>
+          </div>
+          <input type="range" id="sFreq" min="50" max="5000" step="25" value="800" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-head">
+            <span>Ambient Room Temp</span>
+            <span class="val" id="vAmb">25 &deg;C</span>
+          </div>
+          <input type="range" id="sAmb" min="-20" max="55" step="1" value="25" />
+        </div>
+
+        <canvas id="chartCanvas" width="300" height="120"></canvas>
+
+        <div class="metrics-grid">
+          <div class="metric"><div class="k">Peak Junction Tj</div><div class="v ok" id="mPeakT">—</div></div>
+          <div class="metric"><div class="k">Effective Clock</div><div class="v cool" id="mEffFreq">—</div></div>
+          <div class="metric"><div class="k">Sustained Perf</div><div class="v ok" id="mMips">—</div></div>
+          <div class="metric"><div class="k">Perf / Watt</div><div class="v cool" id="mEff">—</div></div>
+          <div class="metric"><div class="k">Dynamic Power</div><div class="v" id="mDynP">—</div></div>
+          <div class="metric"><div class="k">Leakage Power</div><div class="v" id="mLeakP">—</div></div>
+          <div class="metric"><div class="k">Power Density</div><div class="v" id="mPd">—</div></div>
+          <div class="metric"><div class="k">Transistor Toggles</div><div class="v cool" id="mToggles">—</div></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

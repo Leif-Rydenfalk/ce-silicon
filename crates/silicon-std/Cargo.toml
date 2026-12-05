@@ -1,0 +1,8 @@
+[package]
+name = "silicon-std"
+version.workspace = true
+edition.workspace = true
+description = "Recursive, compile-time-safe CMOS standard cell, datapath, arithmetic, and memory library built on silicon-core"
+
+[dependencies]
+silicon-core = { path = "../silicon-core" }

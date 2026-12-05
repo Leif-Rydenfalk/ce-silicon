@@ -1,0 +1,12 @@
+[package]
+name = "silicon-wasm"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency WebAssembly bridge for live browser visualization & real-time transistor CPU gaming"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+silicon-core = { path = "../silicon-core" }
+silicon-cpu = { path = "../silicon-cpu" }

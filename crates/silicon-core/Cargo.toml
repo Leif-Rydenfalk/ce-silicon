@@ -1,0 +1,7 @@
+[package]
+name = "silicon-core"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency compile-time-safe transistor-level silicon builder, lightspeed topology & thermal physics engine, and ultrafast simulator"
+
+[dependencies]

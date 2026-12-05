@@ -1,0 +1,10 @@
+[package]
+name = "silicon-cli"
+version.workspace = true
+edition.workspace = true
+description = "Native CLI validator, emulator, thermal/lightspeed analyzer, and benchmark suite for ce-silicon"
+
+[dependencies]
+silicon-core = { path = "../silicon-core" }
+silicon-std = { path = "../silicon-std" }
+silicon-cpu = { path = "../silicon-cpu" }
