@@ -1,14 +1,18 @@
 pub mod benchmarks;
 pub mod bist;
 pub mod defects;
+pub mod design_harness;
 pub mod fast_sim;
 pub mod formal_sat;
 pub mod foundry;
+pub mod gds_tapeout;
 pub mod lithography;
 pub mod macros;
 pub mod mask_export;
+pub mod memory_wall;
 pub mod netlist;
 pub mod pvt_signoff;
+pub mod rtl_fpga;
 pub mod switch_sim;
 pub mod thermal;
 pub mod topology;
@@ -26,16 +30,32 @@ pub mod prelude {
         inject_transistor_faults, run_defect_campaign, DefectCampaignReport, DefectScenarioResult,
         FastRng,
     };
+    pub use crate::design_harness::{
+        validate_and_benchmark_design, DesignSpec, DesignValidationReport, RealWorldPeerRow,
+    };
     pub use crate::fast_sim::{CompiledSilicon, FastSiliconSim, Simd64SiliconSim};
     pub use crate::formal_sat::{
         prove_combinational_equivalence, FormalEquivReport, SatResult, SatSolver,
     };
     pub use crate::foundry::{FoundryDrcReport, FoundrySpec};
+    pub use crate::gds_tapeout::{
+        encode_binary_gdsii, run_130nm_physical_tapeout, verify_binary_gdsii, GdsLayer,
+        LayoutRect, PhysicalLayout130nm, PhysicalTapeoutReport,
+    };
     pub use crate::lithography::{LithographyReport, LithographyScanner};
     pub use crate::mask_export::{generate_litho_masks, LithoMaskPackage, MaskRectNm};
+    pub use crate::memory_wall::{
+        evaluate_memory_wall, run_memory_wall_analysis, HardwareMemoryTarget, LlmScaleSpec,
+        MemoryWallRow, ModelCompressionArch, HARDWARE_TARGETS, MODEL_ARCH_CANDIDATES,
+        REAL_LLM_SCALES,
+    };
     pub use crate::netlist::{Circuit, CircuitBuilder, DriveStrength, MosKind, NetId, ProcessNode};
     pub use crate::pvt_signoff::{
         emit_ngspice_calibration_deck, IrDropResult, PvtCornerResult, SignOffReport,
+    };
+    pub use crate::rtl_fpga::{
+        emit_synthesizable_sv_package, synthesize_and_simulate_fpga, FpgaBoardSpec,
+        FpgaSynthReport, RtlFpgaSim, FPGA_BOARDS,
     };
     pub use crate::switch_sim::{LogicVal, SwitchSim};
     pub use crate::thermal::{CoolingSystem, ThermalEngine};

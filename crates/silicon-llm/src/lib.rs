@@ -12,10 +12,14 @@
 //!    systolic array), asserting **0 bit-exact mismatches** and benchmarking **SiCore-AI32 Silicon
 //!    vs Native Host CPU (Apple M1 / ARM64)**!
 
+pub mod real_scale_bench;
+pub use real_scale_bench::{run_real_100m_streaming_benchmark, RealHostStreamingRow};
+
 use silicon_compiler::{CompiledKernel, SiliconCompiler, TensorOp};
 use silicon_core::prelude::*;
 use silicon_cpu::{
     compare_ai_chip_candidates, ref_relu_quant, AiChipComparisonRow, SiCoreAi32,
+    SiCoreResilientAi, SiliconFaultMap,
 };
 use std::time::Instant;
 
@@ -1372,6 +1376,368 @@ pub fn train_and_verify_on_silicon(steps: usize) -> TrainAndSiliconBenchReport {
     )
 }
 
+/// Report from running our real Causal Transformer LLM on **imperfect, half-broken silicon**
+/// (e.g., 50% of PEs & paths dead + TMR lane 0 dead — "no CPU is perfect at all!").
+#[derive(Clone, Debug)]
+pub struct ImperfectSiliconLlmReport {
+    pub fault_pct: f64,
+    pub pe_grid_ascii: String,
+    pub alive_pes: usize,
+    pub dead_pes: usize,
+    pub tmr_control_exact: bool,
+    pub tmr_fault_flag_raised: bool,
+    pub resilient_transistors: usize,
+    pub compiler_fmask_instr: String,
+    pub compiler_harvest_cycles: u64,
+    // Mode 0: Naive unprotected model dropped onto 50%-dead paths (how conventional chips collapse!)
+    pub naive_broken_loss: f32,
+    pub naive_broken_response: String,
+    // Mode A: Hardware-Harvested Real-Transistor `SiCoreResilientAi` (TMR + Per-PE Bypass + Fault-Aware Compiler)
+    pub harvested_silicon_response: String,
+    pub harvested_host_ref_response: String,
+    pub harvested_tokens_generated: usize,
+    pub harvested_hw_passes: usize,
+    pub harvested_bit_exact_mismatches: usize,
+    pub harvested_sim_wall_ms: f64,
+    // Mode B: ZERO-BYPASS Unmasked Hard-Dead-Path Fault-Aware Muon Training!
+    pub unmasked_dead_path_pct: f64,
+    pub fault_aware_muon_final_loss: f32,
+    pub fault_aware_muon_response: String,
+}
+
+impl ImperfectSiliconLlmReport {
+    pub fn to_json_line(&self, label: &str) -> String {
+        let esc = |s: &str| -> String {
+            s.chars()
+                .map(|c| match c {
+                    '"' | '\\' | '\n' => ' ',
+                    _ => c,
+                })
+                .collect()
+        };
+        format!(
+            "{{\"label\":\"{}\",\"fault_pct\":{:.1},\"alive_pes\":{},\"dead_pes\":{},\
+            \"tmr_control_exact\":{},\"tmr_fault_flag_raised\":{},\"resilient_transistors\":{},\
+            \"naive_broken_loss\":{:.4},\"naive_broken_response\":\"{}\",\
+            \"harvested_silicon_response\":\"{}\",\"harvested_tokens\":{},\"harvested_hw_passes\":{},\
+            \"harvested_bit_exact_mismatches\":{},\"unmasked_dead_path_pct\":{:.1},\
+            \"fault_aware_muon_loss\":{:.4},\"fault_aware_muon_response\":\"{}\"}}",
+            label,
+            self.fault_pct,
+            self.alive_pes,
+            self.dead_pes,
+            self.tmr_control_exact,
+            self.tmr_fault_flag_raised,
+            self.resilient_transistors,
+            self.naive_broken_loss,
+            esc(&self.naive_broken_response),
+            esc(&self.harvested_silicon_response),
+            self.harvested_tokens_generated,
+            self.harvested_hw_passes,
+            self.harvested_bit_exact_mismatches,
+            self.unmasked_dead_path_pct,
+            self.fault_aware_muon_final_loss,
+            esc(&self.fault_aware_muon_response)
+        )
+    }
+}
+
+/// Apply a deterministic permanent stuck-at-0 hardware fault mask (`dead_frac` of all elements hard-killed!)
+fn make_dead_path_mask(len: usize, dead_frac: f64, seed: u64) -> Vec<f32> {
+    let mut rng = Rng64::new(seed);
+    let thresh = dead_frac.clamp(0.0, 0.85);
+    (0..len)
+        .map(|_| {
+            let u = ((rng.next_u64() >> 40) as f64) / ((1u32 << 24) as f64);
+            if u < thresh { 0.0f32 } else { 1.0f32 }
+        })
+        .collect()
+}
+
+fn apply_mask_to_mat(mat: &mut Mat, mask: &[f32]) {
+    for (v, &m) in mat.data.iter_mut().zip(mask.iter()) {
+        *v *= m;
+    }
+}
+
+/// Execute ONE real W4A8 linear projection directly on **imperfect `SiCoreResilientAi` real
+/// NMOS/PMOS transistors** with `faults.dead_pe_count()` PEs poisoned & bypassed (`pe_dead = 1`)!
+fn linear_w4a8_on_resilient_silicon(
+    chip: &SiCoreResilientAi,
+    sim: &mut FastSiliconSim,
+    faults: &SiliconFaultMap,
+    x_f32: &[f32],
+    w_q4: &[i8],
+    w_scales: &[f32],
+    k_dim: usize,
+    n_dim: usize,
+    do_relu: bool,
+    passes_counter: &mut usize,
+    mismatches: &mut usize,
+) -> Vec<f32> {
+    let (x_i8, x_scale) = quantize_act_i8(x_f32);
+    let (hw_acc, passes) =
+        chip.exec_fault_tolerant_matvec(sim, faults, &x_i8, w_q4, k_dim, n_dim);
+    *passes_counter += passes;
+
+    // Bit-exact verification against software integer dot-product!
+    let mut out = vec![0.0f32; n_dim];
+    for c in 0..n_dim {
+        let mut sw_acc: i32 = 0;
+        for r in 0..k_dim {
+            sw_acc += (x_i8[r] as i32) * (w_q4[r * n_dim + c] as i32);
+        }
+        if hw_acc[c] != sw_acc {
+            *mismatches += 1;
+        }
+        let val = (hw_acc[c] as f32) * (x_scale * w_scales[c]);
+        out[c] = if do_relu { val.max(0.0) } else { val };
+    }
+    out
+}
+
+/// Run the full **Imperfect / Half-Broken Silicon LLM Experiment** (`fault_pct` e.g. `50.0`%):
+/// 1. Shows naive model collapse when 50% of paths die without fault tolerance.
+/// 2. Runs **Mode A (Hardware-Harvested `SiCoreResilientAi`)** on REAL NMOS/PMOS transistors with
+///    50% of PEs poisoned & bypassed + TMR lane 0 dead → **0 bit-exact mismatches** and exact answer!
+/// 3. Runs **Mode B (Zero-Bypass Unmasked 50%-Dead-Path Fault-Aware Muon Training)** → Muon literally
+///    learns around 50% permanently dead weights/paths and STILL produces a coherent English answer!
+pub fn run_imperfect_silicon_llm_experiment(
+    fault_pct: f64,
+    steps: usize,
+    gen_tokens: usize,
+) -> ImperfectSiliconLlmReport {
+    let cfg = NanoLlmConfig::default();
+    let windows = make_training_windows(DEFAULT_QA_CORPUS, cfg.ctx_len);
+    let dead_frac = (fault_pct / 100.0).clamp(0.0, 0.75);
+
+    // 1. Train healthy Muon model first (baseline)
+    let mut healthy_model = NanoLlm::new(cfg.clone(), 0xC0DE_5111);
+    let n_steps = steps.max(40);
+    for step in 0..n_steps {
+        let decay = if step * 4 > n_steps * 3 { 0.55 } else { 1.0 };
+        healthy_model.train_step_windows(&windows, true, 0.055 * decay);
+    }
+
+    // 2. Create permanent unmasked dead-path hardware masks across ALL 6 Transformer matrices!
+    let m_q = make_dead_path_mask(healthy_model.w_q.data.len(), dead_frac, 101);
+    let m_dkv = make_dead_path_mask(healthy_model.w_dkv.data.len(), dead_frac, 202);
+    let m_o = make_dead_path_mask(healthy_model.w_o.data.len(), dead_frac, 303);
+    let m_ff1 = make_dead_path_mask(healthy_model.w_ff1.data.len(), dead_frac, 404);
+    let m_ff2 = make_dead_path_mask(healthy_model.w_ff2.data.len(), dead_frac, 505);
+    let m_head = make_dead_path_mask(healthy_model.w_head.data.len(), dead_frac, 606);
+
+    // Mode 0: Naive unprotected model dropped onto the dead-path chip (NO bypass, NO retraining!)
+    let mut naive_broken = healthy_model.clone();
+    apply_mask_to_mat(&mut naive_broken.w_q, &m_q);
+    apply_mask_to_mat(&mut naive_broken.w_dkv, &m_dkv);
+    apply_mask_to_mat(&mut naive_broken.w_o, &m_o);
+    apply_mask_to_mat(&mut naive_broken.w_ff1, &m_ff1);
+    apply_mask_to_mat(&mut naive_broken.w_ff2, &m_ff2);
+    apply_mask_to_mat(&mut naive_broken.w_head, &m_head);
+    let naive_broken_loss = {
+        let mut sum = 0.0f32;
+        for w in &windows {
+            sum += naive_broken.forward_backward(w, 1.0);
+        }
+        sum / (windows.len().max(1) as f32)
+    };
+    let naive_broken_response = naive_broken.generate_fp32(DEFAULT_PROMPT, 36);
+
+    // Mode B: ZERO-BYPASS Fault-Aware Muon Training DIRECTLY on top of the permanent dead paths!
+    let mut fault_aware = NanoLlm::new(cfg.clone(), 0xC0DE_5111);
+    let mut fault_aware_loss = 0.0f32;
+    let fa_steps = (n_steps as f64 * 1.25) as usize;
+    for step in 0..fa_steps {
+        apply_mask_to_mat(&mut fault_aware.w_q, &m_q);
+        apply_mask_to_mat(&mut fault_aware.w_dkv, &m_dkv);
+        apply_mask_to_mat(&mut fault_aware.w_o, &m_o);
+        apply_mask_to_mat(&mut fault_aware.w_ff1, &m_ff1);
+        apply_mask_to_mat(&mut fault_aware.w_ff2, &m_ff2);
+        apply_mask_to_mat(&mut fault_aware.w_head, &m_head);
+
+        let decay = if step * 4 > fa_steps * 3 { 0.55 } else { 1.0 };
+        fault_aware_loss = fault_aware.train_step_windows(&windows, true, 0.065 * decay);
+
+        // Enforce broken hardware rails remain permanently stuck at 0 after every Muon update!
+        apply_mask_to_mat(&mut fault_aware.w_q, &m_q);
+        apply_mask_to_mat(&mut fault_aware.w_dkv, &m_dkv);
+        apply_mask_to_mat(&mut fault_aware.w_o, &m_o);
+        apply_mask_to_mat(&mut fault_aware.w_ff1, &m_ff1);
+        apply_mask_to_mat(&mut fault_aware.w_ff2, &m_ff2);
+        apply_mask_to_mat(&mut fault_aware.w_head, &m_head);
+    }
+    let fault_aware_muon_response = fault_aware.generate_fp32(DEFAULT_PROMPT, 52);
+
+    // Mode A: Hardware-Harvested REAL-TRANSISTOR `SiCoreResilientAi` Execution (TMR + Per-PE Bypass)!
+    let faults = SiliconFaultMap::with_broken_fraction(dead_frac, 777);
+    let mut alive_mask_16 = 0u16;
+    for r in 0..4 {
+        for c in 0..4 {
+            if faults.pe_alive[r][c] {
+                alive_mask_16 |= 1u16 << (r * 4 + c);
+            }
+        }
+    }
+    let compiler = SiliconCompiler::new(4);
+    let inf_ops: Vec<TensorOp> = healthy_model
+        .to_tensor_ops()
+        .into_iter()
+        .filter(|op| !matches!(op, TensorOp::MuonStep { .. }))
+        .collect();
+    let harvested_kernel =
+        compiler.compile_for_imperfect_die("nano_llm_fault_harvested", &inf_ops, alive_mask_16);
+    let compiler_fmask_instr = harvested_kernel
+        .disassembly
+        .first()
+        .cloned()
+        .unwrap_or_default();
+
+    let chip = SiCoreResilientAi::build();
+    let rep = analyze_silicon(&chip.circuit);
+    let comp = CompiledSilicon::compile(&chip.circuit).expect("SiCoreResilientAi compile failed");
+    let mut sim = FastSiliconSim::from_compiled(comp);
+    chip.reset(&mut sim, &faults);
+    let (tmr_control_exact, tmr_fault_flag_raised) = chip.verify_tmr_control(&mut sim, &faults);
+
+    let qw = QuantizedNanoLlm::from_model(&healthy_model);
+    let (harvested_host_ref_response, _) =
+        generate_w4a8_autoregressive(&healthy_model, &qw, DEFAULT_PROMPT, gen_tokens, None);
+
+    // Run real-transistor autoregressive generation on `SiCoreResilientAi` with dead PEs poisoned & bypassed!
+    let d = healthy_model.cfg.d_model;
+    let dc = healthy_model.cfg.d_latent;
+    let ff = healthy_model.cfg.d_ff;
+    let v = healthy_model.cfg.vocab;
+    let inv_sqrt_dc = 1.0 / (dc as f32).sqrt();
+
+    let mut tokens: Vec<usize> = DEFAULT_PROMPT.bytes().map(char_to_id).collect();
+    let mut kv_cache: Vec<Vec<f32>> = Vec::with_capacity(healthy_model.cfg.ctx_len);
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let mut x = vec![0.0f32; d];
+        for i in 0..d {
+            x[i] = healthy_model.tok_emb.data[(tok % v) * d + i]
+                + healthy_model.pos_emb.data[pos * d + i];
+        }
+        kv_cache.push(linear_w4a8_host(&x, &qw.w_dkv.0, &qw.w_dkv.1, d, dc, false));
+    }
+
+    let mut harvested_silicon_response = String::new();
+    let mut harvested_tokens_generated = 0usize;
+    let mut harvested_hw_passes = 0usize;
+    let mut harvested_mismatches = 0usize;
+
+    let t_sim = Instant::now();
+    for step in 0..gen_tokens {
+        let pos = kv_cache.len() - 1;
+        let cur_tok = *tokens.last().unwrap() % v;
+        let mut x = vec![0.0f32; d];
+        for i in 0..d {
+            x[i] = healthy_model.tok_emb.data[cur_tok * d + i]
+                + healthy_model.pos_emb.data[pos * d + i];
+        }
+        if step > 0 {
+            kv_cache[pos] = linear_w4a8_on_resilient_silicon(
+                &chip, &mut sim, &faults, &x, &qw.w_dkv.0, &qw.w_dkv.1, d, dc, false,
+                &mut harvested_hw_passes, &mut harvested_mismatches,
+            );
+        }
+        let q_vec = linear_w4a8_on_resilient_silicon(
+            &chip, &mut sim, &faults, &x, &qw.w_q.0, &qw.w_q.1, d, dc, false,
+            &mut harvested_hw_passes, &mut harvested_mismatches,
+        );
+        let t_len = kv_cache.len();
+        let mut scores = vec![0.0f32; t_len];
+        let mut max_s = f32::NEG_INFINITY;
+        for s in 0..t_len {
+            let mut dot = 0.0f32;
+            for j in 0..dc {
+                dot += q_vec[j] * kv_cache[s][j];
+            }
+            scores[s] = dot * inv_sqrt_dc;
+            if scores[s] > max_s {
+                max_s = scores[s];
+            }
+        }
+        let mut sum_e = 0.0f32;
+        for s in 0..t_len {
+            scores[s] = (scores[s] - max_s).exp();
+            sum_e += scores[s];
+        }
+        let mut ctx_lat = vec![0.0f32; dc];
+        for s in 0..t_len {
+            let w = scores[s] / sum_e.max(1e-9);
+            for j in 0..dc {
+                ctx_lat[j] += w * kv_cache[s][j];
+            }
+        }
+        let att_out = linear_w4a8_on_resilient_silicon(
+            &chip, &mut sim, &faults, &ctx_lat, &qw.w_o.0, &qw.w_o.1, dc, d, false,
+            &mut harvested_hw_passes, &mut harvested_mismatches,
+        );
+        let h_att: Vec<f32> = (0..d).map(|i| x[i] + att_out[i]).collect();
+        let ffn = linear_w4a8_on_resilient_silicon(
+            &chip, &mut sim, &faults, &h_att, &qw.w_ff1.0, &qw.w_ff1.1, d, ff, true,
+            &mut harvested_hw_passes, &mut harvested_mismatches,
+        );
+        let ffn2 = linear_w4a8_on_resilient_silicon(
+            &chip, &mut sim, &faults, &ffn, &qw.w_ff2.0, &qw.w_ff2.1, ff, d, false,
+            &mut harvested_hw_passes, &mut harvested_mismatches,
+        );
+        let h_out: Vec<f32> = (0..d).map(|i| h_att[i] + ffn2[i]).collect();
+        let logits = linear_w4a8_on_resilient_silicon(
+            &chip, &mut sim, &faults, &h_out, &qw.w_head.0, &qw.w_head.1, d, v, false,
+            &mut harvested_hw_passes, &mut harvested_mismatches,
+        );
+        let next_id = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(1);
+        let ch = id_to_char(next_id);
+        harvested_tokens_generated += 1;
+        tokens.push(next_id);
+        if ch == '\n' {
+            break;
+        }
+        harvested_silicon_response.push(ch);
+        if kv_cache.len() < healthy_model.cfg.ctx_len {
+            kv_cache.push(vec![0.0f32; dc]);
+        } else {
+            break;
+        }
+    }
+    let harvested_sim_wall_ms = t_sim.elapsed().as_secs_f64() * 1e3;
+
+    if harvested_silicon_response != harvested_host_ref_response {
+        harvested_mismatches += 1;
+    }
+
+    ImperfectSiliconLlmReport {
+        fault_pct,
+        pe_grid_ascii: faults.ascii_grid(),
+        alive_pes: faults.alive_pe_count(),
+        dead_pes: faults.dead_pe_count(),
+        tmr_control_exact,
+        tmr_fault_flag_raised,
+        resilient_transistors: rep.total_transistors,
+        compiler_fmask_instr,
+        compiler_harvest_cycles: harvested_kernel.total_cycles(),
+        naive_broken_loss,
+        naive_broken_response,
+        harvested_silicon_response,
+        harvested_host_ref_response,
+        harvested_tokens_generated,
+        harvested_hw_passes,
+        harvested_bit_exact_mismatches: harvested_mismatches,
+        harvested_sim_wall_ms,
+        unmasked_dead_path_pct: dead_frac * 100.0,
+        fault_aware_muon_final_loss: fault_aware_loss,
+        fault_aware_muon_response,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1414,5 +1780,24 @@ mod tests {
             r.silicon_w4a8_response
         );
         assert!(r.sicore_ai32_drc_pass, "SiCore-AI32 must pass TSMC N3E SoIC-X DRC!");
+    }
+
+    #[test]
+    fn half_broken_50pct_silicon_runs_bit_exact_and_trains_around_dead_paths() {
+        let r = run_imperfect_silicon_llm_experiment(50.0, 140, 6);
+        assert_eq!(r.dead_pes, 8, "Half (8/16) PEs must be physically dead!");
+        assert!(r.tmr_control_exact, "TMR control must stay exact with lane 0 dead!");
+        assert!(r.tmr_fault_flag_raised, "TMR must flag dead lane 0!");
+        assert_eq!(
+            r.harvested_bit_exact_mismatches, 0,
+            "50%-broken SiCoreResilientAi must still execute 100% bit-exact!"
+        );
+        assert_eq!(r.harvested_silicon_response, r.harvested_host_ref_response);
+        assert!(
+            r.fault_aware_muon_final_loss < r.naive_broken_loss * 0.2,
+            "Fault-aware Muon ({:.3}) must crush naive broken ({:.3}) on 50% dead paths!",
+            r.fault_aware_muon_final_loss,
+            r.naive_broken_loss
+        );
     }
 }

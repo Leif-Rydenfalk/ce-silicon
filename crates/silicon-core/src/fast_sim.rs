@@ -64,6 +64,35 @@ impl FastOp {
         }
     }
 
+    pub fn input_nets(&self) -> Vec<u32> {
+        match *self {
+            FastOp::Const { .. } => Vec::new(),
+            FastOp::Copy { a, .. } | FastOp::Not { a, .. } => vec![a],
+            FastOp::And2 { a, b, .. }
+            | FastOp::Nand2 { a, b, .. }
+            | FastOp::Or2 { a, b, .. }
+            | FastOp::Nor2 { a, b, .. }
+            | FastOp::Xor2 { a, b, .. }
+            | FastOp::Xnor2 { a, b, .. }
+            | FastOp::Lut2 { a, b, .. } => vec![a, b],
+            FastOp::And3 { a, b, c, .. }
+            | FastOp::Nand3 { a, b, c, .. }
+            | FastOp::Or3 { a, b, c, .. }
+            | FastOp::Nor3 { a, b, c, .. }
+            | FastOp::Maj3 { a, b, c, .. }
+            | FastOp::InvMaj3 { a, b, c, .. }
+            | FastOp::Aoi21 { a, b, c, .. }
+            | FastOp::Oai21 { a, b, c, .. }
+            | FastOp::Lut3 { a, b, c, .. } => vec![a, b, c],
+            FastOp::Nand4 { a, b, c, d, .. }
+            | FastOp::Nor4 { a, b, c, d, .. }
+            | FastOp::Aoi22 { a, b, c, d, .. }
+            | FastOp::MirrorSumN { a, b, c, d, .. }
+            | FastOp::Lut4 { a, b, c, d, .. } => vec![a, b, c, d],
+            FastOp::Lut6 { ins, n_ins, .. } => ins[..(n_ins as usize).min(6)].to_vec(),
+        }
+    }
+
     #[inline(always)]
     fn eval_scalar(&self, v: &[u8]) -> u8 {
         match *self {

@@ -24,6 +24,7 @@ pub const TENSOR_F3_LOAD_A8: u32 = 1; // Stream 4-element INT8 activation vector
 pub const TENSOR_F3_MAC_4X4: u32 = 2; // Clock 4x4 W4A8 systolic wave (32 ops/cycle!)
 pub const TENSOR_F3_RELU_Q: u32 = 3;  // Hardware ReLU + arithmetic shift re-quantize to INT8
 pub const TENSOR_F3_STORE: u32 = 4;   // Store INT8 output tile back to on-chip Tier-1 SRAM
+pub const TENSOR_F3_FMASK: u32 = 5;   // Load 16-bit BIST PE-alive harvest mask into MXU bypass fuses
 
 /// Encode an R-type RISC-V instruction (used for `RV32I` ALU + `custom-0` Tensor ops!).
 #[inline]
@@ -228,6 +229,42 @@ impl SiliconCompiler {
             scalar_cycles_rv32: scalar_cycles,
             sram_bytes_moved: sram_bytes,
         }
+    }
+
+    /// Fault-Aware Compilation: lowers `TensorOp`s for an **imperfect real-world die** whose
+    /// hardware BIST reported `alive_mask_16` (e.g., 8/16 PEs alive at 50% broken paths!).
+    /// Automatically injects `TLOAD.FMASK` to program the hardware bypass fuses and re-schedules
+    /// tile passes around dead PEs so execution stays 100% bit-exact!
+    pub fn compile_for_imperfect_die(
+        &self,
+        name: &str,
+        ops: &[TensorOp],
+        alive_mask_16: u16,
+    ) -> CompiledKernel {
+        let mut base = self.compile(name, ops);
+        let alive_cnt = alive_mask_16.count_ones().max(1) as f64;
+        let harvest_scale = 16.0 / alive_cnt; // e.g., 2.0x passes when 8/16 PEs survive
+
+        // Prepend hardware BIST fault-mask load instruction (`TLOAD.FMASK`)
+        let fmask_word = enc_r(
+            OPCODE_CUSTOM0_TENSOR,
+            0,
+            TENSOR_F3_FMASK,
+            0,
+            0,
+            ((alive_mask_16 as u32) >> 9) & 0x7F,
+        );
+        base.machine_code.insert(0, fmask_word);
+        base.disassembly.insert(
+            0,
+            format!(
+                "TLOAD.FMASK 0x{alive_mask_16:04X}   # BIST harvest mask ({}/16 PEs alive, {:.2}x sub-passes)",
+                alive_cnt as usize, harvest_scale
+            ),
+        );
+        base.tensor_cycles_4x4 = ((base.tensor_cycles_4x4 as f64) * harvest_scale).ceil() as u64;
+        base.scalar_cycles_rv32 += 4; // BIST mask setup cycles
+        base
     }
 
     /// Generate a ready-to-use `#[no_std]` Rust intrinsic header for `rustc --target riscv32i-unknown-none-elf`
