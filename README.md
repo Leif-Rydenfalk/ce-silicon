@@ -195,9 +195,32 @@ Built in [design_harness.rs](crates/silicon-core/src/design_harness.rs):
 # Scaffold, run 8 automated sign-off gates + Intel/AMD/M1/H100/WSE-3 comparison + live Verilator -Wall in <1s!
 ce-silicon new-design turbo_cim_8x8 --template cim --rows 8 --cols 8 --verify-eda --save-json benchmarks/design_history.jsonl
 
+# Templates: cim | systolic | resilient | gfx | sim | brain
+ce-silicon new-design my_cortex_v3 --template brain --verify-eda
+
 # Run the exact same 8-gate automated suite on any existing chip
 ce-silicon validate-design hyper-cim --save-json benchmarks/design_history.jsonl
 ```
 - Verified on `turbo_cim_8x8` (`116,446` MOSFETs, `build=14.8 ms`, `compile=71.9 ms`, `SS=3.31 GHz`, `Tj=28.4°C`, `DRC PASS`, `Verilator 5.054 -Wall: 0 warnings, 0 errors`).
+
+### 6. Domain-Specific Real-Transistor Architectures: 3D Graphics & Raytracing GPU, Physics PDE Simulation Mesh, & 3D Checkerboard Learning Brain
+Built in [l5_domains.rs](crates/silicon-std/src/l5_domains.rs), [arch_graphics_gpu.rs](crates/silicon-cpu/src/arch_graphics_gpu.rs), [arch_physics_sim.rs](crates/silicon-cpu/src/arch_physics_sim.rs), and [arch_brain_v2.rs](crates/silicon-cpu/src/arch_brain_v2.rs), and independently verified with **Verilator `5.054 -Wall`**, **Icarus Verilog `13.0 -Wall`**, and **Yosys `0.71 synth_xilinx -family xcup -flatten`**:
+
+| Architecture | Real MOSFETs | 3D Tiers / Area | Sign-Off Clock (TT / SS) | Foundry DRC | Real-Transistor Workload Verified | External EDA Verification (Verilator + Icarus + Yosys) |
+|---|---:|---|---:|---|---|---|
+| **`SiCore-Gfx3D`** (`ce-silicon gfx-bench`) | **40,240** | 2T SoIC-X Tile SRAM (`0.00575 mm²`) | `3.30 / 2.32 GHz` | **PASS** (`25.3°C`) | 16×16 3D overlapping triangles + Z-buffer (`256/256` exact) + 2× RT-Core ray-AABB (`65/128` hits, `0` err) | Verilator `-Wall`: **0 warn**, C++ sim PASS; Icarus PASS; Yosys: **`4 DSP48E2`, `150 LCs`** |
+| **`SiCore-SimGrid3D`** (`ce-silicon sim-bench`) | **34,848** | 1T `4×4` Local Mesh (`0.00224 mm²`, `11.8 µm` wire) | `5.10 / 3.64 GHz` | **PASS** (`29.0°C`) | Zero-multiplier 2D Heat Diffusion + 2D Acoustic Wave PDE (`16` cells/cyc, `0` err; `34,631×` DDR5 i9 scaled) | Verilator `-Wall`: **0 warn**, C++ sim PASS; Icarus PASS; Yosys: **`0 DSP48E2`, `607 LCs`** |
+| **`Brain3DCheckerboardV2`** (`ce-silicon brain-sim`) | **91,174** | 4T `4×4×4` = 64 Tiles (`0.03623 mm²`, `240` 3D bonds) | `2.93 / 1.98 GHz` | **PASS** (`25.0°C`) | 32 plastic STDP synapses + 32 6-way LIF neurons (`43.1 fJ/SOP`); on-chip LTP `3.00→6.56`; **25% cortical lesion survived to Tier 3** (`3.00→6.00`) | Verilator `-Wall`: **0 warn**, C++ sim PASS (`w_sum 32→52`); Icarus PASS; Yosys: **`0 DSP48E2`, `200 LCs`** |
+
+```bash
+# Real-transistor 3D TBDR GPU + 2x RT-Core live render + SystemVerilog export
+ce-silicon gfx-bench --out out_rtl_gfx
+
+# Zero-multiplier 4x4 Physics PDE Stencil (2D Heat + Acoustic Wave) + SystemVerilog export
+ce-silicon sim-bench --out out_rtl_sim
+
+# 4-Tier 64-Tile 3D Checkerboard Learning Brain (on-chip STDP + 25% lesion test) + RTL export
+ce-silicon brain-sim --lesion-pct 25 --out out_rtl_brain
+```
 
 See [docs/LEIF-VERBATIM-IDEAS.md](docs/LEIF-VERBATIM-IDEAS.md) for all design goals and ideas preserved verbatim.

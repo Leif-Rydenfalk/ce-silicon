@@ -1,11 +1,13 @@
 use silicon_core::prelude::*;
 use silicon_cpu::{
-    benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_hyper_cim_sv_package, format_scaling_table,
-    program_collatz, program_factorial_and_sum, program_fibonacci, run_beat_intel_fault_shootout,
-    run_bitwidth_scaling_bench, run_cache_noc_ablation, AiChipInt8Tpu, AiChipScalar32,
-    AiChipWave3D, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
-    MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreHyperCim, SiCoreResilientAi,
-    WavePipeChip,
+    benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_brain3d_sv_package, emit_gfx3d_sv_package,
+    emit_hyper_cim_sv_package, emit_simgrid_sv_package, format_scaling_table, program_collatz,
+    program_factorial_and_sum, program_fibonacci, run_3d_checkerboard_brain_sim,
+    run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
+    run_graphics_gpu_benchmark, run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32,
+    AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
+    MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreGfx3D,
+    SiCoreHyperCim, SiCoreResilientAi, SiCoreSimGrid3D, WavePipeChip,
 };
 use silicon_llm::{
     run_imperfect_silicon_llm_experiment, run_real_100m_streaming_benchmark,
@@ -43,6 +45,9 @@ fn main() {
         "fpga" | "rtl" => cmd_fpga(rest),
         "tapeout" | "gds" => cmd_tapeout(rest),
         "hyper-cim" | "cim" => cmd_hyper_cim(rest),
+        "gfx-bench" | "gfx" => cmd_gfx_bench(rest),
+        "sim-bench" | "sim" => cmd_sim_bench(rest),
+        "brain-sim" | "brain-v2" => cmd_brain_sim(rest),
         "validate-design" | "validate" => cmd_validate_design(rest),
         "new-design" | "new" => cmd_new_design(rest),
         "suite" | "all" => run_full_signoff_suite(),
@@ -79,13 +84,16 @@ fn print_help() {
     println!("  tapeout [--arch <pe|reluq|tmr>] [--out <file.gds>]");
     println!("                                          From-scratch 130nm P&R + geometric DRC + LVS + binary GDSII 6.0 (.gds) stream");
     println!("  hyper-cim [--foundry <f>] [--out <dir>] Rethought zero-multiplier 1.58-bit Compute-In-Memory chip (100x Intel, 1000x LLM)");
+    println!("  gfx-bench [--foundry <f>] [--out <dir>] SiCore-Gfx3D: Real-transistor 4-lane TBDR 3D GPU + 2x RT-Core + live 3D render");
+    println!("  sim-bench [--foundry <f>] [--out <dir>] SiCore-SimGrid3D: Zero-mul 4x4 Physics PDE Stencil (Heat + Acoustic Wave) mesh");
+    println!("  brain-sim [--lesion-pct <P>] [--out <d>]Brain3DCheckerboardV2: 4-tier 64-tile 3D STDP Learning Brain + cortical lesions");
     println!("  validate-design <arch> [--save-json <f>] Run default 8-gate automated test + Intel/AMD/M1/H100/WSE-3 comparison");
-    println!("  new-design <name> [--template cim|systolic|resilient] [--rows R] [--cols C] [--verify-eda]");
+    println!("  new-design <name> [--template cim|systolic|resilient|gfx|sim|brain] [--rows R] [--cols C] [--verify-eda]");
     println!("                                          Scaffold a brand-new chip (Rust + .sv + testbench) and auto-validate in <5s!");
     println!("  suite                                   Run the full sign-off & verification suite");
     println!();
     println!("ARCHITECTURES (<arch>):");
-    println!("  hyper-cim | sicore-resilient | sicore-ai32 | ai-scalar32 | ai-int8-tpu | ai-wave3d | sicore8 | sicore16 | sicore64 | gpu64 | nvidia | intel | vcache | wave | center | tpu | brain");
+    println!("  hyper-cim | gfx3d | simgrid | brain-v2 | sicore-resilient | sicore-ai32 | ai-scalar32 | ai-int8-tpu | ai-wave3d | sicore8 | sicore16 | sicore64 | gpu64 | nvidia | intel | vcache | wave | center | tpu | brain");
     println!();
     println!("OPTIONS:");
     println!("  --foundry <tsmc-n3e | intel-18a | cerebras-wse | sky130>   (default: tsmc-n3e)");
@@ -116,6 +124,7 @@ struct CliOpts {
     steps: usize,
     tokens: usize,
     fault_pct: f64,
+    lesion_pct: f64,
     batch_size: usize,
     board: Option<String>,
     arch_opt: Option<String>,
@@ -141,6 +150,7 @@ impl Default for CliOpts {
             steps: 180,
             tokens: 24,
             fault_pct: 50.0,
+            lesion_pct: 25.0,
             batch_size: 1,
             board: None,
             arch_opt: None,
@@ -223,6 +233,10 @@ fn parse_opts(args: &[String]) -> (Vec<String>, CliOpts) {
             }
             "--fault-pct" | "--fault" if i + 1 < args.len() => {
                 opts.fault_pct = args[i + 1].parse().unwrap_or(50.0);
+                i += 2;
+            }
+            "--lesion-pct" | "--lesion" if i + 1 < args.len() => {
+                opts.lesion_pct = args[i + 1].parse().unwrap_or(25.0);
                 i += 2;
             }
             "--batch" if i + 1 < args.len() => {
@@ -351,6 +365,21 @@ fn build_arch(arch: &str, foundry: FoundrySpec, scale: f64) -> BuiltArch {
             let topo = c.topology3d(foundry, scale);
             BuiltArch { name: "SiCore-HyperCIM (4x8 Zero-Mul CIM)".into(), circuit: c.circuit, topo, ops_per_cycle: 64.0, est_power_mw: 8.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
         }
+        "gfx3d" | "sicore-gfx3d" | "gpu-tbdr" => {
+            let c = SiCoreGfx3D::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-Gfx3D (4xTBDR + 2xRT-Core 2T)".into(), circuit: c.circuit, topo, ops_per_cycle: 24.0, est_power_mw: 14.0, default_spare_pct: 12.5, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
+        "simgrid" | "sicore-simgrid" | "pde" => {
+            let c = SiCoreSimGrid3D::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-SimGrid3D (4x4 Zero-Mul PDE)".into(), circuit: c.circuit, topo, ops_per_cycle: 64.0, est_power_mw: 9.0, default_spare_pct: 12.5, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
+        "brain-v2" | "brain3d-v2" | "stdp-brain" => {
+            let c = Brain3DCheckerboardV2::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "Brain3D-V2 (64-Tile STDP Checkerboard)".into(), circuit: c.circuit, topo, ops_per_cycle: 192.0, est_power_mw: 11.0, default_spare_pct: 25.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
         "sicore-resilient" | "resilient" => {
             let c = SiCoreResilientAi::build();
             let topo = c.topology3d(foundry, scale);
@@ -387,6 +416,9 @@ fn cmd_list() {
     banner("AVAILABLE REAL-TRANSISTOR ARCHITECTURES");
     for (id, desc) in [
         ("hyper-cim", "Rethought Zero-Multiplier 1.58b Compute-In-Memory 4x8 Array (0um weight wire, >100x Intel!)"),
+        ("gfx3d",     "3D Graphics & Raytracing GPU: 4x SIMT TBDR Z-Buffer Shaders + 2x RT-Core + 2T Tile SRAM"),
+        ("simgrid",   "Physics PDE Simulation Mesh: 4x4 Zero-Multiplier Local-Neighbor Heat & Acoustic Wave Grid"),
+        ("brain-v2",  "4-Tier 64-Tile True 3D Checkerboard Learning Brain: 32x STDP Synapse + 32x 6-Way LIF Neurons"),
         ("sicore-resilient", "Fault-Tolerant Self-Healing AI Chip: TMR Control + 16x BypassPeW4A8 (survives 50% dead!)"),
         ("sicore-ai32", "Co-Designed LLM Chip: RV32I + 4x4 W4A8 MXU + ReluQ + 2-Tier SoIC-X SRAM (WINNER)"),
         ("ai-scalar32", "Pure 32-bit Kogge-Stone RV32I scalar CPU baseline (no MXU)"),
@@ -1418,6 +1450,155 @@ fn cmd_hyper_cim(args: &[String]) {
     }
 }
 
+fn cmd_gfx_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner(&format!(
+        "SiCore-Gfx3D: REAL-TRANSISTOR 4-LANE TBDR 3D GPU + 2x RT-CORE ({})",
+        opts.foundry.name
+    ));
+
+    let r = run_graphics_gpu_benchmark(opts.foundry);
+    println!(
+        "  Silicon     : {} MOSFETs | {:.5} mm^2 (2-Tier SoIC-X Tile SRAM) | TT={:.2} GHz | SS={:.2} GHz",
+        r.transistors, r.area_mm2, r.tt_fmax_ghz, r.ss_fmax_ghz
+    );
+    println!(
+        "  Sign-Off    : Peak Tj={:.1} C | Foundry DRC={} | Pixels={}/{} EXACT ({} err) | Rays={}/{} hits ({} err)",
+        r.peak_temp_c,
+        if r.drc_pass { "PASS" } else { "FAIL" },
+        r.pixels_rendered - r.pixel_mismatches,
+        r.pixels_rendered,
+        r.pixel_mismatches,
+        r.ray_hits,
+        r.rays_tested,
+        r.ray_mismatches
+    );
+    println!(
+        "  Throughput  : 1 Quad Tile = {:.2} GPix/s | Honest 257 mm^2 N3E TBDR GPU = {:.0} GPix/s & {:.0} GRay/s",
+        r.gpix_per_sec_tile, r.honest_257mm2_gpix_per_sec, r.honest_257mm2_gray_per_sec
+    );
+    println!("                (Compare: Apple M1 GPU ~40 GPix/s, NVIDIA RTX 4090 ~443 GPix/s raster + ~191 GRay/s RT)");
+    println!();
+    println!("  LIVE 16x16 3D OVERLAPPING-TRIANGLE FRAMEBUFFER RENDERED ON REAL CMOS TRANSISTORS:");
+    for row in &r.ascii_framebuffer {
+        println!("    |{}|", row);
+    }
+
+    if let Some(ref dir) = opts.out_path {
+        let sv = emit_gfx3d_sv_package();
+        std::fs::create_dir_all(dir).expect("Failed to create GFX RTL dir");
+        for (fname, src) in &sv {
+            std::fs::write(std::path::Path::new(dir).join(fname), src).expect("Failed to write SV");
+        }
+        println!();
+        println!("  [EXPORTED] Wrote {} SystemVerilog files -> {}/", sv.len(), dir);
+    }
+}
+
+fn cmd_sim_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner(&format!(
+        "SiCore-SimGrid3D: ZERO-MULTIPLIER 4x4 PHYSICS PDE STENCIL & WAVE MESH ({})",
+        opts.foundry.name
+    ));
+
+    let r = run_physics_sim_benchmark(opts.foundry);
+    println!(
+        "  Silicon     : {} MOSFETs | {:.5} mm^2 | AvgWire={:.1} um | TT={:.2} GHz | SS={:.2} GHz",
+        r.transistors, r.area_mm2, r.avg_wire_um, r.tt_fmax_ghz, r.ss_fmax_ghz
+    );
+    println!(
+        "  Sign-Off    : Peak Tj={:.1} C | Foundry DRC={} | Heat PDE={} ({} err) | Wave PDE={} ({} err)",
+        r.peak_temp_c,
+        if r.drc_pass { "PASS" } else { "FAIL" },
+        if r.heat_steps_exact { "100% BIT-EXACT" } else { "FAIL" },
+        r.heat_mismatches,
+        if r.wave_steps_exact { "100% BIT-EXACT" } else { "FAIL" },
+        r.wave_mismatches
+    );
+    println!(
+        "  Throughput  : 1 Mesh Tile = {:.1} GCUPS | Honest 257 mm^2 N3E Mesh = {:.0} GCUPS ({:.0}x Intel i9-14900K DDR5 10.6 GCUPS!)",
+        r.gcups_tile, r.honest_257mm2_gcups, r.vs_intel_i9_pde_x
+    );
+    println!();
+    println!("  REAL-TRANSISTOR 2D HEAT DIFFUSION SNAPSHOTS (t=0 -> t=2 -> t=8):");
+    for (idx, snap) in r.heat_snapshots.iter().enumerate() {
+        let label = match idx { 0 => "t=0", 1 => "t=2", _ => "t=8" };
+        println!("    [Heat {label}] {:?}", snap[1]);
+    }
+    println!("  REAL-TRANSISTOR 2D ACOUSTIC WAVE SNAPSHOTS (t=0 -> t=2 -> t=5 -> t=8):");
+    for (idx, snap) in r.wave_snapshots.iter().enumerate() {
+        let label = match idx { 0 => "t=0", 1 => "t=2", 2 => "t=5", _ => "t=8" };
+        println!("    [Wave {label}] {:?}", snap[1]);
+    }
+
+    if let Some(ref dir) = opts.out_path {
+        let sv = emit_simgrid_sv_package();
+        std::fs::create_dir_all(dir).expect("Failed to create SIM RTL dir");
+        for (fname, src) in &sv {
+            std::fs::write(std::path::Path::new(dir).join(fname), src).expect("Failed to write SV");
+        }
+        println!();
+        println!("  [EXPORTED] Wrote {} SystemVerilog files -> {}/", sv.len(), dir);
+    }
+}
+
+fn cmd_brain_sim(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner(&format!(
+        "Brain3DCheckerboardV2: 4-TIER 64-TILE 3D STDP LEARNING BRAIN ({} | Lesion={:.0}%)",
+        opts.foundry.name, opts.lesion_pct
+    ));
+
+    let r = run_3d_checkerboard_brain_sim(opts.foundry, opts.lesion_pct);
+    println!(
+        "  3D Silicon  : {} MOSFETs | 4 Tiers x 4x4 = 64 Tiles (32 STDP Synapses + 32 6-Way LIF Neurons)",
+        r.transistors
+    );
+    println!(
+        "  Geometry    : {:.5} mm^2 | {} Vertical 3D SoIC-X Bonds | TT={:.2} GHz | SS={:.2} GHz",
+        r.area_mm2, r.vertical_3d_wires, r.tt_fmax_ghz, r.ss_fmax_ghz
+    );
+    println!(
+        "  Thermal/DRC : Peak Tj={:.1} C | Power={:.2} mW | Foundry DRC={} | Energy={:.1} fJ/SOP",
+        r.peak_temp_c,
+        r.power_mw,
+        if r.drc_pass { "PASS" } else { "FAIL" },
+        r.fj_per_sop
+    );
+    println!("                (Compare: Intel Loihi 2 ~100-500 fJ/SOP, Human Neocortex ~10 fJ/SOP)");
+    println!();
+    println!(
+        "  [HEALTHY 3D BRAIN]   Mean STDP Weight: {:.2} -> {:.2} (REAL ON-CHIP HEBBIAN POTENTIATION!)",
+        r.healthy_init_weight, r.healthy_learned_weight
+    );
+    println!(
+        "                       Tier 0->3 Spikes: T0={} -> T1={} -> T2={} -> T3={}",
+        r.healthy_tier_spikes[0], r.healthy_tier_spikes[1], r.healthy_tier_spikes[2], r.healthy_tier_spikes[3]
+    );
+    println!(
+        "  [{:.0}% LESIONED BRAIN] Mean STDP Weight: {:.2} -> {:.2} | Cortical Survival = [{}]",
+        r.lesioned_pct,
+        r.healthy_init_weight,
+        r.lesioned_learned_weight,
+        if r.cortical_propagation_survived { "SURVIVED TO TIER 3!" } else { "DEGRADED" }
+    );
+    println!(
+        "                       Tier 0->3 Spikes: T0={} -> T1={} -> T2={} -> T3={}",
+        r.lesioned_tier_spikes[0], r.lesioned_tier_spikes[1], r.lesioned_tier_spikes[2], r.lesioned_tier_spikes[3]
+    );
+
+    if let Some(ref dir) = opts.out_path {
+        let sv = emit_brain3d_sv_package();
+        std::fs::create_dir_all(dir).expect("Failed to create BRAIN RTL dir");
+        for (fname, src) in &sv {
+            std::fs::write(std::path::Path::new(dir).join(fname), src).expect("Failed to write SV");
+        }
+        println!();
+        println!("  [EXPORTED] Wrote {} SystemVerilog files -> {}/", sv.len(), dir);
+    }
+}
+
 fn cmd_validate_design(args: &[String]) {
     let (pos, opts) = parse_opts(args);
     let arch = pos.first().map(|s| s.as_str()).unwrap_or("hyper-cim");
@@ -1425,7 +1606,7 @@ fn cmd_validate_design(args: &[String]) {
 
     let weight_bits = match arch {
         "hyper-cim" | "cim" => 1.60,
-        "sicore-ai32" | "ai32" | "llm" | "sicore-resilient" | "resilient" | "ai-wave3d" | "wave3d" => 4.25,
+        "sicore-ai32" | "ai32" | "llm" | "sicore-resilient" | "resilient" | "ai-wave3d" | "wave3d" | "gfx3d" | "brain-v2" => 4.25,
         _ => 8.0,
     };
     let spec = DesignSpec {
@@ -1475,6 +1656,23 @@ fn cmd_new_design(args: &[String]) {
         .unwrap_or_else(|| format!("out_designs/{clean_id}"));
 
     let t0 = Instant::now();
+    let (circuit, topo, ops_per_cycle, weight_bits, max_ft, pe_sv_name) = match tmpl {
+        "gfx" | "gpu" | "gfx3d" => {
+            let c = SiCoreGfx3D::build();
+            let tp = c.topology3d(opts.foundry, opts.scale);
+            (c.circuit, tp, 24.0, 4.25, 0.125, "sicore_gfx3d_quad")
+        }
+        "sim" | "pde" | "simgrid" => {
+            let c = SiCoreSimGrid3D::build();
+            let tp = c.topology3d(opts.foundry, opts.scale);
+            (c.circuit, tp, 64.0, 8.0, 0.125, "sicore_simgrid_4x4")
+        }
+        "brain" | "brain3d" | "stdp" => {
+            let c = Brain3DCheckerboardV2::build();
+            let tp = c.topology3d(opts.foundry, opts.scale);
+            (c.circuit, tp, 192.0, 4.25, 0.25, "brain3d_stdp_checkerboard")
+        }
+        _ => {
     let mut b = CircuitBuilder::new(&clean_id);
     let clk = b.input("clk");
     let rst_n = b.input("rst_n");
@@ -1669,6 +1867,9 @@ fn cmd_new_design(args: &[String]) {
     let circuit = b.build();
     let grid_cols = if tmpl == "systolic" || tmpl == "w4a8" { cols } else { cols + 1 };
     let topo = Topology3D::build_from_grid(&circuit, opts.foundry, 1, grid_cols, rows + 1, &hints, opts.scale);
+    (circuit, topo, ops_per_cycle, weight_bits, max_ft, pe_sv_name)
+        }
+    };
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // 1. Run default 8-gate validation + real-world Intel/AMD/M1/H100/WSE-3 comparison!
@@ -1701,14 +1902,32 @@ fn cmd_new_design(args: &[String]) {
     std::fs::write(format!("{out_dir}/{clean_id}.rs"), rust_scaffold).expect("Write .rs failed");
 
     // Emit matching synthesizable SystemVerilog PE + top-level array
-    let sv_src = if pe_sv_name == "cim_ternary_pe" {
-        let mut s = emit_hyper_cim_sv_package();
-        s.remove("tb_hyper_cim.sv");
-        s
-    } else {
-        let mut s = emit_synthesizable_sv_package();
-        s.remove("tb_sicore_ai32.sv");
-        s
+    let (sv_src, top_mod) = match pe_sv_name {
+        "cim_ternary_pe" => {
+            let mut s = emit_hyper_cim_sv_package();
+            s.remove("tb_hyper_cim.sv");
+            (s, "hyper_cim_4x8")
+        }
+        "sicore_gfx3d_quad" => {
+            let mut s = emit_gfx3d_sv_package();
+            s.remove("tb_sicore_gfx3d.sv");
+            (s, "sicore_gfx3d_quad")
+        }
+        "sicore_simgrid_4x4" => {
+            let mut s = emit_simgrid_sv_package();
+            s.remove("tb_sicore_simgrid.sv");
+            (s, "sicore_simgrid_4x4")
+        }
+        "brain3d_stdp_checkerboard" => {
+            let mut s = emit_brain3d_sv_package();
+            s.remove("tb_brain3d_stdp.sv");
+            (s, "brain3d_stdp_checkerboard")
+        }
+        _ => {
+            let mut s = emit_synthesizable_sv_package();
+            s.remove("tb_sicore_ai32.sv");
+            (s, "sicore_ai32_fpga_top")
+        }
     };
     for (fname, content) in &sv_src {
         std::fs::write(format!("{out_dir}/{fname}"), content).expect("Write .sv failed");
@@ -1718,7 +1937,6 @@ fn cmd_new_design(args: &[String]) {
     // 3. Optional live external Verilator -Wall verification if requested!
     if opts.verify_eda {
         let sv_list: Vec<String> = sv_src.keys().map(|k| format!("{out_dir}/{k}")).collect();
-        let top_mod = if pe_sv_name == "cim_ternary_pe" { "hyper_cim_4x8" } else { "sicore_ai32_fpga_top" };
         let status = std::process::Command::new("verilator")
             .arg("--lint-only")
             .arg("-Wall")

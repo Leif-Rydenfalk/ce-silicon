@@ -4,6 +4,7 @@ pub mod l2_math;
 pub mod l3_memory;
 pub mod l4_subsystems;
 pub mod l5_cim;
+pub mod l5_domains;
 pub mod l5_llm;
 pub mod l5_resilient;
 pub mod l5_scalable;
@@ -15,6 +16,7 @@ pub mod prelude {
     pub use crate::l3_memory::*;
     pub use crate::l4_subsystems::*;
     pub use crate::l5_cim::*;
+    pub use crate::l5_domains::*;
     pub use crate::l5_llm::*;
     pub use crate::l5_resilient::*;
     pub use crate::l5_scalable::*;
