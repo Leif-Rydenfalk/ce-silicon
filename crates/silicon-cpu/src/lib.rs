@@ -1,4 +1,5 @@
 pub mod arch_64bit;
+pub mod arch_ai_chips;
 pub mod arch_brain;
 pub mod arch_intel_like;
 pub mod arch_nvidia_gpu;
@@ -10,6 +11,7 @@ pub mod isa;
 pub mod sicore8;
 
 pub use arch_64bit::*;
+pub use arch_ai_chips::*;
 pub use arch_brain::*;
 pub use arch_intel_like::*;
 pub use arch_nvidia_gpu::*;

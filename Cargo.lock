@@ -3,13 +3,23 @@
 version = 4
 
 [[package]]
+name = "ce-silicon-rt"
+version = "0.2.0"
+
+[[package]]
 name = "silicon-cli"
 version = "0.2.0"
 dependencies = [
+ "silicon-compiler",
  "silicon-core",
  "silicon-cpu",
+ "silicon-llm",
  "silicon-std",
 ]
+
+[[package]]
+name = "silicon-compiler"
+version = "0.2.0"
 
 [[package]]
 name = "silicon-core"
@@ -21,6 +31,15 @@ version = "0.2.0"
 dependencies = [
  "silicon-core",
  "silicon-std",
+]
+
+[[package]]
+name = "silicon-llm"
+version = "0.2.0"
+dependencies = [
+ "silicon-compiler",
+ "silicon-core",
+ "silicon-cpu",
 ]
 
 [[package]]

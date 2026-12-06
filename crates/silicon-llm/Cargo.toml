@@ -1,0 +1,10 @@
+[package]
+name = "silicon-llm"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency Nano-LLM (W4A8 + YOCO + DeepSeek MLA + Muon) profiler, hardware recommender, trainer, and real-transistor SiCore-AI32 runner"
+
+[dependencies]
+silicon-core = { path = "../silicon-core" }
+silicon-cpu = { path = "../silicon-cpu" }
+silicon-compiler = { path = "../silicon-compiler" }

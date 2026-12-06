@@ -8,3 +8,5 @@ description = "Native CLI validator, emulator, thermal/lightspeed analyzer, and 
 silicon-core = { path = "../silicon-core" }
 silicon-std = { path = "../silicon-std" }
 silicon-cpu = { path = "../silicon-cpu" }
+silicon-compiler = { path = "../silicon-compiler" }
+silicon-llm = { path = "../silicon-llm" }

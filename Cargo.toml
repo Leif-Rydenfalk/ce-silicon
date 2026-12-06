@@ -4,6 +4,9 @@ members = [
     "crates/silicon-core",
     "crates/silicon-std",
     "crates/silicon-cpu",
+    "crates/silicon-compiler",
+    "crates/ce-silicon-rt",
+    "crates/silicon-llm",
     "crates/silicon-wasm",
     "crates/silicon-cli",
 ]

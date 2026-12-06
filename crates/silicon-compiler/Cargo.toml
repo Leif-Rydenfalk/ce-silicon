@@ -1,0 +1,7 @@
+[package]
+name = "silicon-compiler"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency Rust Tensor-IR & RV32I+custom-0 compiler targeting SiCore-AI32 custom silicon"
+
+[dependencies]

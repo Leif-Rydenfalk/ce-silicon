@@ -493,9 +493,12 @@ impl Thermal3DEngine {
         // Vertical thermal conductance between adjacent 3D tiers: `1 / R_bond` (W / (cm^2 * K))
         let k_z = (1.0 / topo.foundry.intertier_rth_k_cm2_per_w.max(0.05)).min(10.0);
         let c_th = 0.30;
-        let substeps = 4;
-        let sub_dt = dt_s.clamp(0.001, 0.1) / substeps as f64;
-        let diff_xy = 0.16;
+        // CFL-safe adaptive substepping prevents explicit-Euler numerical blowup at high k_z + microchannel h_surf
+        let clamped_dt = dt_s.clamp(0.001, 0.1);
+        let max_rate = (h_surf + 2.0 * k_z) / c_th;
+        let substeps = ((clamped_dt * max_rate * 4.0).ceil() as usize).clamp(8, 32);
+        let sub_dt = clamped_dt / substeps as f64;
+        let diff_xy = (0.16 * (4.0 / substeps as f64)).min(0.12);
 
         let mut total_leak_w = 0.0;
         for step_i in 0..substeps {
