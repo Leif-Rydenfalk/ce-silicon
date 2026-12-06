@@ -1,13 +1,15 @@
 use silicon_core::prelude::*;
 use silicon_cpu::{
     benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_brain3d_sv_package, emit_gfx3d_sv_package,
-    emit_hyper_cim_sv_package, emit_simgrid_sv_package, format_scaling_table, program_collatz,
-    program_factorial_and_sum, program_fibonacci, run_3d_checkerboard_brain_sim,
-    run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
-    run_graphics_gpu_benchmark, run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32,
-    AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
-    MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreGfx3D,
-    SiCoreHyperCim, SiCoreResilientAi, SiCoreSimGrid3D, WavePipeChip,
+    emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_logwave_sv_package,
+    emit_omega3d_sv_package, emit_simgrid_sv_package, emit_xnorpop_sv_package,
+    format_scaling_table, program_collatz, program_factorial_and_sum, program_fibonacci,
+    run_1000x_ai_shootout, run_3d_checkerboard_brain_sim, run_beat_intel_fault_shootout,
+    run_bitwidth_scaling_bench, run_cache_noc_ablation, run_graphics_gpu_benchmark,
+    run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32, AiChipWave3D, Brain3DCheckerboard,
+    Brain3DCheckerboardV2, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D,
+    SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D,
+    SiCoreLogWave, SiCoreOmega3D, SiCoreResilientAi, SiCoreSimGrid3D, SiCoreXnorPop, WavePipeChip,
 };
 use silicon_llm::{
     run_imperfect_silicon_llm_experiment, run_real_100m_streaming_benchmark,
@@ -45,6 +47,7 @@ fn main() {
         "fpga" | "rtl" => cmd_fpga(rest),
         "tapeout" | "gds" => cmd_tapeout(rest),
         "hyper-cim" | "cim" => cmd_hyper_cim(rest),
+        "ultra-bench" | "1000x" | "hypertrain" => cmd_ultra_bench(rest),
         "gfx-bench" | "gfx" => cmd_gfx_bench(rest),
         "sim-bench" | "sim" => cmd_sim_bench(rest),
         "brain-sim" | "brain-v2" => cmd_brain_sim(rest),
@@ -84,16 +87,17 @@ fn print_help() {
     println!("  tapeout [--arch <pe|reluq|tmr>] [--out <file.gds>]");
     println!("                                          From-scratch 130nm P&R + geometric DRC + LVS + binary GDSII 6.0 (.gds) stream");
     println!("  hyper-cim [--foundry <f>] [--out <dir>] Rethought zero-multiplier 1.58-bit Compute-In-Memory chip (100x Intel, 1000x LLM)");
+    println!("  ultra-bench [--foundry <f>] [--out <d>] 1,000x AI Inference & Training Shootout (XnorPop + LogWave + HyperTrain3D vs H100/B200/WSE-3)");
     println!("  gfx-bench [--foundry <f>] [--out <dir>] SiCore-Gfx3D: Real-transistor 4-lane TBDR 3D GPU + 2x RT-Core + live 3D render");
     println!("  sim-bench [--foundry <f>] [--out <dir>] SiCore-SimGrid3D: Zero-mul 4x4 Physics PDE Stencil (Heat + Acoustic Wave) mesh");
     println!("  brain-sim [--lesion-pct <P>] [--out <d>]Brain3DCheckerboardV2: 4-tier 64-tile 3D STDP Learning Brain + cortical lesions");
     println!("  validate-design <arch> [--save-json <f>] Run default 8-gate automated test + Intel/AMD/M1/H100/WSE-3 comparison");
-    println!("  new-design <name> [--template cim|systolic|resilient|gfx|sim|brain] [--rows R] [--cols C] [--verify-eda]");
+    println!("  new-design <name> [--template cim|systolic|resilient|gfx|sim|brain|xnor|logwave|hypertrain|omega] [--rows R] [--cols C] [--verify-eda]");
     println!("                                          Scaffold a brand-new chip (Rust + .sv + testbench) and auto-validate in <5s!");
     println!("  suite                                   Run the full sign-off & verification suite");
     println!();
     println!("ARCHITECTURES (<arch>):");
-    println!("  hyper-cim | gfx3d | simgrid | brain-v2 | sicore-resilient | sicore-ai32 | ai-scalar32 | ai-int8-tpu | ai-wave3d | sicore8 | sicore16 | sicore64 | gpu64 | nvidia | intel | vcache | wave | center | tpu | brain");
+    println!("  omega3d | hypertrain | xnorpop | logwave | hyper-cim | gfx3d | simgrid | brain-v2 | sicore-resilient | sicore-ai32 | ai-scalar32 | ai-int8-tpu | ai-wave3d | sicore8 | sicore16 | sicore64 | gpu64 | nvidia | intel | vcache | wave | center | tpu | brain");
     println!();
     println!("OPTIONS:");
     println!("  --foundry <tsmc-n3e | intel-18a | cerebras-wse | sky130>   (default: tsmc-n3e)");
@@ -365,6 +369,26 @@ fn build_arch(arch: &str, foundry: FoundrySpec, scale: f64) -> BuiltArch {
             let topo = c.topology3d(foundry, scale);
             BuiltArch { name: "SiCore-HyperCIM (4x8 Zero-Mul CIM)".into(), circuit: c.circuit, topo, ops_per_cycle: 64.0, est_power_mw: 8.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
         }
+        "xnorpop" | "xnor" | "bitnet" => {
+            let c = SiCoreXnorPop::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-XnorPop (4x8x8 512op/cyc)".into(), circuit: c.circuit, topo, ops_per_cycle: 512.0, est_power_mw: 7.5, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
+        "logwave" | "lns" => {
+            let c = SiCoreLogWave::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-LogWave (4x4 LNS Zero-Skip)".into(), circuit: c.circuit, topo, ops_per_cycle: 32.0, est_power_mw: 5.5, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
+        "hypertrain" | "hypertrain3d" | "train3d" => {
+            let c = SiCoreHyperTrain3D::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-HyperTrain3D (4T BiDir Train)".into(), circuit: c.circuit, topo, ops_per_cycle: 64.0, est_power_mw: 13.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
+        "omega3d" | "omega" => {
+            let c = SiCoreOmega3D::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-Omega3D (4T 512op XNOR+Train)".into(), circuit: c.circuit, topo, ops_per_cycle: 512.0, est_power_mw: 14.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
         "gfx3d" | "sicore-gfx3d" | "gpu-tbdr" => {
             let c = SiCoreGfx3D::build();
             let topo = c.topology3d(foundry, scale);
@@ -415,6 +439,10 @@ fn build_arch(arch: &str, foundry: FoundrySpec, scale: f64) -> BuiltArch {
 fn cmd_list() {
     banner("AVAILABLE REAL-TRANSISTOR ARCHITECTURES");
     for (id, desc) in [
+        ("omega3d",    "ULTIMATE 4-Tier 3D 512-op/cyc XNOR-Popcount + 256-Way On-Chip Sign-Muon Train (EXAFLOP Wafer!)"),
+        ("hypertrain", "4-Tier 3D Bi-Dir Forward+Backward+On-Chip Sign-Muon Training CIM (>1000x H100/B200/WSE-3!)"),
+        ("xnorpop",    "4x8x8 1-Bit Binary XNOR-Popcount CIM Array (512 ops/cyc, ~175 T/MAC, 0 multipliers!)"),
+        ("logwave",    "4x4 Multiplier-Free Logarithmic (LNS 16,384:1 range) + Hardware Zero-Skipping Engine"),
         ("hyper-cim", "Rethought Zero-Multiplier 1.58b Compute-In-Memory 4x8 Array (0um weight wire, >100x Intel!)"),
         ("gfx3d",     "3D Graphics & Raytracing GPU: 4x SIMT TBDR Z-Buffer Shaders + 2x RT-Core + 2T Tile SRAM"),
         ("simgrid",   "Physics PDE Simulation Mesh: 4x4 Zero-Multiplier Local-Neighbor Heat & Acoustic Wave Grid"),
@@ -1450,6 +1478,105 @@ fn cmd_hyper_cim(args: &[String]) {
     }
 }
 
+fn cmd_ultra_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner(&format!(
+        "1,000x AI INFERENCE & TRAINING ARCHITECTURE SHOOTOUT ({})",
+        opts.foundry.name
+    ));
+
+    let rep = run_1000x_ai_shootout(opts.foundry);
+
+    println!("  [1/3] LIVE REAL-TRANSISTOR FUNCTIONAL PROOFS (NMOS/PMOS MOSFETs IN FastSiliconSim):");
+    println!(
+        "    SiCore-XnorPop      : 256 parallel XNOR-MACs (512 ops/cyc) = [{}]",
+        if rep.xnor_exact { "100% BIT-EXACT" } else { "FAIL" }
+    );
+    println!(
+        "    SiCore-LogWave      : 16x LNS (16,384:1 range, 0 multipliers) = [{}] | Hardware Zero-Skips = {}",
+        if rep.logwave_exact { "100% BIT-EXACT" } else { "FAIL" },
+        rep.logwave_zero_skips
+    );
+    let p = &rep.hypertrain_proof;
+    println!(
+        "    SiCore-HyperTrain3D : On-Chip Sign-Muon Training L1 Error {} -> {} (Target {:?}, Learned {:?})",
+        p.init_l1_err, p.final_l1_err, p.y_target_col01, p.y_final_col01
+    );
+    println!(
+        "                          Learned 4-bit Master Weights col0={:?} col1={:?} | Mode-1 Backward (W^T dy) = [{}]",
+        p.learned_mw_col0,
+        p.learned_mw_col1,
+        if p.bwd_bit_exact { "100% BIT-EXACT" } else { "FAIL" }
+    );
+    println!(
+        "    SiCore-Omega3D      : 256-Way Parallel On-Chip XNOR Train Error {} -> {} | Mode-1 Backward = [{}]",
+        rep.omega_init_err,
+        rep.omega_final_err,
+        if rep.omega_bwd_exact { "100% BIT-EXACT" } else { "FAIL" }
+    );
+    println!();
+
+    println!("  [2/3] SINGLE-RETICLE H100-SIZED DIE (814 mm^2, 1,200 W Microchannel Cap, 10x Macro Margin):");
+    println!("        Baselines: NVIDIA H100 (700W) = 200 tok/s 7B infer | 10,600 tok/s 7B train");
+    println!("                   NVIDIA B200 (1kW)  = 1,000 tok/s 7B infer | 24,000 tok/s 7B train");
+    println!(
+        "    {:<27} | {:>6} | {:>4} | {:>5} | {:>6} | {:>7} | {:>9} | {:>9} | {:>5}",
+        "Architecture", "MOSFET", "Tier", "SSGHz", "SRAMGB", "PFLOPS", "vsH100Inf", "vsH100Trn", "DRC"
+    );
+    println!("    {}", "-".repeat(107));
+    for r in &rep.rows {
+        println!(
+            "    {:<27} | {:>6} | {:>4} | {:>5.2} | {:>5.1}G | {:>6.2}P | {:>8.0}x | {:>8.1}x | {:>5}",
+            r.name,
+            r.transistors,
+            r.tiers,
+            r.ss_fmax_ghz,
+            r.h100_die_sram_gb,
+            r.h100_die_eff_pflops,
+            r.vs_h100_infer_x,
+            r.vs_h100_train_x,
+            if r.drc_pass { "PASS" } else { "FAIL" }
+        );
+    }
+    println!();
+
+    println!("  [3/3] WAFER-SCALE 3D CUBE (46,225 mm^2 Cerebras WSE-3 Footprint, 23 kW Microchannel Cap):");
+    println!("        Baselines: Cerebras WSE-3 (23kW, 44 GB SRAM) = 2,500 tok/s 7B infer | 320,000 tok/s 7B train");
+    println!(
+        "    {:<27} | {:>7} | {:>7} | {:>11} | {:>10} | {:>9} | {:>9}",
+        "Architecture (Wafer 3D)", "SRAM GB", "PFLOPS", "7B Train/s", "vs H100", "vs B200", "vs WSE-3"
+    );
+    println!("    {}", "-".repeat(98));
+    for r in &rep.rows {
+        println!(
+            "    {:<27} | {:>6.0}G | {:>6.1}P | {:>9.0}k/s | {:>8.0}x | {:>8.0}x | {:>8.1}x",
+            r.name,
+            r.wafer_sram_gb,
+            r.wafer_eff_pflops,
+            r.wafer_7b_train_tok_s / 1e3,
+            r.wafer_vs_h100_train_x,
+            r.wafer_vs_b200_train_x,
+            r.wafer_vs_wse3_train_x
+        );
+    }
+
+    if let Some(ref base_dir) = opts.out_path {
+        for (sub, pkg) in [
+            ("xnorpop", emit_xnorpop_sv_package()),
+            ("logwave", emit_logwave_sv_package()),
+            ("hypertrain3d", emit_hypertrain3d_sv_package()),
+            ("omega3d", emit_omega3d_sv_package()),
+        ] {
+            let dir = format!("{base_dir}_{sub}");
+            std::fs::create_dir_all(&dir).expect("Failed to create ultra RTL dir");
+            for (fname, src) in &pkg {
+                std::fs::write(std::path::Path::new(&dir).join(fname), src).expect("Write SV failed");
+            }
+            println!("  [EXPORTED] Wrote {} SystemVerilog files -> {}/", pkg.len(), dir);
+        }
+    }
+}
+
 fn cmd_gfx_bench(args: &[String]) {
     let (_pos, opts) = parse_opts(args);
     banner(&format!(
@@ -1605,7 +1732,9 @@ fn cmd_validate_design(args: &[String]) {
     let built = build_arch(arch, opts.foundry, opts.scale);
 
     let weight_bits = match arch {
-        "hyper-cim" | "cim" => 1.60,
+        "xnorpop" | "xnor" | "bitnet" | "omega3d" | "omega" => 1.00,
+        "hyper-cim" | "cim" | "hypertrain" | "hypertrain3d" | "train3d" => 1.60,
+        "logwave" | "lns" => 5.00,
         "sicore-ai32" | "ai32" | "llm" | "sicore-resilient" | "resilient" | "ai-wave3d" | "wave3d" | "gfx3d" | "brain-v2" => 4.25,
         _ => 8.0,
     };
@@ -1671,6 +1800,26 @@ fn cmd_new_design(args: &[String]) {
             let c = Brain3DCheckerboardV2::build();
             let tp = c.topology3d(opts.foundry, opts.scale);
             (c.circuit, tp, 192.0, 4.25, 0.25, "brain3d_stdp_checkerboard")
+        }
+        "xnor" | "xnorpop" | "bitnet" => {
+            let c = SiCoreXnorPop::build();
+            let tp = c.topology3d(opts.foundry, opts.scale);
+            (c.circuit, tp, 512.0, 1.00, 0.50, "sicore_xnorpop_4x8")
+        }
+        "logwave" | "lns" => {
+            let c = SiCoreLogWave::build();
+            let tp = c.topology3d(opts.foundry, opts.scale);
+            (c.circuit, tp, 32.0, 5.00, 0.50, "sicore_logwave_4x4")
+        }
+        "hypertrain" | "hypertrain3d" | "train3d" => {
+            let c = SiCoreHyperTrain3D::build();
+            let tp = c.topology3d(opts.foundry, opts.scale);
+            (c.circuit, tp, 64.0, 1.60, 0.50, "sicore_hypertrain3d")
+        }
+        "omega" | "omega3d" => {
+            let c = SiCoreOmega3D::build();
+            let tp = c.topology3d(opts.foundry, opts.scale);
+            (c.circuit, tp, 512.0, 1.00, 0.50, "sicore_omega3d")
         }
         _ => {
     let mut b = CircuitBuilder::new(&clean_id);
@@ -1922,6 +2071,26 @@ fn cmd_new_design(args: &[String]) {
             let mut s = emit_brain3d_sv_package();
             s.remove("tb_brain3d_stdp.sv");
             (s, "brain3d_stdp_checkerboard")
+        }
+        "sicore_xnorpop_4x8" => {
+            let mut s = emit_xnorpop_sv_package();
+            s.remove("tb_sicore_xnorpop.sv");
+            (s, "sicore_xnorpop_4x8")
+        }
+        "sicore_logwave_4x4" => {
+            let mut s = emit_logwave_sv_package();
+            s.remove("tb_sicore_logwave.sv");
+            (s, "sicore_logwave_4x4")
+        }
+        "sicore_hypertrain3d" => {
+            let mut s = emit_hypertrain3d_sv_package();
+            s.remove("tb_sicore_hypertrain3d.sv");
+            (s, "sicore_hypertrain3d")
+        }
+        "sicore_omega3d" => {
+            let mut s = emit_omega3d_sv_package();
+            s.remove("tb_sicore_omega3d.sv");
+            (s, "sicore_omega3d")
         }
         _ => {
             let mut s = emit_synthesizable_sv_package();
