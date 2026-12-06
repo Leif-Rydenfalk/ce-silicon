@@ -222,5 +222,3 @@ ce-silicon sim-bench --out out_rtl_sim
 # 4-Tier 64-Tile 3D Checkerboard Learning Brain (on-chip STDP + 25% lesion test) + RTL export
 ce-silicon brain-sim --lesion-pct 25 --out out_rtl_brain
 ```
-
-See [docs/LEIF-VERBATIM-IDEAS.md](docs/LEIF-VERBATIM-IDEAS.md) for all design goals and ideas preserved verbatim.
