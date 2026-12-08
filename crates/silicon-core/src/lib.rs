@@ -12,7 +12,9 @@ pub mod mask_export;
 pub mod memory_wall;
 pub mod netlist;
 pub mod pvt_signoff;
+pub mod reality_validator;
 pub mod rtl_fpga;
+pub mod sparse_10t_physics;
 pub mod switch_sim;
 pub mod thermal;
 pub mod topology;
@@ -53,9 +55,17 @@ pub mod prelude {
     pub use crate::pvt_signoff::{
         emit_ngspice_calibration_deck, IrDropResult, PvtCornerResult, SignOffReport,
     };
+    pub use crate::reality_validator::{
+        audit_physics_laws, project_honest_3nm_from_sky130, run_real_sky130_yosys_opensta,
+        ArithmeticClass, HonestScaledProjection, RealSky130EdaReport,
+    };
     pub use crate::rtl_fpga::{
         emit_synthesizable_sv_package, synthesize_and_simulate_fpga, FpgaBoardSpec,
         FpgaSynthReport, RtlFpgaSim, FPGA_BOARDS,
+    };
+    pub use crate::sparse_10t_physics::{
+        evaluate_10t_pod, run_10t_10k_tok_s_shootout, HardwarePodSpec, SparseLlmArchSpec,
+        SparsePodEvalResult,
     };
     pub use crate::switch_sim::{LogicVal, SwitchSim};
     pub use crate::thermal::{CoolingSystem, ThermalEngine};

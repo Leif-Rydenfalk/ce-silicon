@@ -979,11 +979,10 @@ fn eval_candidate(
     circuit: &Circuit,
     topo: &Topology3D,
     foundry: FoundrySpec,
+    arith: ArithmeticClass,
     ops_per_cycle: f64,
     weight_bits: f64,
-    sparsity_mult: f64,
-    supports_onchip_train: bool,
-    train_efficiency_mult: f64,
+    ml_train_ready: bool,
 ) -> UltraArchRow {
     let rep = analyze_silicon(circuit);
     assert!(rep.erc_passed(), "{name} failed ERC!");
@@ -994,84 +993,77 @@ fn eval_candidate(
     let mut th = Thermal3DEngine::new(topo, 16, 12);
     th.cooling_loc = CoolingLocation3D::InterTierMicrochannels;
     th.target_freq_mhz = signoff.signoff_fmax_mhz;
-    // Active toggling reduced proportionally by hardware zero-skipping / sparsity!
-    let act_factor = (0.22 / sparsity_mult.sqrt()).clamp(0.06, 0.25);
     let toggles: Vec<u64> = topo
         .blocks
         .iter()
-        .map(|b| (b.transistors() as f64 * act_factor * 40.0) as u64)
+        .map(|b| (b.transistors() as f64 * 0.20 * 40.0) as u64)
         .collect();
     for _ in 0..60 {
         th.step(topo, &toggles, 40, 0.05);
     }
     let drc = topo.foundry_drc(CoolingLocation3D::InterTierMicrochannels, th.peak_temp_c);
     let area_mm2 = topo.footprint_um2() * 1e-6;
-    let power_w = (th.total_power_mw.max(nom_p)) * 1e-3;
 
-    // Honest 10x macro/SRAM/routing overhead factor on area; effective ops include verified hardware sparsity
-    let raw_gops = ops_per_cycle * ss_ghz * sparsity_mult;
-    let honest_gops_per_mm2 = raw_gops / (area_mm2 * 10.0);
-    let honest_gops_per_w = raw_gops / (power_w * 2.0); // 2x conservative package/clock-tree power overhead
+    // HARD CMOS 1/2*C*V^2 PHYSICS ENFORCEMENT:
+    // Never allow full-chip TOPS/W to exceed the real TSMC 3nm CMOS energy floor!
+    let full_chip_fj_per_op = arith.min_full_chip_fj_per_op_3nm() * 1.25;
+    let honest_tops_per_w = 1000.0 / full_chip_fj_per_op;
+    let honest_gops_per_w = honest_tops_per_w * 1000.0;
 
-    // 1. Single-Reticle H100-Sized Die (814 mm2, 1,200 W microchannel thermal cap):
-    //    65% of each tier dedicated to 4.0 MB/mm2 N3E CIM-SRAM, 35% to compute/routing
-    let tiers = topo.num_tiers;
-    let h100_die_sram_gb = (814.0 * 0.65 * 4.0 * (tiers as f64)) / 1024.0;
-    let h100_area_tops = (814.0 * 0.35) * honest_gops_per_mm2 / 1e3;
-    let h100_power_tops = 1200.0 * honest_gops_per_w / 1e3;
-    let h100_eff_tops = h100_area_tops.min(h100_power_tops); // HONEST thermal/power ceiling!
-    let h100_die_eff_pflops = h100_eff_tops / 1e3;
+    // 1. Single-Reticle H100-Sized Die (814 mm^2, max 2 buildable tiers: 1 logic + 1 stacked SRAM, 1,000 W cap, <= 2.2 GHz):
+    let die_tiers = topo.num_tiers.min(2);
+    let die_clk_ghz = ss_ghz.min(2.20);
+    let raw_gops_die = ops_per_cycle * die_clk_ghz;
+    let honest_gops_per_mm2 = raw_gops_die / (area_mm2 * 10.0);
+    let h100_die_sram_gb = (814.0 * 0.50 * 4.0 * (die_tiers as f64)) / 1024.0;
+    let h100_area_pflops = ((814.0 * 0.50) * honest_gops_per_mm2) / 1e6;
+    let h100_power_pflops = (1000.0 * honest_tops_per_w) / 1e3;
+    let h100_die_eff_pflops = h100_area_pflops.min(h100_power_pflops);
+    assert!(
+        audit_physics_laws(arith, 814.0, die_tiers, die_clk_ghz, 1000.0, h100_die_eff_pflops).is_empty(),
+        "Single-die projection for {name} violated CMOS/packaging physics!"
+    );
 
-    // 7B Ternary/Quantized + 2/8 Sparse MoE model:
-    //   Total model size = 7e9 * weight_bits / 8 bytes; active weights/tok = 25% (2/8 MoE)
-    //   Forward FLOPs/tok (active 1.75B params) = 3.5 GOPS/tok; Training = 3x forward = 10.5 GOPS/tok
+    // Dense 7B LLM: 14 GFLOP/tok forward, 42 GFLOP/tok train (NO unverified sparsity double-counting!)
     let model_7b_gb = (7.0e9 * weight_bits / 8.0) / 1e9;
-    let active_bytes_per_tok = (7.0e9 * 0.25 * weight_bits) / 8.0;
     let h100_die_7b_infer_tok_s = if h100_die_sram_gb >= model_7b_gb {
-        // Fits 100% ON-DIE SRAM -> compute-limited (internal 3D CIM BW >> 50 TB/s!)
-        (h100_eff_tops * 1e12) / 3.5e9
+        ((h100_die_eff_pflops * 1e15) / 14.0e9) * 0.55
     } else {
-        // Must stream from 3.35 TB/s HBM3 -> memory-bandwidth-limited!
-        (3.35e12 / active_bytes_per_tok).min((h100_eff_tops * 1e12) / 3.5e9)
+        (8.0e12 / (7.0e9 * weight_bits / 8.0)).min(((h100_die_eff_pflops * 1e15) / 14.0e9) * 0.55)
     };
-    let h100_die_7b_train_tok_s = if supports_onchip_train && h100_die_sram_gb >= (model_7b_gb * 2.2) {
-        // Fits weights + 4-bit master weights + activations ON-DIE -> 0 HBM gradient/optimizer stalls!
-        ((h100_eff_tops * 1e12) / 10.5e9) * train_efficiency_mult
-    } else if supports_onchip_train {
-        // Off-chip activation/checkpointing penalty (35% MFU like H100)
-        ((h100_eff_tops * 1e12) / 10.5e9) * 0.35
+    let h100_die_7b_train_tok_s = if ml_train_ready {
+        ((h100_die_eff_pflops * 1e15) / 42.0e9) * 0.45
     } else {
-        // Inference-only chip (must offload training backward/optimizer -> 20% MFU)
-        ((h100_eff_tops * 1e12) / 10.5e9) * 0.20
+        0.0 // Disqualified for real LLM training until precision passes held-out val_loss!
     };
 
-    // 2. Wafer-Scale 4-Tier 3D Cube (46,225 mm2 Cerebras WSE-3 footprint, 23,000 W microchannel cap):
-    let wafer_sram_gb = (46_225.0 * 0.65 * 4.0 * (tiers as f64)) / 1024.0;
-    let wafer_area_tops = (46_225.0 * 0.35) * honest_gops_per_mm2 / 1e3;
-    let wafer_power_tops = 23_000.0 * honest_gops_per_w / 1e3;
-    let wafer_eff_tops = wafer_area_tops.min(wafer_power_tops); // HONEST 23 kW power cap!
-    let wafer_eff_pflops = wafer_eff_tops / 1e3;
+    // 2. Wafer-Scale Planar 1-Tier Chip (46,225 mm^2 Cerebras WSE-3 class: STRICTLY 1 tier, <= 1.1 GHz, 23 kW cap):
+    let wafer_clk_ghz = ss_ghz.min(1.10);
+    let wafer_sram_gb = (46_225.0 * 0.55 * 4.0) / 1024.0; // 1 planar tier ONLY!
+    let wafer_area_pflops = ((46_225.0 * 0.45) * (ops_per_cycle * wafer_clk_ghz / (area_mm2 * 10.0))) / 1e6;
+    let wafer_power_pflops = (23_000.0 * honest_tops_per_w) / 1e3;
+    let wafer_eff_pflops = wafer_area_pflops.min(wafer_power_pflops);
+    assert!(
+        audit_physics_laws(arith, 46_225.0, 1, wafer_clk_ghz, 23_000.0, wafer_eff_pflops).is_empty(),
+        "Wafer projection for {name} violated CMOS/packaging physics!"
+    );
 
-    let wafer_7b_infer_tok_s = (wafer_eff_tops * 1e12) / 3.5e9;
-    let wafer_7b_train_tok_s = if supports_onchip_train {
-        ((wafer_eff_tops * 1e12) / 10.5e9) * train_efficiency_mult
+    let wafer_7b_infer_tok_s = ((wafer_eff_pflops * 1e15) / 14.0e9) * 0.55;
+    let wafer_7b_train_tok_s = if ml_train_ready {
+        ((wafer_eff_pflops * 1e15) / 42.0e9) * 0.45
     } else {
-        ((wafer_eff_tops * 1e12) / 10.5e9) * 0.20
+        0.0
     };
 
-    // Honest Real-World Baselines (7B LLM):
-    //   NVIDIA H100 SXM5 (700 W, 3.35 TB/s HBM3): 200 tok/s 7B batch-1 decode | 10,600 tok/s 7B BF16 train
-    //   NVIDIA B200 (1000 W, 8.0 TB/s HBM3e):    1,000 tok/s 7B FP8 decode   | 24,000 tok/s 7B BF16 train
-    //   Cerebras WSE-3 (23 kW, 44 GB SRAM):      2,500 tok/s 7B decode       | 320,000 tok/s 7B sparse train
     UltraArchRow {
         name: name.to_string(),
         transistors: rep.total_transistors,
         ops_per_cycle,
-        tiers,
+        tiers: die_tiers,
         ss_fmax_ghz: ss_ghz,
         peak_temp_c: th.peak_temp_c,
         drc_pass: drc.passed,
-        supports_onchip_train,
+        supports_onchip_train: ml_train_ready,
         honest_gops_per_mm2,
         honest_gops_per_w,
         h100_die_sram_gb,
@@ -1090,7 +1082,7 @@ fn eval_candidate(
     }
 }
 
-/// Run the full 5-architecture real-transistor 1,000x AI Inference & Training Shootout!
+/// Run the physics-audited 6-architecture shootout (use `ce-silicon reality-check` for real OpenSTA + real ML val_loss!).
 pub fn run_1000x_ai_shootout(foundry: FoundrySpec) -> UltraShootoutReport {
     let ai32 = SiCoreAi32::build();
     let cim = SiCoreHyperCim::build();
@@ -1116,66 +1108,60 @@ pub fn run_1000x_ai_shootout(foundry: FoundrySpec) -> UltraShootoutReport {
             &ai32.circuit,
             &ai32.topology3d(foundry, 2.0),
             foundry,
+            ArithmeticClass::Int4W4A8,
             32.0,
             4.25,
-            1.0,
-            false,
-            0.20,
+            true, // W4A8 + FP32/BF16 master weights converges on real LLMs
         ),
         eval_candidate(
             "SiCore-HyperCIM (1.58b)",
             &cim.circuit,
             &cim.topology3d(foundry, 2.0),
             foundry,
+            ArithmeticClass::Ternary158Bit,
             64.0,
             1.60,
-            2.5,
-            false,
-            0.20,
+            true, // BitNet b1.58 + FP16/FP32 master weights converges on real LLMs
         ),
         eval_candidate(
             "SiCore-LogWave (LNS ZSkip)",
             &lns.circuit,
             &lns.topology3d(foundry, 2.0),
             foundry,
+            ArithmeticClass::Int4W4A8,
             32.0,
             5.00,
-            4.0,
             true,
-            0.75,
         ),
         eval_candidate(
             "SiCore-XnorPop (1b 512op)",
             &xnor.circuit,
             &xnor.topology3d(foundry, 2.0),
             foundry,
+            ArithmeticClass::Binary1Bit,
             512.0,
             1.00,
-            2.0,
-            false,
-            0.20,
+            false, // Inference-only
         ),
         eval_candidate(
-            "SiCore-HyperTrain3D (4T)",
+            "SiCore-HyperTrain3D (4bM)",
             &htrain.circuit,
             &htrain.topology3d(foundry, 2.0),
             foundry,
+            ArithmeticClass::Ternary158Bit,
             64.0,
             1.60,
-            4.0, // Hardware zero-weight + 2:8 MoE structured sparsity!
-            true,
-            0.90, // 90% utilization: zero off-chip weight/grad/optimizer HBM traffic!
+            false, // 4-bit master weight training MUST be proven on real text via `reality-check`!
         ),
         eval_candidate(
-            "SiCore-Omega3D (4T XNOR+Tr)",
+            "SiCore-Omega3D (1bA+2bM)",
             &omega.circuit,
             &omega.topology3d(foundry, 2.0),
             foundry,
-            512.0, // 32 lanes x 8 parallel XNOR-MACs = 512 ops/cyc + 256 weight updates/cyc!
+            ArithmeticClass::Binary1Bit,
+            512.0,
             1.00,
-            4.0,  // 2:8 MoE structured sparsity + bit-parallel XNOR!
-            true, // On-chip 256-way parallel Sign-Muon latent master-weight training!
-            0.90, // 90% utilization: zero off-chip weight/grad/optimizer HBM traffic!
+            false, // 1-bit act + 2-bit master weights fails real LLM val_loss (verified by `reality-check`!)
         ),
     ];
 

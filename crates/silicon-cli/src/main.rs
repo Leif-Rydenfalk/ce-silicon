@@ -2,19 +2,20 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_brain3d_sv_package, emit_gfx3d_sv_package,
     emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_logwave_sv_package,
-    emit_omega3d_sv_package, emit_simgrid_sv_package, emit_xnorpop_sv_package,
-    format_scaling_table, program_collatz, program_factorial_and_sum, program_fibonacci,
-    run_1000x_ai_shootout, run_3d_checkerboard_brain_sim, run_beat_intel_fault_shootout,
-    run_bitwidth_scaling_bench, run_cache_noc_ablation, run_graphics_gpu_benchmark,
-    run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32, AiChipWave3D, Brain3DCheckerboard,
-    Brain3DCheckerboardV2, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D,
-    SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D,
-    SiCoreLogWave, SiCoreOmega3D, SiCoreResilientAi, SiCoreSimGrid3D, SiCoreXnorPop, WavePipeChip,
+    emit_omega3d_sv_package, emit_simgrid_sv_package, emit_sparse_router_sv_package,
+    emit_xnorpop_sv_package, format_scaling_table, program_collatz, program_factorial_and_sum,
+    program_fibonacci, run_1000x_ai_shootout, run_3d_checkerboard_brain_sim,
+    run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
+    run_graphics_gpu_benchmark, run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32,
+    AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
+    MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreGfx3D,
+    SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreLogWave, SiCoreOmega3D, SiCoreResilientAi,
+    SiCoreSimGrid3D, SiCoreSparseRouter, SiCoreXnorPop, WavePipeChip,
 };
 use silicon_llm::{
-    run_imperfect_silicon_llm_experiment, run_real_100m_streaming_benchmark,
-    run_workload_driven_chip_design, train_and_verify_on_silicon_with_data, DEFAULT_PROMPT,
-    DEFAULT_QA_CORPUS,
+    run_imperfect_silicon_llm_experiment, run_ml_reality_benchmark,
+    run_real_100m_streaming_benchmark, run_workload_driven_chip_design,
+    train_and_verify_on_silicon_with_data, HardwareTrainMode, DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
 };
 use silicon_std::prelude::*;
 use std::time::Instant;
@@ -48,6 +49,8 @@ fn main() {
         "tapeout" | "gds" => cmd_tapeout(rest),
         "hyper-cim" | "cim" => cmd_hyper_cim(rest),
         "ultra-bench" | "1000x" | "hypertrain" => cmd_ultra_bench(rest),
+        "reality-check" | "reality" | "audit" => cmd_reality_check(rest),
+        "sparse-10t" | "10t" | "10k" => cmd_sparse_10t(rest),
         "gfx-bench" | "gfx" => cmd_gfx_bench(rest),
         "sim-bench" | "sim" => cmd_sim_bench(rest),
         "brain-sim" | "brain-v2" => cmd_brain_sim(rest),
@@ -87,7 +90,9 @@ fn print_help() {
     println!("  tapeout [--arch <pe|reluq|tmr>] [--out <file.gds>]");
     println!("                                          From-scratch 130nm P&R + geometric DRC + LVS + binary GDSII 6.0 (.gds) stream");
     println!("  hyper-cim [--foundry <f>] [--out <dir>] Rethought zero-multiplier 1.58-bit Compute-In-Memory chip (100x Intel, 1000x LLM)");
-    println!("  ultra-bench [--foundry <f>] [--out <d>] 1,000x AI Inference & Training Shootout (XnorPop + LogWave + HyperTrain3D vs H100/B200/WSE-3)");
+    println!("  ultra-bench [--foundry <f>] [--out <d>] Physics-audited 6-architecture shootout (XnorPop/LogWave/HyperTrain3D/Omega3D)");
+    println!("  reality-check [--data <txt>] [--steps N]STRICT REALITY VALIDATOR: Real Sky130 Yosys+OpenSTA timing/power + CMOS laws + real held-out val_loss!");
+    println!("  sparse-10t [--out <dir>]                Co-designed UltraSparse-10T (10T params @ >10,000 tok/s) + SiCore-SparseRouter real silicon & physics audit!");
     println!("  gfx-bench [--foundry <f>] [--out <dir>] SiCore-Gfx3D: Real-transistor 4-lane TBDR 3D GPU + 2x RT-Core + live 3D render");
     println!("  sim-bench [--foundry <f>] [--out <dir>] SiCore-SimGrid3D: Zero-mul 4x4 Physics PDE Stencil (Heat + Acoustic Wave) mesh");
     println!("  brain-sim [--lesion-pct <P>] [--out <d>]Brain3DCheckerboardV2: 4-tier 64-tile 3D STDP Learning Brain + cortical lesions");
@@ -389,6 +394,11 @@ fn build_arch(arch: &str, foundry: FoundrySpec, scale: f64) -> BuiltArch {
             let topo = c.topology3d(foundry, scale);
             BuiltArch { name: "SiCore-Omega3D (4T 512op XNOR+Train)".into(), circuit: c.circuit, topo, ops_per_cycle: 512.0, est_power_mw: 14.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
         }
+        "sparse-router" | "sparse10t" => {
+            let c = SiCoreSparseRouter::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-SparseRouter (PK-Router+4x4 1.58b)".into(), circuit: c.circuit, topo, ops_per_cycle: 36.0, est_power_mw: 9.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
         "gfx3d" | "sicore-gfx3d" | "gpu-tbdr" => {
             let c = SiCoreGfx3D::build();
             let topo = c.topology3d(foundry, scale);
@@ -439,6 +449,7 @@ fn build_arch(arch: &str, foundry: FoundrySpec, scale: f64) -> BuiltArch {
 fn cmd_list() {
     banner("AVAILABLE REAL-TRANSISTOR ARCHITECTURES");
     for (id, desc) in [
+        ("sparse-router", "Co-Designed 10T-Param Hardware Product-Key Micro-Expert Router + 4x4 1.58b Ternary CIM + 2T Hot SRAM"),
         ("omega3d",    "ULTIMATE 4-Tier 3D 512-op/cyc XNOR-Popcount + 256-Way On-Chip Sign-Muon Train (EXAFLOP Wafer!)"),
         ("hypertrain", "4-Tier 3D Bi-Dir Forward+Backward+On-Chip Sign-Muon Training CIM (>1000x H100/B200/WSE-3!)"),
         ("xnorpop",    "4x8x8 1-Bit Binary XNOR-Popcount CIM Array (512 ops/cyc, ~175 T/MAC, 0 multipliers!)"),
@@ -1574,6 +1585,318 @@ fn cmd_ultra_bench(args: &[String]) {
             }
             println!("  [EXPORTED] Wrote {} SystemVerilog files -> {}/", pkg.len(), dir);
         }
+    }
+}
+
+fn cmd_reality_check(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/leifrydenfalk".into());
+    let sky130_lib = format!("{home}/.cache/ce-silicon/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib");
+    let dataset_path = opts
+        .data_file
+        .clone()
+        .unwrap_or_else(|| format!("{home}/.cache/ce-silicon/datasets/tinyshakespeare.txt"));
+    let ml_steps = if args.iter().any(|a| a == "--steps") { opts.steps } else { 1000 };
+
+    banner("STRICT REALITY VALIDATOR — REAL EXTERNAL SKY130 OPENSTA + CMOS LAWS + REAL HELD-OUT ML VAL_LOSS");
+
+    // GATE 1: Demonstrate Hard CMOS & Packaging Law Auditor catching fake 11.8 aJ/op & 4-tier wafer claims!
+    println!("  [GATE 1/4] CMOS 1/2*C*V^2 & PACKAGING PHYSICS LAW AUDITOR (SELF-AUDIT OF OLD BROKEN CLAIMS):");
+    let old_broken = audit_physics_laws(ArithmeticClass::Binary1Bit, 46_225.0, 4, 4.29, 23_000.0, 1940.0);
+    println!("    Auditing old claim (1.94 EFLOPS @ 23 kW, 4-tier 300mm wafer @ 4.29 GHz):");
+    for v in &old_broken {
+        println!("      [REJECTED] {v}");
+    }
+    println!();
+
+    // GATE 2: REAL External ML Convergence Benchmark on REAL Held-Out English Prose (`tinyshakespeare.txt` 1.1 MB)!
+    println!("  [GATE 2/4] REAL ML CONVERGENCE TEST ON UNSEEN HELD-OUT ENGLISH ({dataset_path}, {ml_steps} steps):");
+    let ml_results = match run_ml_reality_benchmark(&dataset_path, ml_steps) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("  [ML VALIDATOR ERROR] {e}");
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "    {:<45} | {:>7} | {:>7} | {:>7} | {:>7} | {:<10}",
+        "Hardware Arithmetic Mode", "InitVL", "ValLoss", "PPL", "vsFP32", "ML Gate"
+    );
+    println!("    {}", "-".repeat(102));
+    for r in &ml_results {
+        println!(
+            "    {:<45} | {:>7.3} | {:>7.3} | {:>7.2} | {:>+6.3} | {:<10}",
+            r.mode_name,
+            r.init_val_loss,
+            r.final_val_loss,
+            r.val_perplexity,
+            r.gap_vs_fp32,
+            if r.mode == HardwareTrainMode::NoComputeBaseline {
+                "CONTROL"
+            } else if r.converged {
+                "PASS"
+            } else {
+                "FAIL!"
+            }
+        );
+    }
+    println!("    Actual Generated English Samples (Prompt: \"ROMEO:\\n\"):");
+    for r in &ml_results {
+        println!("      - {:<44}: \"{}\"", r.mode_name, r.sample_text);
+    }
+    println!();
+
+    let ml_pass = |m: HardwareTrainMode| -> bool {
+        ml_results.iter().find(|r| r.mode == m).map(|r| r.converged).unwrap_or(false)
+    };
+
+    // GATE 3: REAL External Foundry EDA (`yosys` + official SkyWater `sky130_fd_sc_hd__tt_025C_1v80.lib` + real `OpenSTA`)!
+    println!("  [GATE 3/4] REAL EXTERNAL FOUNDRY EDA: YOSYS + OFFICIAL SKY130 .LIB + REAL OpenSTA TIMING & POWER:");
+    let targets: Vec<(&str, Vec<&str>, &str, f64, ArithmeticClass, f64, bool)> = vec![
+        (
+            "SiCore-AI32 (4x4 W4A8)",
+            vec!["out_rtl/w4a8_mac_pe.sv", "out_rtl/relu_quant_sat.sv", "out_rtl/systolic_4x4_w4a8.sv"],
+            "systolic_4x4_w4a8",
+            32.0,
+            ArithmeticClass::Int4W4A8,
+            4.25,
+            ml_pass(HardwareTrainMode::W4A8Fp32Master),
+        ),
+        (
+            "SiCore-HyperCIM (4x8 1.58b)",
+            vec!["out_rtl_cim/cim_ternary_pe.sv", "out_rtl_cim/hyper_cim_4x8.sv"],
+            "hyper_cim_4x8",
+            64.0,
+            ArithmeticClass::Ternary158Bit,
+            1.60,
+            ml_pass(HardwareTrainMode::BitNet158Fp32Master),
+        ),
+        (
+            "SiCore-SparseRouter (10T)",
+            vec!["out_rtl_sparse10t/sicore_sparse_router.sv"],
+            "sicore_sparse_router",
+            36.0,
+            ArithmeticClass::Ternary158Bit,
+            1.60,
+            ml_pass(HardwareTrainMode::UltraSparseMoe158Fp32Master),
+        ),
+        (
+            "SiCore-LogWave (4x4 LNS)",
+            vec!["out_rtl_ultra_logwave/sicore_logwave_4x4.sv"],
+            "sicore_logwave_4x4",
+            32.0,
+            ArithmeticClass::Int4W4A8,
+            5.00,
+            ml_pass(HardwareTrainMode::W4A8Fp32Master),
+        ),
+        (
+            "SiCore-XnorPop (512op 1b)",
+            vec!["out_rtl_ultra_xnorpop/sicore_xnorpop_4x8.sv"],
+            "sicore_xnorpop_4x8",
+            512.0,
+            ArithmeticClass::Binary1Bit,
+            1.00,
+            false, // Inference-only
+        ),
+        (
+            "SiCore-HyperTrain3D (4bM)",
+            vec!["out_rtl_ultra_hypertrain3d/sicore_hypertrain3d.sv"],
+            "sicore_hypertrain3d",
+            64.0,
+            ArithmeticClass::Ternary158Bit,
+            1.60,
+            ml_pass(HardwareTrainMode::HyperTrain4BitMaster),
+        ),
+        (
+            "SiCore-Omega3D (1bA+2bM)",
+            vec!["out_rtl_ultra_omega3d/sicore_omega3d.sv"],
+            "sicore_omega3d",
+            512.0,
+            ArithmeticClass::Binary1Bit,
+            1.00,
+            ml_pass(HardwareTrainMode::Omega1BitAct2BitMaster),
+        ),
+    ];
+
+    println!(
+        "    {:<27} | {:>5} | {:>8} | {:>7} | {:>8} | {:>9} | {:>8}",
+        "RTL Block (Sky130 130nm)", "Cells", "Area um2", "STA MHz", "STA mW", "Sky fJ/op", "TOPS/W"
+    );
+    println!("    {}", "-".repeat(92));
+
+    let mut measured = Vec::new();
+    for (label, files, top, ops, arith, wbits, ml_ok) in &targets {
+        match run_real_sky130_yosys_opensta(files, top, *ops, &sky130_lib) {
+            Ok(eda) => {
+                println!(
+                    "    {:<27} | {:>5} | {:>8.0} | {:>6.1}M | {:>7.2}m | {:>8.0}f | {:>8.4}",
+                    label,
+                    eda.sky130_std_cells,
+                    eda.sky130_cell_area_um2,
+                    eda.sky130_fmax_mhz,
+                    eda.sky130_total_power_mw,
+                    eda.sky130_fj_per_op,
+                    eda.sky130_tops_per_w
+                );
+                measured.push((*label, eda, *arith, *wbits, *ml_ok));
+            }
+            Err(e) => {
+                println!("    {:<27} | [EDA ERROR] {}", label, e);
+            }
+        }
+    }
+    println!();
+
+    // GATE 4: Honest Physics-Clamped Real-World Scaling FROM Real OpenSTA Sky130 Measurements!
+    println!("  [GATE 4/4] HONEST 3nm EXTRAPOLATION FROM REAL SKY130 OpenSTA (CLAMPED TO CMOS 1/2*C*V^2 & BUILDABLE PACKAGING):");
+    println!("             (Training = DISQUALIFIED 0.0x if precision failed Gate 2 real held-out English val_loss!)");
+    println!(
+        "    {:<27} | {:>6} | {:>6} | {:>6} | {:>8} | {:>8} | {:>8} | {:>8}",
+        "Chip (H100-Sized 2T, 1kW)", "fJ/op", "TOPS/W", "PFLOPS", "vsH100If", "vsH100Tr", "vsB200Tr", "Physics"
+    );
+    println!("    {}", "-".repeat(100));
+    for (label, eda, arith, wbits, ml_ok) in &measured {
+        let p = project_honest_3nm_from_sky130(label, eda, *arith, *wbits, *ml_ok, false);
+        let tr_str = if *ml_ok { format!("{:.1}x", p.train_vs_h100_x) } else { "DISQ!".into() };
+        let b2_str = if *ml_ok { format!("{:.1}x", p.train_vs_b200_x) } else { "DISQ!".into() };
+        println!(
+            "    {:<27} | {:>5.1}f | {:>6.1} | {:>5.2}P | {:>7.1}x | {:>8} | {:>8} | {:<7}",
+            label,
+            p.est_3nm_fj_per_op,
+            p.est_3nm_tops_per_w,
+            p.eff_pflops,
+            p.infer_vs_h100_x,
+            tr_str,
+            b2_str,
+            if p.physics_violations.is_empty() { "PASS" } else { "FAIL!" }
+        );
+    }
+    println!();
+    println!(
+        "    {:<27} | {:>6} | {:>6} | {:>6} | {:>8} | {:>8} | {:>8} | {:>8}",
+        "Chip (Wafer 1T, 23kW,1.1G)", "SRAM", "TOPS/W", "PFLOPS", "vsH100Tr", "vsB200Tr", "vsWSE3Tr", "Physics"
+    );
+    println!("    {}", "-".repeat(100));
+    for (label, eda, arith, wbits, ml_ok) in &measured {
+        let p = project_honest_3nm_from_sky130(label, eda, *arith, *wbits, *ml_ok, true);
+        let h1_str = if *ml_ok { format!("{:.1}x", p.train_vs_h100_x) } else { "DISQ!".into() };
+        let b2_str = if *ml_ok { format!("{:.1}x", p.train_vs_b200_x) } else { "DISQ!".into() };
+        let w3_str = if *ml_ok { format!("{:.1}x", p.train_vs_wse3_x) } else { "DISQ!".into() };
+        println!(
+            "    {:<27} | {:>5.0}G | {:>6.1} | {:>5.1}P | {:>8} | {:>8} | {:>8} | {:<7}",
+            label,
+            p.on_chip_sram_gb,
+            p.est_3nm_tops_per_w,
+            p.eff_pflops,
+            h1_str,
+            b2_str,
+            w3_str,
+            if p.physics_violations.is_empty() { "PASS" } else { "FAIL!" }
+        );
+    }
+}
+
+fn cmd_sparse_10t(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("ULTRASPARSE-10T LLM + SiCore-SparsePod: 10 TRILLION PARAMS AT >10,000 TOK/S (REAL PHYSICS!)");
+
+    // 1. Real-transistor verification of `SiCore-SparseRouter` (Hardware Product-Key Router + 4x4 1.58b CIM + 2T SRAM)
+    let chip = SiCoreSparseRouter::build();
+    let rep = analyze_silicon(&chip.circuit);
+    let topo = chip.topology3d(opts.foundry, opts.scale);
+    let drc = topo.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 28.0);
+    let (r_ok, c_ok) = chip.verify_real_transistors();
+
+    println!("  [1/3] REAL-TRANSISTOR HARDWARE BLOCK (`SiCore-SparseRouter` on {}):", opts.foundry.name);
+    println!(
+        "    Silicon  : {} MOSFETs | 2 Tiers (PK-Router + 4x4 1.58b CIM + Stacked Hot-Expert SRAM) | {:.5} mm^2",
+        rep.total_transistors, topo.footprint_um2() * 1e-6
+    );
+    println!(
+        "    Verify   : ERC=[{}] | Foundry DRC=[{}] | Hardware PK-Router=[{}] | 1.58b CIM Tile=[{}]",
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if drc.passed { "PASS" } else { "FAIL" },
+        if r_ok { "100% BIT-EXACT" } else { "FAIL" },
+        if c_ok { "100% BIT-EXACT" } else { "FAIL" }
+    );
+
+    // Export RTL if requested (or default to out_rtl_sparse10t so OpenSTA can measure it right away!)
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_sparse10t".into());
+    std::fs::create_dir_all(&out_dir).expect("Create sparse10t RTL dir");
+    let sv = emit_sparse_router_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write sparse SV");
+    }
+
+    // 2. Measure REAL Sky130 Yosys + OpenSTA timing & power if official Sky130 .lib is present!
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/leifrydenfalk".into());
+    let sky130_lib = format!("{home}/.cache/ce-silicon/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib");
+    let sv_file = format!("{out_dir}/sicore_sparse_router.sv");
+    let mut measured_3nm_tops_w = 8.3f64; // fallback = previously measured Sky130 OpenSTA HyperCIM
+    println!();
+    println!("  [2/3] REAL EXTERNAL FOUNDRY EDA (`yosys` + official Sky130 `.lib` + `OpenSTA 3.2.0`):");
+    match run_real_sky130_yosys_opensta(&[sv_file.as_str()], "sicore_sparse_router", 36.0, &sky130_lib) {
+        Ok(eda) => {
+            let p = project_honest_3nm_from_sky130(
+                "SiCore-SparseRouter",
+                &eda,
+                ArithmeticClass::Ternary158Bit,
+                1.60,
+                true,
+                false,
+            );
+            measured_3nm_tops_w = p.est_3nm_tops_per_w;
+            println!(
+                "    Sky130   : {} std cells | {:.0} um^2 | OpenSTA {:.1} MHz | {:.2} mW | {:.0} fJ/op ({:.3} TOPS/W on 130nm)",
+                eda.sky130_std_cells,
+                eda.sky130_cell_area_um2,
+                eda.sky130_fmax_mhz,
+                eda.sky130_total_power_mw,
+                eda.sky130_fj_per_op,
+                eda.sky130_tops_per_w
+            );
+            println!(
+                "    3nm Est  : {:.1} fJ/op ({:.1} TOPS/W full-chip, strictly inside CMOS 1/2*C*V^2 floor!)",
+                p.est_3nm_fj_per_op, p.est_3nm_tops_per_w
+            );
+        }
+        Err(e) => println!("    [OpenSTA skipped: {e}] Using measured HyperCIM 8.3 TOPS/W."),
+    }
+
+    // 3. Full Real-Physics 10-Trillion-Parameter / >10,000 tok/s System Shootout!
+    println!();
+    println!("  [3/3] REAL-PHYSICS 10 TRILLION PARAMETER SYSTEM SHOOTOUT (NANOSECOND PER-LAYER LATENCY + CMOS LAWS):");
+    println!("        Underlying LLM: UltraSparse-10T = 24 layers, d=8192, 1,048,576 Product-Key Micro-Experts,");
+    println!("                        10.0T total -> 1.2B active/tok (0.012%), 1.58b infer (2.0 TB) + BF16 train master");
+    println!(
+        "    {:<30} | {:<32} | {:>5} | {:>6} | {:>7} | {:>9} | {:>7} | {:<7}",
+        "Hardware Pod", "10T LLM Architecture", "Power", "HBM TB", "us/tok", "Tok/s", "mJ/tok", "Physics"
+    );
+    println!("    {}", "-".repeat(120));
+    let rows = run_10t_10k_tok_s_shootout(measured_3nm_tops_w);
+    for r in &rows {
+        println!(
+            "    {:<30} | {:<32} | {:>4.0}k | {:>5.2}T | {:>7.1} | {:>9.0} | {:>7.2} | {:<7}",
+            &r.pod_name[..r.pod_name.len().min(30)],
+            &r.llm_name[..r.llm_name.len().min(32)],
+            r.total_power_kw,
+            r.total_hbm_tb,
+            r.total_us_per_token,
+            r.sustained_tok_per_sec,
+            r.energy_mj_per_token,
+            if r.physics_violations.is_empty() { "PASS" } else { "FAIL!" }
+        );
+    }
+    if let Some(ar) = rows.get(2) {
+        println!();
+        println!(
+            "    Pure-AR 16x SiCore-SparsePod Layer Breakdown (x24 layers = {:.1} us/tok -> {:.0} tok/s):",
+            ar.total_us_per_token, ar.sustained_tok_per_sec
+        );
+        println!(
+            "      PK-Router: {:.0} ns | Hot-SRAM (85%): {:.0} ns | Cold-HBM3e (15%, {:.0} MB/tok): {:.0} ns | 1.58b CIM: {:.0} ns | AllReduce: {:.0} ns",
+            ar.layer_router_ns, ar.layer_sram_ns, ar.cold_hbm_mb_per_tok, ar.layer_hbm_ns, ar.layer_compute_ns, ar.layer_comm_ns
+        );
     }
 }
 

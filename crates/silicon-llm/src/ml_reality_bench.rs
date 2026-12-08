@@ -1,0 +1,881 @@
+//! Real-Data Machine Learning Convergence Validator (`ml_reality_bench.rs`)!
+//!
+//! Tests whether a chip's **EXACT hardware arithmetic** can actually train a real Causal
+//! Transformer language model on **REAL held-out English prose** (`tinyshakespeare.txt`, 1.1 MB —
+//! strict 90% train / 10% UNSEEN validation split, ZERO toy synthetic patterns!).
+//!
+//! Compares 5 exact hardware arithmetic regimes from the EXACT SAME seed & dataset:
+//! 1. **FP32 Reference (AdamW)**: Full-precision baseline `val_loss` & perplexity.
+//! 2. **`SiCore-AI32` (`W4A8` QAT + FP32 master weights)**: 4-bit weights `[-7..+7]` + 8-bit acts.
+//! 3. **`SiCore-HyperCIM` (`BitNet b1.58` + FP32 master weights)**: `{-1, 0, +1}` weights + 8-bit acts.
+//! 4. **`SiCore-HyperTrain3D` (`1.58b` + `4-bit` master weights + Sign-SGD)**: Tests `BiDirTrainCimPe`!
+//! 5. **`SiCore-Omega3D` (`1-bit XNOR` weights + `1-bit` acts + `2-bit` master weights + Sign-SGD)**:
+//!    Tests `BiDirXnorTrainLane8`'s exact math — exposes immediately if 2-bit master weights + 1-bit
+//!    activations fail to converge on real English!
+
+use std::time::Instant;
+
+/// Exact hardware arithmetic mode simulated during forward & weight update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareTrainMode {
+    NoComputeBaseline,
+    Fp32Reference,
+    W4A8Fp32Master,
+    BitNet158Fp32Master,
+    UltraSparseMoe158Fp32Master,
+    HyperTrain4BitMaster,
+    Omega1BitAct2BitMaster,
+}
+
+impl HardwareTrainMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            HardwareTrainMode::NoComputeBaseline => "No-Compute Control (Emb+Skip Only)",
+            HardwareTrainMode::Fp32Reference => "FP32 Reference (AdamW)",
+            HardwareTrainMode::W4A8Fp32Master => "SiCore-AI32 (W4A8 + FP32 Master)",
+            HardwareTrainMode::BitNet158Fp32Master => "SiCore-HyperCIM (1.58b + FP32 Master)",
+            HardwareTrainMode::UltraSparseMoe158Fp32Master => "UltraSparse-10T Arch (PK-MoE 1.58b+FP32)",
+            HardwareTrainMode::HyperTrain4BitMaster => "SiCore-HyperTrain3D (1.58b + 4b Master)",
+            HardwareTrainMode::Omega1BitAct2BitMaster => "SiCore-Omega3D (1b XNOR + 1b Act + 2b Master)",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MlRealityResult {
+    pub mode: HardwareTrainMode,
+    pub mode_name: String,
+    pub params: usize,
+    pub train_steps: usize,
+    pub init_val_loss: f64,
+    pub final_train_loss: f64,
+    pub final_val_loss: f64,
+    pub val_perplexity: f64,
+    pub gap_vs_fp32: f64,
+    pub converged: bool,
+    pub wall_sec: f64,
+    pub sample_text: String,
+}
+
+/// Real char-level vocabulary built directly from the actual dataset bytes.
+struct CharVocab {
+    byte_to_id: [u8; 256],
+    id_to_byte: Vec<u8>,
+}
+
+impl CharVocab {
+    fn from_bytes(data: &[u8]) -> Self {
+        let mut seen = [false; 256];
+        for &b in data {
+            seen[b as usize] = true;
+        }
+        let mut id_to_byte = Vec::new();
+        let mut byte_to_id = [0u8; 256];
+        for b in 0..256 {
+            if seen[b] {
+                byte_to_id[b] = id_to_byte.len() as u8;
+                id_to_byte.push(b as u8);
+            }
+        }
+        Self { byte_to_id, id_to_byte }
+    }
+
+    fn encode(&self, s: &[u8]) -> Vec<usize> {
+        s.iter().map(|&b| self.byte_to_id[b as usize] as usize).collect()
+    }
+
+    fn decode(&self, ids: &[usize]) -> String {
+        let bytes: Vec<u8> = ids
+            .iter()
+            .map(|&id| self.id_to_byte[id.min(self.id_to_byte.len() - 1)])
+            .collect();
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+}
+
+#[inline]
+fn quant_w4(w: &[f32]) -> Vec<f32> {
+    let max_abs = w.iter().fold(1e-6f32, |m, &v| m.max(v.abs()));
+    let scale = max_abs / 7.0;
+    w.iter().map(|&v| (v / scale).round().clamp(-7.0, 7.0) * scale).collect()
+}
+
+#[inline]
+fn quant_ternary_158(w: &[f32]) -> Vec<f32> {
+    let mean_abs = (w.iter().map(|v| v.abs()).sum::<f32>() / (w.len().max(1) as f32)).max(1e-6);
+    w.iter().map(|&v| (v / mean_abs).round().clamp(-1.0, 1.0) * mean_abs).collect()
+}
+
+#[inline]
+fn quant_act_int8(x: &[f32]) -> Vec<f32> {
+    let max_abs = x.iter().fold(1e-6f32, |m, &v| m.max(v.abs()));
+    let scale = max_abs / 127.0;
+    x.iter().map(|&v| (v / scale).round().clamp(-127.0, 127.0) * scale).collect()
+}
+
+#[inline]
+fn quant_act_1bit_xnor(x: &[f32]) -> Vec<f32> {
+    // True 1-bit binary activation `sign(x) in {-1, +1}` (scaled by RMS for fair chance!)
+    let rms = (x.iter().map(|v| v * v).sum::<f32>() / (x.len().max(1) as f32)).sqrt().max(1e-6);
+    x.iter().map(|&v| if v >= 0.0 { rms } else { -rms }).collect()
+}
+
+/// Real Linear Layer with exact hardware-accurate forward quantization & master-weight update!
+struct LinearLayer {
+    in_d: usize,
+    out_d: usize,
+    /// Continuous FP32 weights (for FP32/W4A8/BitNet) OR discrete integer master weights stored as f32
+    /// (`[-7..+7]` for 4-bit `HyperTrain3D`, `[-2..+1]` for 2-bit `Omega3D`)!
+    w: Vec<f32>,
+    m: Vec<f32>, // Adam first moment (used only in FP32-master modes)
+    v: Vec<f32>, // Adam second moment
+    grad: Vec<f32>,
+    scale_fixed: f32,
+}
+
+impl LinearLayer {
+    fn new(in_d: usize, out_d: usize, seed: &mut u64, mode: HardwareTrainMode) -> Self {
+        let n = in_d * out_d;
+        // Standard Llama/GPT-2 Xavier/He init scale so logits start near 0 (`InitVL ≈ ln(vocab) = 4.17`)!
+        let std = (0.35 / (in_d as f32)).sqrt();
+        let mut w = Vec::with_capacity(n);
+        for _ in 0..n {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = (((*seed >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+            let val = match mode {
+                HardwareTrainMode::HyperTrain4BitMaster => (u * 7.0).round().clamp(-7.0, 7.0),
+                HardwareTrainMode::Omega1BitAct2BitMaster => {
+                    // Exact 2-bit signed integer state in `{-2, -1, 0, +1}`!
+                    let q = ((u + 1.0) * 2.0).floor() as i32 - 2;
+                    q.clamp(-2, 1) as f32
+                }
+                _ => u * std,
+            };
+            w.push(val);
+        }
+        Self {
+            in_d,
+            out_d,
+            w,
+            m: vec![0.0; n],
+            v: vec![0.0; n],
+            grad: vec![0.0; n],
+            scale_fixed: std * 0.5,
+        }
+    }
+
+    fn effective_weights(&self, mode: HardwareTrainMode) -> Vec<f32> {
+        match mode {
+            HardwareTrainMode::NoComputeBaseline => vec![0.0; self.w.len()],
+            HardwareTrainMode::Fp32Reference => self.w.clone(),
+            HardwareTrainMode::W4A8Fp32Master => quant_w4(&self.w),
+            HardwareTrainMode::BitNet158Fp32Master | HardwareTrainMode::UltraSparseMoe158Fp32Master => {
+                quant_ternary_158(&self.w)
+            }
+            HardwareTrainMode::HyperTrain4BitMaster => {
+                // Exact `BiDirTrainCimPe` hardware STE quantizer: `>=2 -> +1, <=-2 -> -1, else 0`!
+                self.w
+                    .iter()
+                    .map(|&m| {
+                        let t = if m >= 2.0 { 1.0 } else if m <= -2.0 { -1.0 } else { 0.0 };
+                        t * self.scale_fixed
+                    })
+                    .collect()
+            }
+            HardwareTrainMode::Omega1BitAct2BitMaster => {
+                // Exact `BiDirXnorTrainLane8` hardware 1-bit quantizer: `m >= 0 -> +1, m < 0 -> -1`!
+                self.w
+                    .iter()
+                    .map(|&m| {
+                        let b = if m >= 0.0 { 1.0 } else { -1.0 };
+                        b * self.scale_fixed
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn forward(&self, x: &[f32], seq: usize, mode: HardwareTrainMode) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let w_eff = self.effective_weights(mode);
+        let x_eff = match mode {
+            HardwareTrainMode::NoComputeBaseline | HardwareTrainMode::Fp32Reference => x.to_vec(),
+            HardwareTrainMode::W4A8Fp32Master
+            | HardwareTrainMode::BitNet158Fp32Master
+            | HardwareTrainMode::UltraSparseMoe158Fp32Master
+            | HardwareTrainMode::HyperTrain4BitMaster => quant_act_int8(x),
+            HardwareTrainMode::Omega1BitAct2BitMaster => quant_act_1bit_xnor(x),
+        };
+        let mut y = vec![0.0f32; seq * self.out_d];
+        for t in 0..seq {
+            let xr = &x_eff[t * self.in_d..(t + 1) * self.in_d];
+            let yr = &mut y[t * self.out_d..(t + 1) * self.out_d];
+            for o in 0..self.out_d {
+                let wr = &w_eff[o * self.in_d..(o + 1) * self.in_d];
+                let mut acc = 0.0f32;
+                for i in 0..self.in_d {
+                    acc += xr[i] * wr[i];
+                }
+                yr[o] = acc;
+            }
+        }
+        (y, x_eff, w_eff)
+    }
+
+    fn backward(&mut self, x_eff: &[f32], w_eff: &[f32], dy: &[f32], seq: usize) -> Vec<f32> {
+        let mut dx = vec![0.0f32; seq * self.in_d];
+        for t in 0..seq {
+            let xr = &x_eff[t * self.in_d..(t + 1) * self.in_d];
+            let dyr = &dy[t * self.out_d..(t + 1) * self.out_d];
+            let dxr = &mut dx[t * self.in_d..(t + 1) * self.in_d];
+            for o in 0..self.out_d {
+                let g = dyr[o];
+                let wr = &w_eff[o * self.in_d..(o + 1) * self.in_d];
+                let gr = &mut self.grad[o * self.in_d..(o + 1) * self.in_d];
+                for i in 0..self.in_d {
+                    gr[i] += g * xr[i];
+                    dxr[i] += g * wr[i];
+                }
+            }
+        }
+        dx
+    }
+
+    fn step(&mut self, mode: HardwareTrainMode, lr: f32, step_num: usize) {
+        let b1 = 0.9f32;
+        let b2 = 0.999f32;
+        let eps = 1e-8f32;
+        let bc1 = 1.0 - b1.powi(step_num as i32);
+        let bc2 = 1.0 - b2.powi(step_num as i32);
+
+        match mode {
+            HardwareTrainMode::NoComputeBaseline => {
+                self.grad.fill(0.0);
+            }
+            HardwareTrainMode::HyperTrain4BitMaster => {
+                // Exact `BiDirTrainCimPe` on-chip Sign-SGD update on 4-bit integer master weights `[-7, +7]`!
+                for i in 0..self.w.len() {
+                    let g = self.grad[i];
+                    if g > 1e-4 {
+                        self.w[i] = (self.w[i] - 1.0).max(-7.0);
+                    } else if g < -1e-4 {
+                        self.w[i] = (self.w[i] + 1.0).min(7.0);
+                    }
+                    self.grad[i] = 0.0;
+                }
+            }
+            HardwareTrainMode::Omega1BitAct2BitMaster => {
+                // Exact `BiDirXnorTrainLane8` on-chip Sign-SGD update on 2-bit integer master weights `[-2, +1]`!
+                for i in 0..self.w.len() {
+                    let g = self.grad[i];
+                    if g > 1e-4 {
+                        self.w[i] = (self.w[i] - 1.0).max(-2.0);
+                    } else if g < -1e-4 {
+                        self.w[i] = (self.w[i] + 1.0).min(1.0);
+                    }
+                    self.grad[i] = 0.0;
+                }
+            }
+            _ => {
+                // Standard AdamW on FP32 master weights (used by FP32, W4A8, and real BitNet b1.58!)
+                for i in 0..self.w.len() {
+                    let g = self.grad[i];
+                    self.m[i] = b1 * self.m[i] + (1.0 - b1) * g;
+                    self.v[i] = b2 * self.v[i] + (1.0 - b2) * g * g;
+                    let m_hat = self.m[i] / bc1;
+                    let v_hat = self.v[i] / bc2;
+                    self.w[i] -= lr * (m_hat / (v_hat.sqrt() + eps) + 0.01 * self.w[i]);
+                    self.grad[i] = 0.0;
+                }
+            }
+        }
+    }
+}
+
+/// Exact Pre-Norm RMSNorm forward (`y_i = x_i / rms(x)`). Returns `(y, inv_rms_per_token)`.
+fn rmsnorm_forward(x: &[f32], seq: usize, d: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut y = vec![0.0f32; seq * d];
+    let mut inv_rms = vec![0.0f32; seq];
+    for t in 0..seq {
+        let xr = &x[t * d..(t + 1) * d];
+        let ms = xr.iter().map(|&v| v * v).sum::<f32>() / (d as f32);
+        let ir = 1.0 / (ms + 1e-5).sqrt();
+        inv_rms[t] = ir;
+        let yr = &mut y[t * d..(t + 1) * d];
+        for i in 0..d {
+            yr[i] = xr[i] * ir;
+        }
+    }
+    (y, inv_rms)
+}
+
+/// Exact RMSNorm backward (`dx = inv_rms * (dy - y * mean(dy * y))`).
+fn rmsnorm_backward(y: &[f32], inv_rms: &[f32], dy: &[f32], seq: usize, d: usize) -> Vec<f32> {
+    let mut dx = vec![0.0f32; seq * d];
+    for t in 0..seq {
+        let yr = &y[t * d..(t + 1) * d];
+        let dyr = &dy[t * d..(t + 1) * d];
+        let dxr = &mut dx[t * d..(t + 1) * d];
+        let dot_mean: f32 = yr.iter().zip(dyr.iter()).map(|(&a, &b)| a * b).sum::<f32>() / (d as f32);
+        let ir = inv_rms[t];
+        for i in 0..d {
+            dxr[i] = ir * (dyr[i] - yr[i] * dot_mean);
+        }
+    }
+    dx
+}
+
+/// Real Causal Transformer Language Model (`d_model=48, d_ff=128, ctx=32`, Pre-RMSNorm) for fast,
+/// honest, reproducible real-text convergence benchmarking across hardware precisions!
+struct RealCausalLm {
+    vocab: usize,
+    d: usize,
+    ctx: usize,
+    tok_emb: Vec<f32>,
+    tok_m: Vec<f32>,
+    tok_v: Vec<f32>,
+    tok_grad: Vec<f32>,
+    pos_emb: Vec<f32>,
+    pos_m: Vec<f32>,
+    pos_v: Vec<f32>,
+    pos_grad: Vec<f32>,
+    wq: LinearLayer,
+    wk: LinearLayer,
+    wv: LinearLayer,
+    wo: LinearLayer,
+    ff1: LinearLayer,
+    ff2: LinearLayer,
+    lm_head: LinearLayer,
+}
+
+impl RealCausalLm {
+    fn new(vocab: usize, d: usize, d_ff: usize, ctx: usize, mode: HardwareTrainMode) -> Self {
+        let mut seed = 0xDEADBEEF_CAFEBABEu64;
+        let mut rand_vec = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((((seed >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+        let tok_emb = rand_vec(vocab * d, 0.25);
+        let pos_emb = rand_vec(ctx * d, 0.12);
+        let mut wo = LinearLayer::new(d, d, &mut seed, mode);
+        let mut ff2 = LinearLayer::new(d_ff, d, &mut seed, mode);
+        // Standard GPT-2 / Llama residual output projection scaling (prevents attention/FFN noise from
+        // drowning out token embeddings at step 0!)
+        if matches!(
+            mode,
+            HardwareTrainMode::Fp32Reference
+                | HardwareTrainMode::W4A8Fp32Master
+                | HardwareTrainMode::BitNet158Fp32Master
+                | HardwareTrainMode::UltraSparseMoe158Fp32Master
+        ) {
+            for v in &mut wo.w { *v *= 0.25; }
+            for v in &mut ff2.w { *v *= 0.25; }
+        }
+        Self {
+            vocab,
+            d,
+            ctx,
+            tok_m: vec![0.0; vocab * d],
+            tok_v: vec![0.0; vocab * d],
+            tok_grad: vec![0.0; vocab * d],
+            tok_emb,
+            pos_m: vec![0.0; ctx * d],
+            pos_v: vec![0.0; ctx * d],
+            pos_grad: vec![0.0; ctx * d],
+            pos_emb,
+            wq: LinearLayer::new(d, d, &mut seed, mode),
+            wk: LinearLayer::new(d, d, &mut seed, mode),
+            wv: LinearLayer::new(d, d, &mut seed, mode),
+            wo,
+            ff1: LinearLayer::new(d, d_ff, &mut seed, mode),
+            ff2,
+            // Keep final LM projection in FP32 (standard in BitNet / W4A8 papers so softmax logits are well-scaled!)
+            lm_head: LinearLayer::new(d, vocab, &mut seed, HardwareTrainMode::Fp32Reference),
+        }
+    }
+
+    fn param_count(&self) -> usize {
+        self.tok_emb.len()
+            + self.pos_emb.len()
+            + self.wq.w.len()
+            + self.wk.w.len()
+            + self.wv.w.len()
+            + self.wo.w.len()
+            + self.ff1.w.len()
+            + self.ff2.w.len()
+            + self.lm_head.w.len()
+    }
+
+    fn forward_and_loss(
+        &mut self,
+        tokens: &[usize],
+        targets: &[usize],
+        mode: HardwareTrainMode,
+        do_backward: bool,
+    ) -> (f64, Vec<f32>) {
+        let seq = tokens.len();
+        let d = self.d;
+
+        // 1. Embeddings (tok + pos)
+        let mut h0 = vec![0.0f32; seq * d];
+        for t in 0..seq {
+            let tid = tokens[t];
+            for i in 0..d {
+                h0[t * d + i] = self.tok_emb[tid * d + i] + self.pos_emb[t * d + i];
+            }
+        }
+
+        // 2. Pre-RMSNorm + 4-Head Causal Self-Attention (Q, K, V, O using exact chip arithmetic `mode`!)
+        let (h0_n, ir0) = rmsnorm_forward(&h0, seq, d);
+        let (q, qx, qw) = self.wq.forward(&h0_n, seq, mode);
+        let (k, kx, kw) = self.wk.forward(&h0_n, seq, mode);
+        let (v, vx, vw) = self.wv.forward(&h0_n, seq, mode);
+
+        let n_heads = 4usize;
+        let hd = d / n_heads;
+        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let mut attn = vec![0.0f32; n_heads * seq * seq];
+        let mut ctx_vec = vec![0.0f32; seq * d];
+        for h in 0..n_heads {
+            let h_off = h * hd;
+            let a_off = h * seq * seq;
+            for t in 0..seq {
+                let mut max_s = f32::NEG_INFINITY;
+                for s in 0..=t {
+                    let mut dot = 0.0f32;
+                    for i in 0..hd {
+                        dot += q[t * d + h_off + i] * k[s * d + h_off + i];
+                    }
+                    let sc = dot * inv_sqrt_hd;
+                    attn[a_off + t * seq + s] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for s in 0..=t {
+                    let e = (attn[a_off + t * seq + s] - max_s).exp();
+                    attn[a_off + t * seq + s] = e;
+                    sum_e += e;
+                }
+                let inv_sum = 1.0 / sum_e.max(1e-9);
+                for s in 0..=t {
+                    attn[a_off + t * seq + s] *= inv_sum;
+                    let w = attn[a_off + t * seq + s];
+                    for i in 0..hd {
+                        ctx_vec[t * d + h_off + i] += w * v[s * d + h_off + i];
+                    }
+                }
+            }
+        }
+
+        let (o_proj, ox, ow) = self.wo.forward(&ctx_vec, seq, mode);
+        let mut h1 = vec![0.0f32; seq * d];
+        for i in 0..h1.len() {
+            h1[i] = h0[i] + o_proj[i];
+        }
+
+        // 3. Pre-RMSNorm + FFN (ReLU or UltraSparse Top-K Micro-Expert Routing + Residual!)
+        let (h1_n, ir1) = rmsnorm_forward(&h1, seq, d);
+        let (ff_pre, f1x, f1w) = self.ff1.forward(&h1_n, seq, mode);
+        let mut ff_act = vec![0.0f32; ff_pre.len()];
+        let mut ff_mask = vec![false; ff_pre.len()];
+        let d_ff = self.ff1.out_d;
+        if mode == HardwareTrainMode::UltraSparseMoe158Fp32Master {
+            // Real Fine-Grained Top-K Micro-Expert Sparsity (PEER / UltraSparse-10T principle!):
+            // Only the top-16 micro-experts out of 128 fire per token (87.5% sparse = 8x fewer active FFN weights!)
+            for t in 0..seq {
+                let row = &ff_pre[t * d_ff..(t + 1) * d_ff];
+                let mut idx_val: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+                idx_val.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                for &(e_idx, val) in idx_val.iter().take(16) {
+                    if val > 0.0 {
+                        ff_act[t * d_ff + e_idx] = val;
+                        ff_mask[t * d_ff + e_idx] = true;
+                    }
+                }
+            }
+        } else {
+            for i in 0..ff_pre.len() {
+                if ff_pre[i] > 0.0 {
+                    ff_act[i] = ff_pre[i];
+                    ff_mask[i] = true;
+                }
+            }
+        }
+        let (ff_out, f2x, f2w) = self.ff2.forward(&ff_act, seq, mode);
+        let mut h2 = vec![0.0f32; seq * d];
+        for i in 0..h2.len() {
+            h2[i] = h1[i] + ff_out[i];
+        }
+
+        // 4. Final RMSNorm + LM Head + Cross-Entropy Loss
+        let (h2_n, ir2) = rmsnorm_forward(&h2, seq, d);
+        let (logits, lmx, lmw) = self.lm_head.forward(&h2_n, seq, HardwareTrainMode::Fp32Reference);
+        let mut total_loss = 0.0f64;
+        let mut dlogits = vec![0.0f32; seq * self.vocab];
+        let inv_seq = 1.0 / (seq as f32);
+
+        for t in 0..seq {
+            let row = &logits[t * self.vocab..(t + 1) * self.vocab];
+            let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_e = 0.0f32;
+            let mut probs = vec![0.0f32; self.vocab];
+            for c in 0..self.vocab {
+                let e = (row[c] - max_l).exp();
+                probs[c] = e;
+                sum_e += e;
+            }
+            let inv_s = 1.0 / sum_e.max(1e-9);
+            let tgt = targets[t];
+            let p_tgt = (probs[tgt] * inv_s).max(1e-12);
+            total_loss += -(p_tgt as f64).ln();
+
+            if do_backward {
+                let drow = &mut dlogits[t * self.vocab..(t + 1) * self.vocab];
+                for c in 0..self.vocab {
+                    let p = probs[c] * inv_s;
+                    drow[c] = (p - if c == tgt { 1.0 } else { 0.0 }) * inv_seq;
+                }
+            }
+        }
+
+        let mean_loss = total_loss / (seq as f64);
+        if !do_backward {
+            return (mean_loss, logits);
+        }
+
+        // Backward pass (exact Pre-RMSNorm + STE through quantized linear layers!)
+        let dh2_n = self.lm_head.backward(&lmx, &lmw, &dlogits, seq);
+        let dh2 = rmsnorm_backward(&h2_n, &ir2, &dh2_n, seq, d);
+        let dff_act = self.ff2.backward(&f2x, &f2w, &dh2, seq);
+        let dff_pre: Vec<f32> = dff_act
+            .iter()
+            .zip(ff_mask.iter())
+            .map(|(&g, &active)| if active { g } else { 0.0 })
+            .collect();
+        let dh1_n = self.ff1.backward(&f1x, &f1w, &dff_pre, seq);
+        let dh1_ff = rmsnorm_backward(&h1_n, &ir1, &dh1_n, seq, d);
+        let mut dh1 = vec![0.0f32; seq * d];
+        for i in 0..dh1.len() {
+            dh1[i] = dh2[i] + dh1_ff[i];
+        }
+
+        let dctx = self.wo.backward(&ox, &ow, &dh1, seq);
+        let mut dq = vec![0.0f32; seq * d];
+        let mut dk = vec![0.0f32; seq * d];
+        let mut dv = vec![0.0f32; seq * d];
+        for h in 0..n_heads {
+            let h_off = h * hd;
+            let a_off = h * seq * seq;
+            for t in 0..seq {
+                let mut d_attn = vec![0.0f32; t + 1];
+                for s in 0..=t {
+                    let w = attn[a_off + t * seq + s];
+                    let mut dot = 0.0f32;
+                    for i in 0..hd {
+                        dv[s * d + h_off + i] += w * dctx[t * d + h_off + i];
+                        dot += dctx[t * d + h_off + i] * v[s * d + h_off + i];
+                    }
+                    d_attn[s] = dot;
+                }
+                let sum_wa: f32 = (0..=t).map(|s| attn[a_off + t * seq + s] * d_attn[s]).sum();
+                for s in 0..=t {
+                    let dsc = attn[a_off + t * seq + s] * (d_attn[s] - sum_wa) * inv_sqrt_hd;
+                    for i in 0..hd {
+                        dq[t * d + h_off + i] += dsc * k[s * d + h_off + i];
+                        dk[s * d + h_off + i] += dsc * q[t * d + h_off + i];
+                    }
+                }
+            }
+        }
+
+        let dh0_q = self.wq.backward(&qx, &qw, &dq, seq);
+        let dh0_k = self.wk.backward(&kx, &kw, &dk, seq);
+        let dh0_v = self.wv.backward(&vx, &vw, &dv, seq);
+        let mut dh0_n = vec![0.0f32; seq * d];
+        for i in 0..dh0_n.len() {
+            dh0_n[i] = dh0_q[i] + dh0_k[i] + dh0_v[i];
+        }
+        let dh0_attn = rmsnorm_backward(&h0_n, &ir0, &dh0_n, seq, d);
+        for t in 0..seq {
+            let tid = tokens[t];
+            for i in 0..d {
+                let g = dh1[t * d + i] + dh0_attn[t * d + i];
+                self.tok_grad[tid * d + i] += g;
+                self.pos_grad[t * d + i] += g;
+            }
+        }
+
+        (mean_loss, logits)
+    }
+
+    fn step_all(&mut self, mode: HardwareTrainMode, lr: f32, step_num: usize, batch_scale: f32) {
+        // Average accumulated mini-batch gradients before optimizer step!
+        for g in [
+            &mut self.wq.grad,
+            &mut self.wk.grad,
+            &mut self.wv.grad,
+            &mut self.wo.grad,
+            &mut self.ff1.grad,
+            &mut self.ff2.grad,
+            &mut self.lm_head.grad,
+            &mut self.tok_grad,
+            &mut self.pos_grad,
+        ] {
+            for v in g.iter_mut() {
+                *v *= batch_scale;
+            }
+        }
+        self.wq.step(mode, lr, step_num);
+        self.wk.step(mode, lr, step_num);
+        self.wv.step(mode, lr, step_num);
+        self.wo.step(mode, lr, step_num);
+        self.ff1.step(mode, lr, step_num);
+        self.ff2.step(mode, lr, step_num);
+        self.lm_head.step(HardwareTrainMode::Fp32Reference, lr, step_num);
+
+        // Embeddings updated in FP32 Adam (standard across all LLM accelerators)
+        let b1 = 0.9f32;
+        let b2 = 0.999f32;
+        let eps = 1e-8f32;
+        let bc1 = 1.0 - b1.powi(step_num as i32);
+        let bc2 = 1.0 - b2.powi(step_num as i32);
+        for (w, m, v, g) in [
+            (&mut self.tok_emb, &mut self.tok_m, &mut self.tok_v, &mut self.tok_grad),
+            (&mut self.pos_emb, &mut self.pos_m, &mut self.pos_v, &mut self.pos_grad),
+        ] {
+            for i in 0..w.len() {
+                let gi = g[i];
+                m[i] = b1 * m[i] + (1.0 - b1) * gi;
+                v[i] = b2 * v[i] + (1.0 - b2) * gi * gi;
+                w[i] -= lr * ((m[i] / bc1) / ((v[i] / bc2).sqrt() + eps));
+                g[i] = 0.0;
+            }
+        }
+    }
+
+    fn eval_val_loss(&mut self, val_ids: &[usize], mode: HardwareTrainMode, n_windows: usize) -> f64 {
+        let mut total = 0.0f64;
+        let stride = ((val_ids.len().saturating_sub(self.ctx + 1)) / n_windows.max(1)).max(1);
+        let mut count = 0usize;
+        for w in 0..n_windows {
+            let start = w * stride;
+            if start + self.ctx + 1 >= val_ids.len() {
+                break;
+            }
+            let (loss, _) = self.forward_and_loss(
+                &val_ids[start..start + self.ctx],
+                &val_ids[start + 1..start + self.ctx + 1],
+                mode,
+                false,
+            );
+            total += loss;
+            count += 1;
+        }
+        total / (count.max(1) as f64)
+    }
+
+    fn generate_sample(&mut self, vocab: &CharVocab, prompt: &str, mode: HardwareTrainMode, n_gen: usize) -> String {
+        let mut ids = vocab.encode(prompt.as_bytes());
+        let mut rng = 0x5EED_1234_ABCD_9876u64;
+        for _ in 0..n_gen {
+            let start = ids.len().saturating_sub(self.ctx);
+            let window = &ids[start..];
+            let dummy_tgt = vec![0usize; window.len()];
+            let (_, logits) = self.forward_and_loss(window, &dummy_tgt, mode, false);
+            let last = &logits[(window.len() - 1) * self.vocab..window.len() * self.vocab];
+            // Temperature-0.7 softmax sampling (avoids greedy repetition traps while staying deterministic!)
+            let temp = 0.7f32;
+            let max_l = last.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut probs = vec![0.0f32; self.vocab];
+            let mut sum_e = 0.0f32;
+            for c in 0..self.vocab {
+                let e = ((last[c] - max_l) / temp).exp();
+                probs[c] = e;
+                sum_e += e;
+            }
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = (((rng >> 33) as f32) / (u32::MAX as f32)) * sum_e;
+            let mut acc = 0.0f32;
+            let mut pick = 0usize;
+            for c in 0..self.vocab {
+                acc += probs[c];
+                if acc >= u {
+                    pick = c;
+                    break;
+                }
+            }
+            ids.push(pick);
+        }
+        vocab.decode(&ids).replace('\n', "\\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fp32_causal_lm_finite_difference_gradient_check_exact() {
+        let mut lm = RealCausalLm::new(16, 16, 32, 8, HardwareTrainMode::Fp32Reference);
+        let toks = [1, 3, 5, 2, 7, 4, 6, 8];
+        let tgts = [3, 5, 2, 7, 4, 6, 8, 9];
+        let (_, _) = lm.forward_and_loss(&toks, &tgts, HardwareTrainMode::Fp32Reference, true);
+        let analytic_wq0 = lm.wq.grad[0];
+        let analytic_ff0 = lm.ff1.grad[0];
+        let eps = 1e-3f32;
+
+        // Finite-difference check on wq[0]
+        let orig = lm.wq.w[0];
+        lm.wq.w[0] = orig + eps;
+        let (lp, _) = lm.forward_and_loss(&toks, &tgts, HardwareTrainMode::Fp32Reference, false);
+        lm.wq.w[0] = orig - eps;
+        let (lm_v, _) = lm.forward_and_loss(&toks, &tgts, HardwareTrainMode::Fp32Reference, false);
+        lm.wq.w[0] = orig;
+        let num_wq0 = ((lp - lm_v) / (2.0 * eps as f64)) as f32;
+        assert!(
+            (analytic_wq0 - num_wq0).abs() < 2e-3,
+            "wq[0] grad mismatch! analytic={analytic_wq0} numeric={num_wq0}"
+        );
+
+        // Finite-difference check on ff1[0]
+        let orig_f = lm.ff1.w[0];
+        lm.ff1.w[0] = orig_f + eps;
+        let (lpf, _) = lm.forward_and_loss(&toks, &tgts, HardwareTrainMode::Fp32Reference, false);
+        lm.ff1.w[0] = orig_f - eps;
+        let (lmf, _) = lm.forward_and_loss(&toks, &tgts, HardwareTrainMode::Fp32Reference, false);
+        lm.ff1.w[0] = orig_f;
+        let num_ff0 = ((lpf - lmf) / (2.0 * eps as f64)) as f32;
+        assert!(
+            (analytic_ff0 - num_ff0).abs() < 2e-3,
+            "ff1[0] grad mismatch! analytic={analytic_ff0} numeric={num_ff0}"
+        );
+    }
+}
+
+/// Run the REAL held-out English text convergence benchmark (`tinyshakespeare.txt` 1.1 MB or any real corpus)
+/// across ALL 5 hardware arithmetic modes and report real unseen `val_loss` + generated English!
+pub fn run_ml_reality_benchmark(dataset_path: &str, steps: usize) -> Result<Vec<MlRealityResult>, String> {
+    let raw = std::fs::read(dataset_path)
+        .map_err(|e| format!("Failed to read real dataset `{dataset_path}`: {e}"))?;
+    if raw.len() < 4096 {
+        return Err(format!("Dataset `{dataset_path}` too small ({} bytes); need real corpus!", raw.len()));
+    }
+
+    let vocab = CharVocab::from_bytes(&raw);
+    let ids = vocab.encode(&raw);
+    // STRICT 90% Train / 10% UNSEEN Held-Out Validation Split!
+    let split = (ids.len() * 9) / 10;
+    let train_ids = &ids[..split];
+    let val_ids = &ids[split..];
+
+    let d_model = 32usize;
+    let d_ff = 96usize;
+    let ctx = 32usize;
+    let batch_windows = 8usize;
+    let inv_batch = 1.0f32 / (batch_windows as f32);
+
+    let modes = [
+        HardwareTrainMode::NoComputeBaseline,
+        HardwareTrainMode::Fp32Reference,
+        HardwareTrainMode::W4A8Fp32Master,
+        HardwareTrainMode::BitNet158Fp32Master,
+        HardwareTrainMode::UltraSparseMoe158Fp32Master,
+        HardwareTrainMode::HyperTrain4BitMaster,
+        HardwareTrainMode::Omega1BitAct2BitMaster,
+    ];
+
+    // Run all 7 independent hardware-arithmetic training runs IN PARALLEL across CPU cores (zero external crates!)
+    let raw_results: Vec<(HardwareTrainMode, usize, f64, f64, f64, f64, String)> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = modes
+                .iter()
+                .map(|&mode| {
+                    let vocab_ref = &vocab;
+                    s.spawn(move || {
+                        let t0 = Instant::now();
+                        let mut lm = RealCausalLm::new(vocab_ref.id_to_byte.len(), d_model, d_ff, ctx, mode);
+                        let init_val_loss = lm.eval_val_loss(val_ids, mode, 16);
+                        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+                        let max_start = train_ids.len() - ctx - 2;
+                        let mut last_train_loss = init_val_loss;
+
+                        for step in 1..=steps {
+                            let mut batch_loss = 0.0f64;
+                            for _ in 0..batch_windows {
+                                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                                let start = ((rng >> 16) as usize) % max_start;
+                                let (l, _) = lm.forward_and_loss(
+                                    &train_ids[start..start + ctx],
+                                    &train_ids[start + 1..start + ctx + 1],
+                                    mode,
+                                    true,
+                                );
+                                batch_loss += l;
+                            }
+                            last_train_loss = batch_loss / (batch_windows as f64);
+                            let warmup = ((step as f32) / 30.0).min(1.0);
+                            let decay = 0.15 + 0.85 * (1.0 - (step as f32) / (steps as f32));
+                            let lr = 0.008f32 * warmup * decay;
+                            lm.step_all(mode, lr, step, inv_batch);
+                        }
+
+                        let final_val_loss = lm.eval_val_loss(val_ids, mode, 32);
+                        let sample = lm.generate_sample(vocab_ref, "ROMEO:\n", mode, 48);
+                        (
+                            mode,
+                            lm.param_count(),
+                            init_val_loss,
+                            last_train_loss,
+                            final_val_loss,
+                            t0.elapsed().as_secs_f64(),
+                            sample,
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("ML worker panicked")).collect()
+        });
+
+    let no_compute_val_loss = raw_results
+        .iter()
+        .find(|r| r.0 == HardwareTrainMode::NoComputeBaseline)
+        .map(|r| r.4)
+        .unwrap_or(2.6);
+    let fp32_val_loss = raw_results
+        .iter()
+        .find(|r| r.0 == HardwareTrainMode::Fp32Reference)
+        .map(|r| r.4)
+        .unwrap_or(2.2);
+
+    let mut results = Vec::with_capacity(raw_results.len());
+    for (mode, params, init_val_loss, last_train_loss, final_val_loss, wall_sec, sample) in raw_results {
+        let gap_vs_fp32 = final_val_loss - fp32_val_loss;
+        // Strict real-ML convergence gate:
+        // 1. Must genuinely beat the No-Compute (Embedding+Skip only) bigram ceiling by >= 0.15 nats!
+        // 2. Must stay within +0.20 nats of FP32 Reference on UNSEEN validation text!
+        let beats_control = final_val_loss <= (no_compute_val_loss - 0.15);
+        let converged = mode != HardwareTrainMode::NoComputeBaseline && beats_control && gap_vs_fp32 <= 0.20;
+
+        results.push(MlRealityResult {
+            mode,
+            mode_name: mode.name().to_string(),
+            params,
+            train_steps: steps,
+            init_val_loss,
+            final_train_loss: last_train_loss,
+            final_val_loss,
+            val_perplexity: final_val_loss.exp(),
+            gap_vs_fp32,
+            converged,
+            wall_sec,
+            sample_text: sample,
+        });
+    }
+
+    Ok(results)
+}

@@ -12,7 +12,9 @@
 //!    systolic array), asserting **0 bit-exact mismatches** and benchmarking **SiCore-AI32 Silicon
 //!    vs Native Host CPU (Apple M1 / ARM64)**!
 
+pub mod ml_reality_bench;
 pub mod real_scale_bench;
+pub use ml_reality_bench::{run_ml_reality_benchmark, HardwareTrainMode, MlRealityResult};
 pub use real_scale_bench::{run_real_100m_streaming_benchmark, RealHostStreamingRow};
 
 use silicon_compiler::{CompiledKernel, SiliconCompiler, TensorOp};
