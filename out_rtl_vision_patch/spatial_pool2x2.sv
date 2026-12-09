@@ -20,16 +20,16 @@ module spatial_pool2x2 (
 
     always_comb begin
         logic signed [7:0] m01, m23;
+        /* verilator lint_off UNUSEDSIGNAL */
         logic signed [9:0] sum_s;
         logic [9:0]        sum_u;
+        /* verilator lint_on UNUSEDSIGNAL */
         m01   = (t0 >= t1) ? t0 : t1;
         m23   = (t2 >= t3) ? t2 : t3;
         max_c = (m01 >= m23) ? m01 : m23;
 
-        /* verilator lint_off UNUSEDSIGNAL */
         sum_s = {{2{t0[7]}}, t0} + {{2{t1[7]}}, t1} + {{2{t2[7]}}, t2} + {{2{t3[7]}}, t3};
         sum_u = {2'b00, abs8(t0)} + {2'b00, abs8(t1)} + {2'b00, abs8(t2)} + {2'b00, abs8(t3)};
-        /* verilator lint_on UNUSEDSIGNAL */
 
         avg_c  = sum_s[9:2];
         sal_c  = sum_u[9:2];
