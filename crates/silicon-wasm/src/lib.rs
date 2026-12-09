@@ -6,7 +6,8 @@
 use silicon_core::prelude::*;
 use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
-    MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreClusterOpticTile, SiCoreEdge30,
+    MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
+    SiCoreEdge30,
     SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
@@ -46,6 +47,7 @@ enum ActiveChip {
     ClusterOptic(SiCoreClusterOpticTile),
     VisionPatch(SiCoreVisionPatchTile),
     SecurityTee(SiCoreSecurityTeeTile),
+    AudioCodec(SiCoreAudioCodecTile),
 }
 
 struct SignOffWasmApp {
@@ -114,7 +116,8 @@ impl SignOffWasmApp {
             22 => ActiveChip::SsmMamba(SiCoreSsmMambaTile::build()),
             23 => ActiveChip::ClusterOptic(SiCoreClusterOpticTile::build()),
             24 => ActiveChip::VisionPatch(SiCoreVisionPatchTile::build()),
-            _ => ActiveChip::SecurityTee(SiCoreSecurityTeeTile::build()),
+            25 => ActiveChip::SecurityTee(SiCoreSecurityTeeTile::build()),
+            _ => ActiveChip::AudioCodec(SiCoreAudioCodecTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -144,6 +147,7 @@ impl SignOffWasmApp {
             ActiveChip::ClusterOptic(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::VisionPatch(v) => (&v.circuit, v.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::SecurityTee(s) => (&s.circuit, s.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::AudioCodec(a) => (&a.circuit, a.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -223,6 +227,7 @@ impl SignOffWasmApp {
             ActiveChip::ClusterOptic(c) => &c.circuit,
             ActiveChip::VisionPatch(v) => &v.circuit,
             ActiveChip::SecurityTee(s) => &s.circuit,
+            ActiveChip::AudioCodec(a) => &a.circuit,
         }
     }
 
@@ -568,6 +573,18 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(st.clk);
                 }
+                ActiveChip::AudioCodec(ac) => {
+                    for i in 0..4 {
+                        self.sim.set_bus(ac.x[i], s.wrapping_add((i as u8) * 37) as u64);
+                    }
+                    self.sim.set_input(ac.en, true);
+                    self.sim.set_input(ac.pre_emph_en, (s & 1) != 0);
+                    self.sim.set_bus(ac.vad_thresh, 24);
+                    self.sim.set_input(ac.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(ac.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(ac.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -612,7 +629,8 @@ impl SignOffWasmApp {
             22 => 48.0, // SiCore-SsmMambaTile 0-Mul Shift-Decay SSM + 4-Tap Conv1D + Hybrid Blend
             23 => 32.0, // SiCore-ClusterOpticTile EF21 8x Grad Compressor + RedScat4 + 4-VC Credit Flow
             24 => 40.0, // SiCore-VisionPatchTile 0-Mul 2x2 PatchConv + 2D-RoPE + SpatialPool2x2
-            _ => 32.0,  // SiCore-SecurityTeeTile Constant-Time Speck-32 ARX + ARX-MAC + 4-Tenant FW
+            25 => 32.0, // SiCore-SecurityTeeTile Constant-Time Speck-32 ARX + ARX-MAC + 4-Tenant FW
+            _ => 40.0,  // SiCore-AudioCodecTile 0-Mul WHT-4 + RVQ Search4 + VAD/ZCR
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1067,6 +1085,29 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_input(st.cfg_wperm, false);
             sim.clock_tick(st.clk);
             sim.set_input(st.cfg_we, false);
+            sim.settle();
+        }
+        ActiveChip::AudioCodec(ac) => {
+            sim.set_input(ac.clk, false);
+            sim.set_input(ac.rst_n, false);
+            sim.set_input(ac.en, false);
+            sim.set_input(ac.pre_emph_en, false);
+            sim.set_input(ac.cb_we, false);
+            sim.set_input(ac.sram_we, false);
+            sim.settle();
+            sim.clock_tick(ac.clk);
+            sim.set_input(ac.rst_n, true);
+            sim.set_input(ac.cb_we, true);
+            let cb = [[80i8, 0, 0, 0], [0, 80, 0, 0], [0, 0, 80, 0], [-60, 40, -20, 10]];
+            for k in 0..4 {
+                sim.set_bus(ac.cb_addr, k as u64);
+                for i in 0..4 {
+                    sim.set_bus(ac.cb_v[i], cb[k][i] as u8 as u64);
+                }
+                sim.clock_tick(ac.clk);
+            }
+            sim.set_input(ac.cb_we, false);
+            sim.set_input(ac.en, true);
             sim.settle();
         }
     }

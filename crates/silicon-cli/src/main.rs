@@ -2,7 +2,7 @@ mod cell_dispatch;
 use silicon_core::prelude::*;
 use silicon_cpu::{
     benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_attn_core_sv_package,
-    emit_brain3d_sv_package, emit_cluster_optic_sv_package, emit_gfx3d_sv_package,
+    emit_audio_codec_sv_package, emit_brain3d_sv_package, emit_cluster_optic_sv_package, emit_gfx3d_sv_package,
     emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_kvcompress_sv_package,
     emit_logwave_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
     emit_omega3d_sv_package, emit_pagemmu_sv_package, emit_rope_qk_sv_package,
@@ -18,11 +18,13 @@ use silicon_cpu::{
     prove_rope2d_antipodal_symmetry_formal, prove_sat_res_add8_formal,
     prove_shift_decay_ssm_formal, prove_spec_prefix_commit4_formal,
     prove_speck_arx_bijection_formal, prove_temp_jitter_argmax_formal,
-    prove_tile_barrier_deadlock_free_formal, prove_zero_skip_pack4_formal, run_1000x_ai_shootout,
+    prove_tile_barrier_deadlock_free_formal, prove_wht4_perfect_reconstruction_formal,
+    prove_zero_skip_pack4_formal, run_1000x_ai_shootout,
     run_10chiplet_hybrid_ssm_transformer_soc, run_11chiplet_optical_pod_soc,
     run_12chiplet_multimodal_soc, run_13chiplet_confidential_multimodal_soc,
-    run_3d_checkerboard_brain_sim, run_7chiplet_full_soc_cmos_pipeline,
-    run_8chiplet_full_soc_with_ecc_bitflips, run_9chiplet_full_soc_cmos_pipeline,
+    run_14chiplet_omnimodal_soc, run_3d_checkerboard_brain_sim,
+    run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
+    run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline,
     run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
     run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline,
     run_graphics_gpu_benchmark, run_kvcompress_context_roofline,
@@ -32,7 +34,7 @@ use silicon_cpu::{
     run_ssm_mamba_1m_context_roofline, run_vision_patch_multimodal_roofline, AiChipInt8Tpu,
     AiChipScalar32, AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip,
     MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
-    SiCoreAttnCore, SiCoreClusterOpticTile, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D,
+    SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D,
     SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreOmega3D,
     SiCorePageMmuTile, SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSecurityTeeTile,
     SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile, SiCoreSparseRouter,
@@ -41,7 +43,8 @@ use silicon_cpu::{
     SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_llm::{
-    run_confidential_ai_tee_benchmark, run_ef21_ternary_grad_compress_benchmark,
+    run_audio_codec_speech_benchmark, run_confidential_ai_tee_benchmark,
+    run_ef21_ternary_grad_compress_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
     run_ml_reality_benchmark, run_real_100m_streaming_benchmark,
     run_vision_patch_multimodal_benchmark, run_workload_driven_chip_design,
@@ -99,6 +102,7 @@ fn main() {
         "cluster-optic" | "optic" | "ef21" => cmd_cluster_optic_bench(rest),
         "vision-patch" | "vision" | "vit" => cmd_vision_patch_bench(rest),
         "security-tee" | "tee" | "speck" => cmd_security_tee_bench(rest),
+        "audio-codec" | "audio" | "speech" => cmd_audio_codec_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1413,6 +1417,28 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "audio-codec" | "audio" | "speech" => {
+            let mut b = CircuitBuilder::new("AUDIO_CODEC_WHT4_VAD_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let pe = b.input("pre_emph_en");
+            let x0 = b.input_bus::<8>("x0");
+            let x1 = b.input_bus::<8>("x1");
+            let x2 = b.input_bus::<8>("x2");
+            let x3 = b.input_bus::<8>("x3");
+            let vth = b.input_bus::<8>("vad_thresh");
+            let wht = Wht4SpectralFilter::wire(&mut b, clk, rst_n, en, pe, x0, x1, x2, x3);
+            let vad = VadEnergyGate4::wire(&mut b, clk, rst_n, en, x0, x1, x2, x3, vth);
+            b.output_bus("f0_q", wht.f0_q);
+            b.output_bus("f1_q", wht.f1_q);
+            b.output_bus("f2_q", wht.f2_q);
+            b.output_bus("f3_q", wht.f3_q);
+            b.output_bus("energy_q", vad.energy_q);
+            b.output_bus("zcr_q", vad.zcr_q);
+            b.output("voice_active_q", vad.voice_active_q);
+            b.build()
+        }
         "security-tee" | "tee" | "speck" => {
             let mut b = CircuitBuilder::new("SECURITY_TEE_SPECK_MAC_130NM");
             let clk = b.input("clk");
@@ -4712,6 +4738,172 @@ fn cmd_security_tee_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("security_tee_130nm_ngspice.cir"), spice_deck)
         .expect("Write security_tee ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_audio_codec_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-AudioCodecTile: 0-MUL WHT-4 + RVQ AUDIO CODEC + VAD/ZCR + 14-CHIPLET 530K OMNI-MODAL SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreAudioCodecTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreAudioCodecTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, f, cid, dist, res, e, z, act) = chip.verify_end_to_end_audio_codec();
+    let cb = [[80, 0, 0, 0], [0, 80, 0, 0], [0, 0, 80, 0], [-60, 40, -20, 10]];
+    let rt_ok = ce_silicon_rt::wht4_spectral_hw([76, 84, -76, -84], false) == f
+        && ce_silicon_rt::rvq_search4_hw(f, cb) == (cid, dist, res)
+        && ce_silicon_rt::vad_energy_gate4_hw([76, 84, -76, -84], 40) == (e, z, act);
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-AudioCodecTile`, 0 Multipliers / 0 FFT ROMs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : AudioCodec=[{}] | RT Parity=[{}] | WHT4={:?} -> RVQ(id={},dist={},res={:?}) | VAD(e={},zcr={},act={})",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        f, cid, dist, res, e, z, act
+    );
+
+    println!();
+    println!("  [2/7] LIVE 14-CHIPLET 530K+ REAL-MOSFET OMNI-MODAL CONFIDENTIAL FULL-SOC (ALL 14 CHIPLETS LIVE!):");
+    let soc14 = run_14chiplet_omnimodal_soc();
+    println!(
+        "    Chiplets : AudioCodec({}T) + 13-Chiplet Confidential SoC({}T) = {} REAL MOSFETS (0 Multipliers!)",
+        soc14.audio_codec_mosfets, soc14.thirteen_chiplet_mosfets, soc14.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : WHT4={:?} | RVQ id={} dist={} | VAD(e={},zcr={},act={}) | Full14=[{}] ({:.1} ms)",
+        soc14.wht_bands, soc14.rvq_code_id, soc14.rvq_dist_min,
+        soc14.vad_energy, soc14.vad_zcr, soc14.vad_active,
+        if soc14.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc14.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT PERFECT-RECONSTRUCTION PROOF (`H4(H4(x)) == 4*x`, All 4,096 Frames):");
+    let fp = prove_wht4_perfect_reconstruction_formal();
+    println!(
+        "    SAT Proof: PerfectRecon=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Butterfly Sign Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.x[0], 76);
+        s.set_bus_all(chip.x[1], 84);
+        s.set_bus_all(chip.x[2], (-76i8) as u8 as u64);
+        s.set_bus_all(chip.x[3], (-84i8) as u8 as u64);
+    });
+    println!(
+        "    Speed    : {} parallel AudioCodecTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED FULL-DUPLEX SPEECH / OMNI-MODAL AUDIO ROOFLINE (0 Violations):");
+    println!(
+        "    {:<44} | {:>7} | {:>8} | {:>7} | {:>7} | {:>4}",
+        "Speech / Audio Deployment Tier", "Streams", "VAD Cut", "Latency", "FE W", "Laws"
+    );
+    println!("    {}", "-".repeat(92));
+    for row in run_audio_codec_speech_roofline() {
+        println!(
+            "    {:<44} | {:>7} | {:>7.1}% | {:>5.1}ms | {:>6.2}W | {:>4}",
+            row.deployment_tier,
+            row.concurrent_streams,
+            row.vad_token_cut_pct,
+            row.codec_latency_ms,
+            row.audio_frontend_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL-DATA HELD-OUT 6-CLASS SPEECH/AUDIO SPECTRAL & RVQ CODEC BENCHMARK:");
+    let ml_steps = if args.iter().any(|a| a == "--steps") { opts.steps } else { 400 };
+    let ar = run_audio_codec_speech_benchmark(ml_steps);
+    println!(
+        "    AudioML  : {} train / {} unseen val | {} steps ({:.2}s) | FP32={:.1}% | ZeroMul WHT4+W2A8={:.1}% (loss {:.3}) | VAD={:.1}% | RVQ-2 DistCut={:.1}% | Gate=[{}]",
+        ar.train_clips,
+        ar.val_clips,
+        ar.steps,
+        ar.wall_sec,
+        ar.fp32_val_acc_pct,
+        ar.zeromul_val_acc_pct,
+        ar.zeromul_val_loss,
+        ar.vad_silence_acc_pct,
+        ar.rvq2_dist_cut_pct,
+        if ar.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_audio_codec".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_audio_codec dir");
+    let sv = emit_audio_codec_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write audio_codec SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("audio_codec_130nm_ngspice.cir"), spice_deck)
+        .expect("Write audio_codec ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }

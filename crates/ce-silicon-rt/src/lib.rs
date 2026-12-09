@@ -983,6 +983,77 @@ pub const fn arx_mac16_step_hw(tag_prev: u16, ct_x: u16, ct_y: u16, mac_key: u16
     mx ^ ct_y.rotate_left(2)
 }
 
+#[inline(always)]
+const fn sat_sub8_rt(a: i8, c: i8) -> i8 {
+    let d = (a as i16) - (c as i16);
+    if d > 127 { 127 } else if d < -128 { -128 } else { d as i8 }
+}
+
+/// Hardware `Wht4SpectralFilter` (`SiCore-AudioCodecTile`, 0-multiplier orthogonal WHT-4!).
+#[inline(always)]
+pub const fn wht4_spectral_hw(x: [i8; 4], pre_emph_en: bool) -> [i8; 4] {
+    let pe = if pre_emph_en {
+        [
+            x[0],
+            sat_sub8_rt(x[1], x[0] >> 1),
+            sat_sub8_rt(x[2], x[1] >> 1),
+            sat_sub8_rt(x[3], x[2] >> 1),
+        ]
+    } else {
+        x
+    };
+    let a0 = (pe[0] as i16) + (pe[1] as i16);
+    let a1 = (pe[0] as i16) - (pe[1] as i16);
+    let a2 = (pe[2] as i16) + (pe[3] as i16);
+    let a3 = (pe[2] as i16) - (pe[3] as i16);
+    [((a0 + a2) >> 2) as i8, ((a0 - a2) >> 2) as i8, ((a1 + a3) >> 2) as i8, ((a1 - a3) >> 2) as i8]
+}
+
+/// Hardware `RvqCodebookSearch4` (`SiCore-AudioCodecTile`, L1 argmin + residual!).
+#[inline(always)]
+pub const fn rvq_search4_hw(f: [i8; 4], cb: [[i8; 4]; 4]) -> (u8, u16, [i8; 4]) {
+    let mut dists = [0u16; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut d = 0u16;
+        let mut i = 0;
+        while i < 4 {
+            d += ((f[i] as i16) - (cb[k][i] as i16)).unsigned_abs();
+            i += 1;
+        }
+        dists[k] = d;
+        k += 1;
+    }
+    let (id01, d01) = if dists[0] <= dists[1] { (0u8, dists[0]) } else { (1u8, dists[1]) };
+    let (id23, d23) = if dists[2] <= dists[3] { (2u8, dists[2]) } else { (3u8, dists[3]) };
+    let (best_id, best_d) = if d01 <= d23 { (id01, d01) } else { (id23, d23) };
+    let c = cb[best_id as usize];
+    let mut res = [0i8; 4];
+    let mut i = 0;
+    while i < 4 {
+        let d = (f[i] as i16) - (c[i] as i16);
+        res[i] = if d > 127 { 127 } else if d < -128 { -128 } else { d as i8 };
+        i += 1;
+    }
+    (best_id, best_d, res)
+}
+
+/// Hardware `VadEnergyGate4` (`SiCore-AudioCodecTile`, VAD + ZCR!).
+#[inline(always)]
+pub const fn vad_energy_gate4_hw(x: [i8; 4], vad_thresh: u8) -> (u8, u8, bool) {
+    let mut l1 = 0u16;
+    let mut i = 0;
+    while i < 4 {
+        l1 += (x[i] as i16).unsigned_abs();
+        i += 1;
+    }
+    let e = (l1 >> 2) as u8;
+    let zcr = (((x[0] < 0) != (x[1] < 0)) as u8)
+        + (((x[1] < 0) != (x[2] < 0)) as u8)
+        + (((x[2] < 0) != (x[3] < 0)) as u8);
+    (e, zcr, e >= vad_thresh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,5 +1181,12 @@ mod tests {
         assert_eq!(speck32_dec2_hw(cx, cy, 0x1918, 0x1110), (0x6574, 0x694C));
         let tag = arx_mac16_step_hw(0, cx, cy, 0xCAFE);
         assert_ne!(tag, arx_mac16_step_hw(0, cx ^ 1, cy, 0xCAFE));
+
+        // Verify SiCore-AudioCodecTile runtime parity (WHT-4 -> RVQ Search4 -> VAD)
+        let f = wht4_spectral_hw([76, 84, -76, -84], false);
+        assert_eq!(f, [0, 80, 0, -4]);
+        let cb = [[80, 0, 0, 0], [0, 80, 0, 0], [0, 0, 80, 0], [-60, 40, -20, 10]];
+        assert_eq!(rvq_search4_hw(f, cb), (1, 4, [0, 0, 0, -4]));
+        assert_eq!(vad_energy_gate4_hw([76, 84, -76, -84], 40), (80, 1, true));
     }
 }

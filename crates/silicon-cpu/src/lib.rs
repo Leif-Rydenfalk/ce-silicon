@@ -1,6 +1,7 @@
 pub mod arch_64bit;
 pub mod arch_ai_chips;
 pub mod arch_attention;
+pub mod arch_audio_codec;
 pub mod arch_brain;
 pub mod arch_brain_v2;
 pub mod arch_cluster_optic;
@@ -38,6 +39,7 @@ pub mod sicore8;
 pub use arch_64bit::*;
 pub use arch_ai_chips::*;
 pub use arch_attention::*;
+pub use arch_audio_codec::*;
 pub use arch_brain::*;
 pub use arch_brain_v2::*;
 pub use arch_cluster_optic::*;

@@ -8,7 +8,8 @@
 
 use silicon_core::prelude::*;
 use silicon_cpu::{
-    emit_attn_core_sv_package, emit_brain3d_sv_package, emit_cluster_optic_sv_package,
+    emit_attn_core_sv_package, emit_audio_codec_sv_package, emit_brain3d_sv_package,
+    emit_cluster_optic_sv_package,
     emit_edge30_sv_package, emit_gfx3d_sv_package, emit_hyper_cim_sv_package,
     emit_kvcompress_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
     emit_pagemmu_sv_package, emit_rope_qk_sv_package, emit_security_tee_sv_package,
@@ -23,8 +24,9 @@ use silicon_cpu::{
     prove_rope2d_antipodal_symmetry_formal, prove_shift_decay_ssm_formal,
     prove_spec_prefix_commit4_formal, prove_speck_arx_bijection_formal,
     prove_temp_jitter_argmax_formal, prove_tile_barrier_deadlock_free_formal,
-    prove_zero_skip_pack4_formal, run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32,
-    SiCoreAttnCore, SiCoreClusterOpticTile, SiCoreEdge30, SiCoreHyperCim, SiCoreKvCompressTile,
+    prove_wht4_perfect_reconstruction_formal, prove_zero_skip_pack4_formal,
+    run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore,
+    SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreEdge30, SiCoreHyperCim, SiCoreKvCompressTile,
     SiCoreMaster16Train, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreResilientAi, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSparseRouter, SiCoreSpecDecodeTile,
     SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile,
@@ -385,6 +387,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 32.0, ArithmeticClass::Ternary158Bit, false)
         }
+        "audio-codec" | "audio" | "speech" | "sicore-audio" => {
+            let c = SiCoreAudioCodecTile::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 40.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -568,6 +575,13 @@ fn cell_validate_arch(payload: &str) {
             fp.equiv_clauses,
             fp.equiv_decisions as usize,
         )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "audio-codec" | "audio" | "speech" | "sicore-audio") {
+        let fp = prove_wht4_perfect_reconstruction_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
+        )
     } else {
         (true, 0, 0)
     };
@@ -702,6 +716,7 @@ fn cell_export_rtl(payload: &str) {
         "cluster-optic" | "optic" | "ef21" | "sicore-optic" => emit_cluster_optic_sv_package(),
         "vision-patch" | "vision" | "vit" | "sicore-vision" => emit_vision_patch_sv_package(),
         "security-tee" | "tee" | "speck" | "sicore-tee" => emit_security_tee_sv_package(),
+        "audio-codec" | "audio" | "speech" | "sicore-audio" => emit_audio_codec_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -765,6 +780,28 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "audio-codec" | "audio" | "speech" => {
+            let mut b = CircuitBuilder::new("AUDIO_CODEC_WHT4_VAD_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let pe = b.input("pre_emph_en");
+            let x0 = b.input_bus::<8>("x0");
+            let x1 = b.input_bus::<8>("x1");
+            let x2 = b.input_bus::<8>("x2");
+            let x3 = b.input_bus::<8>("x3");
+            let vth = b.input_bus::<8>("vad_thresh");
+            let wht = Wht4SpectralFilter::wire(&mut b, clk, rst_n, en, pe, x0, x1, x2, x3);
+            let vad = VadEnergyGate4::wire(&mut b, clk, rst_n, en, x0, x1, x2, x3, vth);
+            b.output_bus("f0_q", wht.f0_q);
+            b.output_bus("f1_q", wht.f1_q);
+            b.output_bus("f2_q", wht.f2_q);
+            b.output_bus("f3_q", wht.f3_q);
+            b.output_bus("energy_q", vad.energy_q);
+            b.output_bus("zcr_q", vad.zcr_q);
+            b.output("voice_active_q", vad.voice_active_q);
+            b.build()
+        }
         "security-tee" | "tee" | "speck" => {
             let mut b = CircuitBuilder::new("SECURITY_TEE_SPECK_MAC_130NM");
             let clk = b.input("clk");
