@@ -24,6 +24,7 @@ pub mod l5_specdecode;
 pub mod l5_ssm_mamba;
 pub mod l5_tokengen;
 pub mod l5_ultra;
+pub mod l5_vision_patch;
 
 pub mod prelude {
     pub use crate::l0_cmos::*;
@@ -52,4 +53,5 @@ pub mod prelude {
     pub use crate::l5_ssm_mamba::*;
     pub use crate::l5_tokengen::*;
     pub use crate::l5_ultra::*;
+    pub use crate::l5_vision_patch::*;
 }

@@ -9,7 +9,8 @@ use silicon_cpu::{
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreClusterOpticTile, SiCoreEdge30,
     SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoPEQKTile, SiCoreSoCCtrlTile,
     SiCoreSpecDecodeTile, SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile,
-    SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
+    SiCoreVisionPatchTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
+    WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
@@ -43,6 +44,7 @@ enum ActiveChip {
     PageMmu(SiCorePageMmuTile),
     SsmMamba(SiCoreSsmMambaTile),
     ClusterOptic(SiCoreClusterOpticTile),
+    VisionPatch(SiCoreVisionPatchTile),
 }
 
 struct SignOffWasmApp {
@@ -109,7 +111,8 @@ impl SignOffWasmApp {
             20 => ActiveChip::MemPhy(SiCoreMemPhyTile::build()),
             21 => ActiveChip::PageMmu(SiCorePageMmuTile::build()),
             22 => ActiveChip::SsmMamba(SiCoreSsmMambaTile::build()),
-            _ => ActiveChip::ClusterOptic(SiCoreClusterOpticTile::build()),
+            23 => ActiveChip::ClusterOptic(SiCoreClusterOpticTile::build()),
+            _ => ActiveChip::VisionPatch(SiCoreVisionPatchTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -137,6 +140,7 @@ impl SignOffWasmApp {
             ActiveChip::PageMmu(p) => (&p.circuit, p.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::SsmMamba(s) => (&s.circuit, s.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::ClusterOptic(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::VisionPatch(v) => (&v.circuit, v.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -214,6 +218,7 @@ impl SignOffWasmApp {
             ActiveChip::PageMmu(p) => &p.circuit,
             ActiveChip::SsmMamba(s) => &s.circuit,
             ActiveChip::ClusterOptic(c) => &c.circuit,
+            ActiveChip::VisionPatch(v) => &v.circuit,
         }
     }
 
@@ -520,6 +525,26 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(co.clk);
                 }
+                ActiveChip::VisionPatch(vp) => {
+                    for i in 0..4 {
+                        self.sim.set_bus(vp.p[i], s.wrapping_add((i as u8) * 29) as u64);
+                        self.sim.set_bus(vp.w_ch0[i], ((s + i as u8) & 3) as u64);
+                        self.sim.set_bus(vp.w_ch1[i], ((s.wrapping_mul(3) + i as u8) & 3) as u64);
+                    }
+                    self.sim.set_input(vp.en, true);
+                    self.sim.set_bus(vp.bias0, 8);
+                    self.sim.set_bus(vp.bias1, (-4i8) as u8 as u64);
+                    self.sim.set_bus(vp.sh_out, 2);
+                    self.sim.set_bus(vp.oct0, (s & 7) as u64);
+                    self.sim.set_bus(vp.aux_x, s as u64);
+                    self.sim.set_bus(vp.aux_y, s.wrapping_mul(5) as u64);
+                    self.sim.set_bus(vp.oct1, ((s >> 1) & 7) as u64);
+                    self.sim.set_bus(vp.sal_thresh, 24);
+                    self.sim.set_input(vp.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(vp.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(vp.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -562,7 +587,8 @@ impl SignOffWasmApp {
             20 => 24.0, // SiCore-MemPhyTile SEC-DED ECC + UCIe CRC-8 + 4-Bank HBM/LPDDR Row Scheduler
             21 => 32.0, // SiCore-PageMmuTile Radix Prefix CAM + Zero-Skip Compactor + Cont-Batch Sched
             22 => 48.0, // SiCore-SsmMambaTile 0-Mul Shift-Decay SSM + 4-Tap Conv1D + Hybrid Blend
-            _ => 32.0,  // SiCore-ClusterOpticTile EF21 8x Grad Compressor + RedScat4 + 4-VC Credit Flow
+            23 => 32.0, // SiCore-ClusterOpticTile EF21 8x Grad Compressor + RedScat4 + 4-VC Credit Flow
+            _ => 40.0,  // SiCore-VisionPatchTile 0-Mul 2x2 PatchConv + 2D-RoPE + SpatialPool2x2
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -983,6 +1009,17 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_input(co.cred_init_load, true);
             sim.clock_tick(co.clk);
             sim.set_input(co.cred_init_load, false);
+            sim.settle();
+        }
+        ActiveChip::VisionPatch(vp) => {
+            sim.set_input(vp.clk, false);
+            sim.set_input(vp.rst_n, false);
+            sim.set_input(vp.en, false);
+            sim.set_input(vp.sram_we, false);
+            sim.settle();
+            sim.clock_tick(vp.clk);
+            sim.set_input(vp.rst_n, true);
+            sim.set_input(vp.en, true);
             sim.settle();
         }
     }

@@ -8,38 +8,39 @@ use silicon_cpu::{
     emit_omega3d_sv_package, emit_pagemmu_sv_package, emit_rope_qk_sv_package,
     emit_simgrid_sv_package, emit_soc_ctrl_sv_package, emit_sparse_pod_tile_sv_package,
     emit_sparse_router_sv_package, emit_specdecode_sv_package, emit_ssm_mamba_sv_package,
-    emit_tokengen_sv_package, emit_transformer_tile_sv_package, emit_xnorpop_sv_package,
-    emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package,
-    format_scaling_table, program_collatz, program_factorial_and_sum, program_fibonacci,
-    prove_abs9_from_i8_formal, prove_arbiter4_mutex_and_work_conserving_formal,
-    prove_attn_exp2_shift_mul_formal, prove_ef21_residual_conservation_formal,
-    prove_grad_outer_csd8_formal, prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
-    prove_qk_csd_mul4x8_formal, prove_sat_res_add8_formal, prove_shift_decay_ssm_formal,
-    prove_spec_prefix_commit4_formal, prove_temp_jitter_argmax_formal,
-    prove_tile_barrier_deadlock_free_formal, prove_zero_skip_pack4_formal,
-    run_1000x_ai_shootout, run_10chiplet_hybrid_ssm_transformer_soc,
-    run_11chiplet_optical_pod_soc, run_3d_checkerboard_brain_sim,
+    emit_tokengen_sv_package, emit_transformer_tile_sv_package, emit_vision_patch_sv_package,
+    emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package,
+    emit_zeromul_train_sv_package, format_scaling_table, program_collatz,
+    program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
+    prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
+    prove_ef21_residual_conservation_formal, prove_grad_outer_csd8_formal,
+    prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal, prove_qk_csd_mul4x8_formal,
+    prove_rope2d_antipodal_symmetry_formal, prove_sat_res_add8_formal,
+    prove_shift_decay_ssm_formal, prove_spec_prefix_commit4_formal,
+    prove_temp_jitter_argmax_formal, prove_tile_barrier_deadlock_free_formal,
+    prove_zero_skip_pack4_formal, run_1000x_ai_shootout, run_10chiplet_hybrid_ssm_transformer_soc,
+    run_11chiplet_optical_pod_soc, run_12chiplet_multimodal_soc, run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_beat_intel_fault_shootout, run_bitwidth_scaling_bench,
     run_cache_noc_ablation, run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline,
     run_graphics_gpu_benchmark, run_kvcompress_context_roofline,
     run_memphy_ecc_reliability_roofline, run_multichiplet_scaling_roofline,
     run_pagemmu_serving_roofline, run_physics_sim_benchmark, run_specdecode_roofline,
-    run_ssm_mamba_1m_context_roofline, AiChipInt8Tpu, AiChipScalar32, AiChipWave3D,
-    Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64, MiniIntelCore,
-    MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreAttnCore,
-    SiCoreClusterOpticTile, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreKvCompressTile,
-    SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreOmega3D, SiCorePageMmuTile,
-    SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile,
-    SiCoreSparseRouter, SiCoreSpecDecodeTile, SiCoreSsmMambaTile, SiCoreTokenGenTile,
-    SiCoreTransformerTile, SiCoreXnorPop, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
-    SiCoreZeroMulTrainTile, WavePipeChip,
+    run_ssm_mamba_1m_context_roofline, run_vision_patch_multimodal_roofline, AiChipInt8Tpu,
+    AiChipScalar32, AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip,
+    MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
+    SiCoreAttnCore, SiCoreClusterOpticTile, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D,
+    SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreOmega3D,
+    SiCorePageMmuTile, SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSimGrid3D, SiCoreSoCCtrlTile,
+    SiCoreSparsePodTile, SiCoreSparseRouter, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
+    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreXnorPop,
+    SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_llm::{
     run_ef21_ternary_grad_compress_benchmark, run_hybrid_ssm_mamba_tinyshakespeare_benchmark,
     run_imperfect_silicon_llm_experiment, run_ml_reality_benchmark,
-    run_real_100m_streaming_benchmark, run_workload_driven_chip_design,
-    run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
+    run_real_100m_streaming_benchmark, run_vision_patch_multimodal_benchmark,
+    run_workload_driven_chip_design, run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
     train_and_verify_on_silicon_with_data, HardwareTrainMode, DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
 };
 use silicon_std::prelude::*;
@@ -91,6 +92,7 @@ fn main() {
         "pagemmu" | "page-mmu" | "radix" => cmd_pagemmu_bench(rest),
         "ssm-mamba" | "mamba" | "ssm" => cmd_ssm_mamba_bench(rest),
         "cluster-optic" | "optic" | "ef21" => cmd_cluster_optic_bench(rest),
+        "vision-patch" | "vision" | "vit" => cmd_vision_patch_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1405,6 +1407,32 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "vision-patch" | "vision" | "vit" => {
+            let mut b = CircuitBuilder::new("VISION_PATCH_ROPE2D_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let p00 = b.input_bus::<8>("p00");
+            let p01 = b.input_bus::<8>("p01");
+            let p10 = b.input_bus::<8>("p10");
+            let p11 = b.input_bus::<8>("p11");
+            let w00 = b.input_bus::<2>("w00");
+            let w01 = b.input_bus::<2>("w01");
+            let w10 = b.input_bus::<2>("w10");
+            let w11 = b.input_bus::<2>("w11");
+            let bias = b.input_bus::<8>("bias");
+            let sh = b.input_bus::<2>("sh_out");
+            let ry_in = b.input_bus::<8>("ry_in");
+            let oct = b.input_bus::<3>("oct");
+            let cv = PatchConv2x2ZeroMul::wire(&mut b, clk, rst_n, en, p00, p01, p10, p11, w00, w01, w10, w11, bias, sh);
+            let rp = Rope2dAxialLane::wire(&mut b, cv.tok_q, ry_in, oct);
+            b.output_bus("tok_q", cv.tok_q);
+            b.output_bus("relu_q", cv.relu_q);
+            b.output("nonzero_q", cv.nonzero_q);
+            b.output_bus("rx", rp.rx);
+            b.output_bus("ry", rp.ry);
+            b.build()
+        }
         "optic-ef21" | "cluster-optic" | "ef21" => {
             let mut b = CircuitBuilder::new("CLUSTER_OPTIC_EF21_130NM");
             let clk = b.input("clk");
@@ -4305,6 +4333,176 @@ fn cmd_cluster_optic_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("cluster_optic_130nm_ngspice.cir"), spice_deck)
         .expect("Write cluster_optic ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_vision_patch_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-VisionPatchTile: 0-MUL ViT/SigLIP PATCH CONV + 2D-RoPE + SPATIAL POOL + 12-CHIPLET 485K SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreVisionPatchTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreVisionPatchTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, toks, r0, pmax, pavg, psal, pkeep) = chip.verify_end_to_end_vision_patch();
+    let rt_ok = ce_silicon_rt::patch_conv2x2_hw([80, -40, 60, -20], [1, 3, 2, 0], 8, 2) == (62, 62, true)
+        && ce_silicon_rt::rope2d_axial_hw(62, -26, 1) == (66, 28)
+        && ce_silicon_rt::spatial_pool2x2_hw([66, 28, -12, 60], 30) == (66, 35, 41, true);
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-VisionPatchTile`, 0 Multipliers / 0 Dividers):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : VisionPatch=[{}] | RT Parity=[{}] | PatchTok={:?} -> 2D-RoPE={:?} -> Pool(max={},avg={},sal={},keep={})",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        toks, r0, pmax, pavg, psal, pkeep
+    );
+
+    println!();
+    println!("  [2/7] LIVE 12-CHIPLET 485K+ REAL-MOSFET MULTIMODAL FULL-SOC (ALL 12 ZERO-MUL CHIPLETS LIVE!):");
+    let soc12 = run_12chiplet_multimodal_soc();
+    println!(
+        "    Chiplets : VisionPatch({}T) + 11-Chiplet Optical Pod SoC({}T) = {} REAL MOSFETS (0 Multipliers!)",
+        soc12.vision_patch_mosfets, soc12.eleven_chiplet_mosfets, soc12.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : Patch={:?} | 2D-RoPE={:?} | Pool(max={},avg={},sal={},keep={}) | Full12=[{}] ({:.1} ms)",
+        soc12.patch_toks,
+        soc12.rope0_out,
+        soc12.pool_max,
+        soc12.pool_avg,
+        soc12.pool_sal,
+        soc12.pool_keep,
+        if soc12.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc12.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT ANTIPODAL-SYMMETRY PROOF (`R(oct) + R(oct^4) == 0 in Z`, All 2,048 States):");
+    let fp = prove_rope2d_antipodal_symmetry_formal();
+    println!(
+        "    SAT Proof: Antipodal=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Missing -128 Clamp Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.p[0], 80);
+        s.set_bus_all(chip.w_ch0[0], 1);
+        s.set_bus_all(chip.oct0, 1);
+    });
+    println!(
+        "    Speed    : {} parallel VisionPatchTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED MULTIMODAL VLM / OMNI-MODAL ROOFLINE (0 Violations):");
+    println!(
+        "    {:<42} | {:>7} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6} | {:>4}",
+        "Multimodal Deployment Tier", "RawTok", "Pruned", "FP16FPS", "0MulFPS", "Speed", "FE W", "Laws"
+    );
+    println!("    {}", "-".repeat(108));
+    for row in run_vision_patch_multimodal_roofline() {
+        println!(
+            "    {:<42} | {:>7} | {:>7} | {:>7.1} | {:>7.1} | {:>5.2}x | {:>5.2}W | {:>4}",
+            row.deployment_tier,
+            row.raw_visual_tokens,
+            row.pruned_visual_tokens,
+            row.fps_dense_fp16,
+            row.fps_zeromul_pool,
+            row.ttft_speedup_x,
+            row.vision_frontend_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL-DATA HELD-OUT 2D VISION PATCH CLASSIFICATION BENCHMARK (8-Class Noisy/Shifted 8x8):");
+    let ml_steps = if args.iter().any(|a| a == "--steps") { opts.steps } else { 400 };
+    let vr = run_vision_patch_multimodal_benchmark(ml_steps);
+    println!(
+        "    VisionML : {} train / {} unseen val | {} steps ({:.2}s) | FP32={:.1}% (loss {:.3}) | ZeroMul W2A8+2D-RoPE={:.1}% (loss {:.3}, gap {:+.1}%) | Gate=[{}]",
+        vr.train_images,
+        vr.val_images,
+        vr.steps,
+        vr.wall_sec,
+        vr.fp32_val_acc_pct,
+        vr.fp32_val_loss,
+        vr.zeromul_val_acc_pct,
+        vr.zeromul_val_loss,
+        vr.acc_gap_pct,
+        if vr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_vision_patch".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_vision_patch dir");
+    let sv = emit_vision_patch_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write vision_patch SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("vision_patch_130nm_ngspice.cir"), spice_deck)
+        .expect("Write vision_patch ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }

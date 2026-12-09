@@ -901,6 +901,61 @@ pub const fn collective_redscat4_hw(local: [i8; 4], q_rem: [u8; 4], sh_sel: u8) 
     out
 }
 
+/// Hardware `PatchConv2x2ZeroMul` (`SiCore-VisionPatchTile`, 0 multipliers!).
+#[inline(always)]
+pub const fn patch_conv2x2_hw(p: [i8; 4], w: [u8; 4], bias: i8, sh_out: u8) -> (i8, i8, bool) {
+    let mut acc: i16 = bias as i16;
+    let mut i = 0;
+    while i < 4 {
+        let pv = p[i] as i16;
+        acc += match w[i] & 3 {
+            1 => pv,
+            2 => pv << 1,
+            3 => -pv,
+            _ => 0,
+        };
+        i += 1;
+    }
+    let sh = acc >> (sh_out & 3);
+    let tok = if sh > 127 { 127 } else if sh < -128 { -128 } else { sh as i8 };
+    let relu = if tok < 0 { 0 } else { tok };
+    (tok, relu, tok != 0)
+}
+
+/// Hardware `Rope2dAxialLane` (`SiCore-VisionPatchTile`, 8-octant factored 2D RoPE, 0 multipliers!).
+#[inline(always)]
+pub const fn rope2d_axial_hw(x: i8, y: i8, oct: u8) -> (i8, i8) {
+    let xs = if x == -128 { -127i16 } else { x as i16 };
+    let ys = if y == -128 { -127i16 } else { y as i16 };
+    let xd = xs - (xs >> 2);
+    let yd = ys - (ys >> 2);
+    let dxr = xd - yd;
+    let dx = if dxr > 127 { 127 } else if dxr < -127 { -127 } else { dxr };
+    let dyr = xd + yd;
+    let dy = if dyr > 127 { 127 } else if dyr < -127 { -127 } else { dyr };
+    let (u, v) = if (oct & 1) != 0 { (dx, dy) } else { (xs, ys) };
+    let (p, q) = if (oct & 2) != 0 { (-v, u) } else { (u, v) };
+    let (rx, ry) = if (oct & 4) != 0 { (-p, -q) } else { (p, q) };
+    (rx as i8, ry as i8)
+}
+
+/// Hardware `SpatialPool2x2` (`SiCore-VisionPatchTile`, MaxPool + AvgPool + L1 Saliency Pruner!).
+#[inline(always)]
+pub const fn spatial_pool2x2_hw(t: [i8; 4], sal_thresh: u8) -> (i8, i8, u8, bool) {
+    let m01 = if t[0] >= t[1] { t[0] } else { t[1] };
+    let m23 = if t[2] >= t[3] { t[2] } else { t[3] };
+    let max_v = if m01 >= m23 { m01 } else { m23 };
+    let avg_v = (((t[0] as i16) + (t[1] as i16) + (t[2] as i16) + (t[3] as i16)) >> 2) as i8;
+    let mut l1 = 0u16;
+    let mut i = 0;
+    while i < 4 {
+        l1 += (t[i] as i16).unsigned_abs();
+        i += 1;
+    }
+    let sal = (l1 >> 2) as u8;
+    (max_v, avg_v, sal, sal >= sal_thresh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,5 +1070,12 @@ mod tests {
         assert_eq!((v, q, d, en), (10, 1, 16, -6));
         assert_eq!((d as i16) + (en as i16), v as i16);
         assert_eq!(collective_redscat4_hw([50, -40, 120, -120], [1, 3, 1, 3], 2), [66, -56, 127, -128]);
+
+        // Verify SiCore-VisionPatchTile runtime parity (PatchConv2x2 -> 2D-RoPE -> SpatialPool2x2)
+        assert_eq!(patch_conv2x2_hw([80, -40, 60, -20], [1, 3, 2, 0], 8, 2), (62, 62, true));
+        assert_eq!(patch_conv2x2_hw([80, -40, 60, -20], [3, 1, 1, 2], -4, 2), (-26, 0, true));
+        assert_eq!(rope2d_axial_hw(62, -26, 1), (66, 28));
+        assert_eq!(rope2d_axial_hw(48, -32, 3), (-12, 60));
+        assert_eq!(spatial_pool2x2_hw([66, 28, -12, 60], 30), (66, 35, 41, true));
     }
 }

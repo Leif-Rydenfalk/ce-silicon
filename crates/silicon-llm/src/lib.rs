@@ -16,9 +16,9 @@ pub mod ml_reality_bench;
 pub mod real_scale_bench;
 pub use ml_reality_bench::{
     run_ef21_ternary_grad_compress_benchmark, run_hybrid_ssm_mamba_tinyshakespeare_benchmark,
-    run_ml_reality_benchmark, run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
-    Ef21GradCompressMlReport, HardwareTrainMode, MlRealityResult, SpecDecodeMlReport,
-    SsmMambaMlReport,
+    run_ml_reality_benchmark, run_vision_patch_multimodal_benchmark,
+    run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo, Ef21GradCompressMlReport,
+    HardwareTrainMode, MlRealityResult, SpecDecodeMlReport, SsmMambaMlReport, VisionPatchMlReport,
 };
 pub use real_scale_bench::{run_real_100m_streaming_benchmark, RealHostStreamingRow};
 

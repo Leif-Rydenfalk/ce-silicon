@@ -2225,3 +2225,407 @@ pub fn run_ef21_ternary_grad_compress_benchmark(
         wall_sec: t0.elapsed().as_secs_f64(),
     })
 }
+
+/// Real-data held-out 2D Multimodal Vision Patch Classification report (`SiCore-VisionPatchTile` exact math!).
+#[derive(Clone, Debug)]
+pub struct VisionPatchMlReport {
+    pub train_images: usize,
+    pub val_images: usize,
+    pub steps: usize,
+    pub fp32_val_loss: f64,
+    pub fp32_val_acc_pct: f64,
+    pub zeromul_val_loss: f64,
+    pub zeromul_val_acc_pct: f64,
+    pub acc_gap_pct: f64,
+    pub passed: bool,
+    pub wall_sec: f64,
+}
+
+fn gen_vision_8x8_sample(class_id: usize, rng: &mut u64) -> [f32; 64] {
+    let mut next_f = || -> f32 {
+        *rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((*rng >> 32) as u32) as f32) / (u32::MAX as f32)
+    };
+    let dx = ((next_f() * 3.0) as i32) - 1;
+    let dy = ((next_f() * 3.0) as i32) - 1;
+    let amp = 0.65 + 0.45 * next_f();
+    let mut img = [0.0f32; 64];
+    for y in 0..8i32 {
+        for x in 0..8i32 {
+            let xx = (x - dx).clamp(0, 7);
+            let yy = (y - dy).clamp(0, 7);
+            let base: f32 = match class_id & 7 {
+                0 => if (yy & 1) == 0 { 1.0 } else { -1.0 },                  // Horizontal stripes
+                1 => if (xx & 1) == 0 { 1.0 } else { -1.0 },                  // Vertical stripes
+                2 => if (xx - yy).abs() <= 1 { 1.0 } else { -0.7 },           // +45 deg diagonal
+                3 => if (xx + yy - 7).abs() <= 1 { 1.0 } else { -0.7 },       // -45 deg anti-diagonal
+                4 => if (2..=5).contains(&xx) && (2..=5).contains(&yy) { 1.0 } else { -0.8 }, // Center box
+                5 => if xx == 0 || xx == 7 || yy == 0 || yy == 7 { 1.0 } else { -0.8 },       // Hollow frame
+                6 => if (3..=4).contains(&xx) || (3..=4).contains(&yy) { 1.0 } else { -0.8 }, // Plus cross
+                _ => if ((xx >> 1) ^ (yy >> 1)) & 1 == 0 { 1.0 } else { -1.0 },               // 2x2 Checkerboard
+            };
+            let noise = (next_f() + next_f() - 1.0) * 0.32;
+            img[(y * 8 + x) as usize] = (base * amp + noise).clamp(-1.0, 1.0);
+        }
+    }
+    img
+}
+
+#[inline]
+fn quant_w2a8_ste_scalar(w: f32, scale: f32) -> f32 {
+    if scale <= 1e-6 {
+        return 0.0;
+    }
+    let q = w / scale;
+    let code = if q >= 1.5 {
+        2.0
+    } else if q >= 0.45 {
+        1.0
+    } else if q <= -0.45 {
+        -1.0
+    } else {
+        0.0
+    };
+    code * scale
+}
+
+#[inline]
+fn apply_rope2d_pair(x: f32, y: f32, oct: usize, dyadic_hw: bool) -> (f32, f32) {
+    let c = if dyadic_hw { 0.75f32 } else { core::f32::consts::FRAC_1_SQRT_2 };
+    let (u, v) = if (oct & 1) != 0 {
+        (c * x - c * y, c * x + c * y)
+    } else {
+        (x, y)
+    };
+    let (p, q) = if (oct & 2) != 0 { (-v, u) } else { (u, v) };
+    if (oct & 4) != 0 { (-p, -q) } else { (p, q) }
+}
+
+#[inline]
+fn apply_rope2d_pair_bwd(gx: f32, gy: f32, oct: usize, dyadic_hw: bool) -> (f32, f32) {
+    let c = if dyadic_hw { 0.75f32 } else { core::f32::consts::FRAC_1_SQRT_2 };
+    let (gp, gq) = if (oct & 4) != 0 { (-gx, -gy) } else { (gx, gy) };
+    let (gu, gv) = if (oct & 2) != 0 { (gq, -gp) } else { (gp, gq) };
+    if (oct & 1) != 0 {
+        (c * gu + c * gv, -c * gu + c * gv)
+    } else {
+        (gu, gv)
+    }
+}
+
+/// Gate 2 real-data held-out 2D Multimodal Vision Patch Classification benchmark!
+///
+/// Trains & evaluates an exact `SiCore-VisionPatchTile` pipeline (`2×2` W2A8 `PatchConv2x2ZeroMul` ->
+/// factored 8-octant dyadic `Rope2dAxialLane` -> `SpatialPool2x2` Max+Avg -> W2A8 Head) vs an FP32
+/// reference ViT encoder on 960 train + 320 unseen held-out noisy/shifted 8-class `8×8` images!
+pub fn run_vision_patch_multimodal_benchmark(steps: usize) -> VisionPatchMlReport {
+    let t0 = Instant::now();
+    let n_train = 960usize;
+    let n_val = 320usize;
+    let mut rng_tr = 0x51C0_1234_ABCD_0001u64;
+    let mut rng_va = 0x51C0_9999_BEEF_0002u64;
+    let train_set: Vec<([f32; 64], usize)> = (0..n_train)
+        .map(|i| (gen_vision_8x8_sample(i & 7, &mut rng_tr), i & 7))
+        .collect();
+    let val_set: Vec<([f32; 64], usize)> = (0..n_val)
+        .map(|i| (gen_vision_8x8_sample(i & 7, &mut rng_va), i & 7))
+        .collect();
+
+    const C: usize = 8; // 8 patch conv channels (4 RoPE pairs)
+    const FEAT: usize = 4 * C * 2; // 2x2 SpatialPool (4 tokens) x 8 ch x (Max + Avg) = 64 features
+    const CLS: usize = 8;
+
+    let run_mode = |zeromul: bool| -> (f64, f64) {
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        let mut init_w = |scale: f32| -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = (((rng >> 32) as u32) as f32) / (u32::MAX as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+        let mut conv_w = [[0.0f32; 4]; C];
+        let mut conv_b = [0.0f32; C];
+        for ch in 0..C {
+            for k in 0..4 {
+                conv_w[ch][k] = init_w(0.5);
+            }
+        }
+        let mut head_w = [[0.0f32; FEAT]; CLS];
+        let mut head_b = [0.0f32; CLS];
+        for c in 0..CLS {
+            for f in 0..FEAT {
+                head_w[c][f] = init_w(0.25);
+            }
+        }
+
+        // Adam moments
+        let (mut m_cw, mut v_cw) = ([[0.0f32; 4]; C], [[0.0f32; 4]; C]);
+        let (mut m_cb, mut v_cb) = ([0.0f32; C], [0.0f32; C]);
+        let (mut m_hw, mut v_hw) = ([[0.0f32; FEAT]; CLS], [[0.0f32; FEAT]; CLS]);
+        let (mut m_hb, mut v_hb) = ([0.0f32; CLS], [0.0f32; CLS]);
+
+        let forward_one = |img: &[f32; 64],
+                           cw_eff: &[[f32; 4]; C],
+                           cb: &[f32; C],
+                           hw_eff: &[[f32; FEAT]; CLS],
+                           hb: &[f32; CLS]|
+         -> ([[[f32; C]; 4]; 4], [[[(usize, usize); C]; 2]; 2], [f32; FEAT], [f32; CLS]) {
+            let mut conv_out = [[[0.0f32; C]; 4]; 4];
+            let mut rope_out = [[[0.0f32; C]; 4]; 4];
+            for py in 0..4 {
+                for px in 0..4 {
+                    let p = [
+                        img[(py * 2) * 8 + (px * 2)],
+                        img[(py * 2) * 8 + (px * 2 + 1)],
+                        img[(py * 2 + 1) * 8 + (px * 2)],
+                        img[(py * 2 + 1) * 8 + (px * 2 + 1)],
+                    ];
+                    for ch in 0..C {
+                        let s = cb[ch]
+                            + cw_eff[ch][0] * p[0]
+                            + cw_eff[ch][1] * p[1]
+                            + cw_eff[ch][2] * p[2]
+                            + cw_eff[ch][3] * p[3];
+                        conv_out[py][px][ch] = if s > 0.0 { s } else { 0.0 };
+                    }
+                    let oct = (px + 2 * py) & 7;
+                    for pair in 0..(C / 2) {
+                        let (rx, ry) = apply_rope2d_pair(
+                            conv_out[py][px][2 * pair],
+                            conv_out[py][px][2 * pair + 1],
+                            oct,
+                            zeromul,
+                        );
+                        rope_out[py][px][2 * pair] = rx;
+                        rope_out[py][px][2 * pair + 1] = ry;
+                    }
+                }
+            }
+
+            let mut max_idx = [[[(0usize, 0usize); C]; 2]; 2];
+            let mut feat = [0.0f32; FEAT];
+            for gy in 0..2 {
+                for gx in 0..2 {
+                    let tok_id = gy * 2 + gx;
+                    for ch in 0..C {
+                        let mut best = f32::NEG_INFINITY;
+                        let mut best_xy = (gx * 2, gy * 2);
+                        let mut sum = 0.0f32;
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let v = rope_out[gy * 2 + dy][gx * 2 + dx][ch];
+                                sum += v;
+                                if v > best {
+                                    best = v;
+                                    best_xy = (gx * 2 + dx, gy * 2 + dy);
+                                }
+                            }
+                        }
+                        max_idx[gy][gx][ch] = best_xy;
+                        let base = tok_id * (2 * C) + ch;
+                        feat[base] = best;
+                        feat[base + C] = sum * 0.25;
+                    }
+                }
+            }
+
+            let mut logits = [0.0f32; CLS];
+            for c in 0..CLS {
+                let mut s = hb[c];
+                for f in 0..FEAT {
+                    s += hw_eff[c][f] * feat[f];
+                }
+                logits[c] = s;
+            }
+            (conv_out, max_idx, feat, logits)
+        };
+
+        let make_eff = |cw: &[[f32; 4]; C], hw: &[[f32; FEAT]; CLS]| -> ([[f32; 4]; C], [[f32; FEAT]; CLS]) {
+            if !zeromul {
+                return (*cw, *hw);
+            }
+            let mut c_sum = 0.0f32;
+            for ch in 0..C {
+                for k in 0..4 {
+                    c_sum += cw[ch][k].abs();
+                }
+            }
+            let c_sc = (c_sum / ((C * 4) as f32)).max(1e-4);
+            let mut cwe = [[0.0f32; 4]; C];
+            for ch in 0..C {
+                for k in 0..4 {
+                    cwe[ch][k] = quant_w2a8_ste_scalar(cw[ch][k], c_sc);
+                }
+            }
+            let mut h_sum = 0.0f32;
+            for c in 0..CLS {
+                for f in 0..FEAT {
+                    h_sum += hw[c][f].abs();
+                }
+            }
+            let h_sc = (h_sum / ((CLS * FEAT) as f32)).max(1e-4);
+            let mut hwe = [[0.0f32; FEAT]; CLS];
+            for c in 0..CLS {
+                for f in 0..FEAT {
+                    hwe[c][f] = quant_w2a8_ste_scalar(hw[c][f], h_sc);
+                }
+            }
+            (cwe, hwe)
+        };
+
+        let batch = 16usize;
+        let inv_b = 1.0f32 / (batch as f32);
+        for step in 1..=steps {
+            let (cw_eff, hw_eff) = make_eff(&conv_w, &head_w);
+            let mut g_cw = [[0.0f32; 4]; C];
+            let mut g_cb = [0.0f32; C];
+            let mut g_hw = [[0.0f32; FEAT]; CLS];
+            let mut g_hb = [0.0f32; CLS];
+
+            for b_i in 0..batch {
+                let idx = ((step - 1) * batch + b_i) % n_train;
+                let (ref img, label) = train_set[idx];
+                let (conv_out, max_idx, feat, logits) =
+                    forward_one(img, &cw_eff, &conv_b, &hw_eff, &head_b);
+
+                let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut probs = [0.0f32; CLS];
+                let mut z = 0.0f32;
+                for c in 0..CLS {
+                    probs[c] = (logits[c] - m).exp();
+                    z += probs[c];
+                }
+                for c in 0..CLS {
+                    probs[c] /= z;
+                }
+
+                let mut g_feat = [0.0f32; FEAT];
+                for c in 0..CLS {
+                    let dl = (probs[c] - if c == label { 1.0 } else { 0.0 }) * inv_b;
+                    g_hb[c] += dl;
+                    for f in 0..FEAT {
+                        g_hw[c][f] += dl * feat[f];
+                        g_feat[f] += dl * hw_eff[c][f];
+                    }
+                }
+
+                let mut g_rope = [[[0.0f32; C]; 4]; 4];
+                for gy in 0..2 {
+                    for gx in 0..2 {
+                        let tok_id = gy * 2 + gx;
+                        for ch in 0..C {
+                            let base = tok_id * (2 * C) + ch;
+                            let gm = g_feat[base];
+                            let ga = g_feat[base + C] * 0.25;
+                            let (mx, my) = max_idx[gy][gx][ch];
+                            g_rope[my][mx][ch] += gm;
+                            for dy in 0..2 {
+                                for dx in 0..2 {
+                                    g_rope[gy * 2 + dy][gx * 2 + dx][ch] += ga;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for py in 0..4 {
+                    for px in 0..4 {
+                        let oct = (px + 2 * py) & 7;
+                        let mut g_conv = [0.0f32; C];
+                        for pair in 0..(C / 2) {
+                            let (gx, gy) = apply_rope2d_pair_bwd(
+                                g_rope[py][px][2 * pair],
+                                g_rope[py][px][2 * pair + 1],
+                                oct,
+                                zeromul,
+                            );
+                            g_conv[2 * pair] = gx;
+                            g_conv[2 * pair + 1] = gy;
+                        }
+                        let p = [
+                            img[(py * 2) * 8 + (px * 2)],
+                            img[(py * 2) * 8 + (px * 2 + 1)],
+                            img[(py * 2 + 1) * 8 + (px * 2)],
+                            img[(py * 2 + 1) * 8 + (px * 2 + 1)],
+                        ];
+                        for ch in 0..C {
+                            if conv_out[py][px][ch] > 0.0 {
+                                let gc = g_conv[ch];
+                                g_cb[ch] += gc;
+                                for k in 0..4 {
+                                    g_cw[ch][k] += gc * p[k];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let lr = 0.015f32 * (0.15 + 0.85 * (1.0 - (step as f32) / (steps as f32)));
+            let b1 = 0.9f32;
+            let b2 = 0.999f32;
+            let bc1 = 1.0 - b1.powi(step as i32);
+            let bc2 = 1.0 - b2.powi(step as i32);
+            let adam = |w: &mut f32, m: &mut f32, v: &mut f32, g: f32| {
+                *m = b1 * *m + (1.0 - b1) * g;
+                *v = b2 * *v + (1.0 - b2) * g * g;
+                *w -= lr * (*m / bc1) / ((*v / bc2).sqrt() + 1e-6);
+            };
+            for ch in 0..C {
+                adam(&mut conv_b[ch], &mut m_cb[ch], &mut v_cb[ch], g_cb[ch]);
+                for k in 0..4 {
+                    adam(&mut conv_w[ch][k], &mut m_cw[ch][k], &mut v_cw[ch][k], g_cw[ch][k]);
+                }
+            }
+            for c in 0..CLS {
+                adam(&mut head_b[c], &mut m_hb[c], &mut v_hb[c], g_hb[c]);
+                for f in 0..FEAT {
+                    adam(&mut head_w[c][f], &mut m_hw[c][f], &mut v_hw[c][f], g_hw[c][f]);
+                }
+            }
+        }
+
+        // Strict held-out unseen test evaluation!
+        let (cw_eff, hw_eff) = make_eff(&conv_w, &head_w);
+        let mut loss_sum = 0.0f64;
+        let mut correct = 0usize;
+        for (img, label) in &val_set {
+            let (_, _, _, logits) = forward_one(img, &cw_eff, &conv_b, &hw_eff, &head_b);
+            let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut z = 0.0f64;
+            let mut best_c = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for c in 0..CLS {
+                z += ((logits[c] - m) as f64).exp();
+                if logits[c] > best_v {
+                    best_v = logits[c];
+                    best_c = c;
+                }
+            }
+            loss_sum += z.ln() - ((logits[*label] - m) as f64);
+            if best_c == *label {
+                correct += 1;
+            }
+        }
+        (loss_sum / (n_val as f64), (correct as f64) * 100.0 / (n_val as f64))
+    };
+
+    let (fp32_loss, fp32_acc) = run_mode(false);
+    let (zm_loss, zm_acc) = run_mode(true);
+    let acc_gap = fp32_acc - zm_acc;
+    let passed = zm_acc >= 88.0 && zm_loss < 0.45 && acc_gap <= 6.0;
+
+    VisionPatchMlReport {
+        train_images: n_train,
+        val_images: n_val,
+        steps,
+        fp32_val_loss: fp32_loss,
+        fp32_val_acc_pct: fp32_acc,
+        zeromul_val_loss: zm_loss,
+        zeromul_val_acc_pct: zm_acc,
+        acc_gap_pct: acc_gap,
+        passed,
+        wall_sec: t0.elapsed().as_secs_f64(),
+    }
+}
