@@ -14,7 +14,7 @@
 //! 3. **`HybridBlendGate8`**: Zero-multiplier shift-blend mixer (`y = sat8(ssm_part + attn_part)`)
 //!    for 7:1 Hybrid SSM-Transformer layers (`alpha ∈ {0, 0.25, 0.5, 1.0}` via arithmetic shifts!).
 
-use crate::l0_cmos::{and2, inv, or2};
+use crate::l0_cmos::{and2, inv, mirror_full_adder, or2};
 use crate::l1_datapath::{mux2_bus, mux4_bus, RegWe};
 use crate::l2_math::RippleAdder;
 use silicon_core::prelude::*;
@@ -200,22 +200,36 @@ pub fn wire_shift_decay_ssm_comb(
     b_code: Bus<2>,
     c_code: Bus<2>,
 ) -> (Bus<12>, Bus<8>) {
-    // 1. Dyadic forget gate `h_dec = (k==0) ? 0 : h - (h >>> k)` (exact 12-bit arithmetic!)
+    // 1. Dyadic forget gate `sub_term = h >>> k` (k=0 -> h so h - h = 0)
     let sh1 = ashr_const::<12>(h_prev, 1);
     let sh2 = ashr_const::<12>(h_prev, 2);
     let sh3 = ashr_const::<12>(h_prev, 3);
-    // Subtract `sub_term` chosen by `decay_k`: `k=0 -> h_prev` (so `h - h = 0`!), `k=1 -> sh1`, `k=2 -> sh2`, `k=3 -> sh3`!
     let sub_term = mux4_bus(b, decay_k, [h_prev, sh1, sh2, sh3]);
-    let inv_sub = Bus::new(std::array::from_fn(|i| inv(b, sub_term.0[i])));
-    let h_dec12 = RippleAdder::<12>::wire(b, h_prev, inv_sub, Signal::VDD).sum;
 
     // 2. W2A8 input projection `bx = decode(b_code) * x_in`
     let bx12 = w2_mul_i8_to_i12(b, x_in, b_code);
 
-    // 3. 14-bit signed sum + saturating 12-bit clamp -> `h_next`
-    let h_dec14 = sext::<12, 14>(h_dec12);
+    // 3. Fused 3:2 CMOS Carry-Save Adder (mirror_full_adder) + single 14-bit CPA for
+    //    `(h_prev - sub_term) + bx = h14 + (~st14) + bx14 + 1` (1 carry chain instead of 2!)
+    let h14 = sext::<12, 14>(h_prev);
+    let st14 = sext::<12, 14>(sub_term);
+    let nst14: Bus<14> = Bus::new(std::array::from_fn(|i| inv(b, st14.0[i])));
     let bx14 = sext::<12, 14>(bx12);
-    let sum14 = RippleAdder::<14>::wire(b, h_dec14, bx14, Signal::GND).sum;
+    let mut csa_s = [Signal::GND; 14];
+    let mut csa_c = [Signal::GND; 14];
+    for i in 0..14 {
+        let (s, c) = mirror_full_adder(b, h14.0[i], nst14.0[i], bx14.0[i]);
+        csa_s[i] = s;
+        csa_c[i] = c;
+    }
+    let csa_c_sh1 = Bus::new(std::array::from_fn(|i| {
+        if i == 0 {
+            Signal::GND
+        } else {
+            csa_c[i - 1]
+        }
+    }));
+    let sum14 = RippleAdder::<14>::wire(b, Bus::new(csa_s), csa_c_sh1, Signal::VDD).sum;
     let h_next = sat_i14_to_i12(b, sum14);
 
     // 4. W2 output projection `y = sat8((decode(c_code) * h_next) >>> 4)`

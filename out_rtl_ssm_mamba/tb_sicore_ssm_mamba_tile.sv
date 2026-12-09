@@ -1,4 +1,4 @@
-// Auto-generated self-checking testbench for SiCore-SsmMambaTile (Verilator & Icarus Verilog)
+// Auto-generated self-checking testbench for SiCore-SsmMambaTile v2 (Verilator & Icarus Verilog)
 module tb_sicore_ssm_mamba_tile;
     logic               clk = 0, rst_n = 0, step_en = 0;
     logic signed [7:0]  x0 = 0, x1 = 0, x2 = 0, x3 = 0;
@@ -23,19 +23,27 @@ module tb_sicore_ssm_mamba_tile;
     initial begin
         rst_n = 0; tick(); rst_n = 1; step_en = 1;
 
+        // Step 0: Conv1D computes [48, -40, 24, -16] -> latched into conv_q on tick 1
         x0 = 8'sd96; x1 = -8'sd80; x2 = 8'sd48; x3 = -8'sd32;
         #1;
-        if (conv_out0 !== 8'sd48 || conv_out1 !== -8'sd40 || ssm_y0 !== 8'sd12)
-            $fatal(1, "Step 0 fail: conv0=%0d ssm0=%0d", conv_out0, ssm_y0);
+        if (conv_out0 !== 8'sd48 || conv_out1 !== -8'sd40)
+            $fatal(1, "Step 0 conv fail: conv0=%0d conv1=%0d", conv_out0, conv_out1);
+        tick();
+
+        // Step 1: SSM consumes Step 0 conv_q -> ssm_y0=12; next tick latches h_q=[96, -40, 48, 16]
+        x0 = 8'sd64; x1 = -8'sd40; x2 = 8'sd80; x3 = -8'sd64;
+        #1;
+        if (ssm_y0 !== 8'sd12)
+            $fatal(1, "Step 1 ssm0 fail: ssm0=%0d", ssm_y0);
         tick();
         if (h_q0 !== 12'sd96 || h_q1 !== -12'sd40 || h_q2 !== 12'sd48 || h_q3 !== 12'sd16)
-            $fatal(1, "Step 0 h_q fail: %0d %0d %0d %0d", h_q0, h_q1, h_q2, h_q3);
+            $fatal(1, "Step 1 h_q fail: %0d %0d %0d %0d", h_q0, h_q1, h_q2, h_q3);
 
-        x0 = 8'sd64; x1 = -8'sd40; x2 = 8'sd80; x3 = -8'sd64;
+        // Step 2: SSM consumes Step 1 conv_q -> h_q0 accumulates past 96!
         #1; tick();
-        if (h_q0 <= 12'sd96) $fatal(1, "Step 1 recurrent state failed to accumulate");
+        if (h_q0 <= 12'sd96) $fatal(1, "Step 2 recurrent state failed to accumulate");
 
-        $display("PASS: SiCore-SsmMambaTile (4-Lane Conv1D + Shift-Decay SSM h_q=%0d + HybridBlend=%0d PASS)!", h_q0, hybrid_out0);
+        $display("PASS: SiCore-SsmMambaTile v2 (Pipelined 4-Lane Conv1D + CSA Shift-Decay SSM h_q=%0d + HybridBlend=%0d PASS)!", h_q0, hybrid_out0);
         $finish;
     end
 endmodule
