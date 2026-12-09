@@ -27,6 +27,7 @@ pub enum HardwareTrainMode {
     TransformerTileZeroMulAttn,
     RopeQkZeroMulFullAttn,
     PureZeroMulAllHardware,
+    ZeroMulOnChipTrain16,
     Master16Q14Ste,
     HyperTrain4BitMaster,
     Omega1BitAct2BitMaster,
@@ -44,6 +45,7 @@ impl HardwareTrainMode {
             HardwareTrainMode::TransformerTileZeroMulAttn => "SiCore-TransformerTile (0-Mul Exp2Attn+W2A8)",
             HardwareTrainMode::RopeQkZeroMulFullAttn => "SiCore-RoPEQK (0-Mul CORDIC RoPE+CSD QK+Exp2)",
             HardwareTrainMode::PureZeroMulAllHardware => "SiCore-ZeroMulFull (0-Mul Norm+RoPE+QK+Attn+MoE)",
+            HardwareTrainMode::ZeroMulOnChipTrain16 => "SiCore-ZeroMulTrain16 (0-Mul Fwd+Bwd+CSDGrad+Q1.14)",
             HardwareTrainMode::Master16Q14Ste => "SiCore-Master16Train (1.58b + Q1.14 On-Chip)",
             HardwareTrainMode::HyperTrain4BitMaster => "SiCore-HyperTrain3D (1.58b + 4b Master)",
             HardwareTrainMode::Omega1BitAct2BitMaster => "SiCore-Omega3D (1b XNOR + 1b Act + 2b Master)",
@@ -163,7 +165,7 @@ impl LinearLayer {
             *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let u = (((*seed >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
             let val = match mode {
-                HardwareTrainMode::Master16Q14Ste => {
+                HardwareTrainMode::Master16Q14Ste | HardwareTrainMode::ZeroMulOnChipTrain16 => {
                     // Exact 16-bit Q1.14 signed integer master weight in [-16384, +16384]
                     // (`mean(|w|) = 8192`, so exact 6-gate hardware STE threshold `+-4096 == 0.5 * mean_abs`!)
                     (u * 16_384.0).round().clamp(-32_768.0, 32_767.0)
@@ -206,7 +208,7 @@ impl LinearLayer {
             | HardwareTrainMode::PureZeroMulAllHardware => {
                 quant_edge30_w2a8(&self.w)
             }
-            HardwareTrainMode::Master16Q14Ste => {
+            HardwareTrainMode::Master16Q14Ste | HardwareTrainMode::ZeroMulOnChipTrain16 => {
                 // Exact 6-gate `Master16TrainCimPe` hardware STE quantizer:
                 //   m >= +4096 -> +1, m < -4096 -> -1, else 0
                 // Scaled by 1 per-layer scalar `scale_fixed` (at the south edge of the 4x4 array,
@@ -261,6 +263,7 @@ impl LinearLayer {
             | HardwareTrainMode::TransformerTileZeroMulAttn
             | HardwareTrainMode::RopeQkZeroMulFullAttn
             | HardwareTrainMode::PureZeroMulAllHardware
+            | HardwareTrainMode::ZeroMulOnChipTrain16
             | HardwareTrainMode::Master16Q14Ste
             | HardwareTrainMode::HyperTrain4BitMaster => quant_act_int8(x),
             HardwareTrainMode::Omega1BitAct2BitMaster => quant_act_1bit_xnor(x),
@@ -281,19 +284,45 @@ impl LinearLayer {
         (y, x_eff, w_eff)
     }
 
-    fn backward(&mut self, x_eff: &[f32], w_eff: &[f32], dy: &[f32], seq: usize) -> Vec<f32> {
+    fn backward(
+        &mut self,
+        x_eff: &[f32],
+        w_eff: &[f32],
+        dy: &[f32],
+        seq: usize,
+        mode: HardwareTrainMode,
+    ) -> Vec<f32> {
+        let use_csd_outer = mode == HardwareTrainMode::ZeroMulOnChipTrain16;
         let mut dx = vec![0.0f32; seq * self.in_d];
         for t in 0..seq {
             let xr = &x_eff[t * self.in_d..(t + 1) * self.in_d];
             let dyr = &dy[t * self.out_d..(t + 1) * self.out_d];
             let dxr = &mut dx[t * self.in_d..(t + 1) * self.in_d];
-            for o in 0..self.out_d {
-                let g = dyr[o];
-                let wr = &w_eff[o * self.in_d..(o + 1) * self.in_d];
-                let gr = &mut self.grad[o * self.in_d..(o + 1) * self.in_d];
-                for i in 0..self.in_d {
-                    gr[i] += g * xr[i];
-                    dxr[i] += g * wr[i];
+            if use_csd_outer {
+                // Exact `GradOuterCsd8` hardware: 4-bit signed CSD `x` (`[-8, +7]`) x INT8 `dy` (`[-127, +127]`)!
+                let x_max = xr.iter().fold(1e-6f32, |m, &v| m.max(v.abs()));
+                let x_s = x_max / 7.0;
+                let dy_max = dyr.iter().fold(1e-6f32, |m, &v| m.max(v.abs()));
+                let dy_s = dy_max / 127.0;
+                for o in 0..self.out_d {
+                    let g_q = (dyr[o] / dy_s).round().clamp(-127.0, 127.0) * dy_s;
+                    let wr = &w_eff[o * self.in_d..(o + 1) * self.in_d];
+                    let gr = &mut self.grad[o * self.in_d..(o + 1) * self.in_d];
+                    for i in 0..self.in_d {
+                        let x_q4 = (xr[i] / x_s).round().clamp(-8.0, 7.0) * x_s;
+                        gr[i] += g_q * x_q4;
+                        dxr[i] += g_q * wr[i];
+                    }
+                }
+            } else {
+                for o in 0..self.out_d {
+                    let g = dyr[o];
+                    let wr = &w_eff[o * self.in_d..(o + 1) * self.in_d];
+                    let gr = &mut self.grad[o * self.in_d..(o + 1) * self.in_d];
+                    for i in 0..self.in_d {
+                        gr[i] += g * xr[i];
+                        dxr[i] += g * wr[i];
+                    }
                 }
             }
         }
@@ -311,7 +340,7 @@ impl LinearLayer {
             HardwareTrainMode::NoComputeBaseline => {
                 self.grad.fill(0.0);
             }
-            HardwareTrainMode::Master16Q14Ste => {
+            HardwareTrainMode::Master16Q14Ste | HardwareTrainMode::ZeroMulOnChipTrain16 => {
                 // Exact `Master16TrainCimPe` hardware 16-bit Q1.14 saturating update:
                 //   `master_q <= master_q.saturating_add((delta_i8 as i16) << 3)`
                 // 1) Update the single per-layer scalar `scale_fixed` (LSQ/BitNet dequant scale)
@@ -524,7 +553,10 @@ impl RealCausalLm {
         ) {
             for v in &mut wo.w { *v *= 0.25; }
             for v in &mut ff2.w { *v *= 0.25; }
-        } else if mode == HardwareTrainMode::Master16Q14Ste {
+        } else if matches!(
+            mode,
+            HardwareTrainMode::Master16Q14Ste | HardwareTrainMode::ZeroMulOnChipTrain16
+        ) {
             // Single per-layer right-shift (`>> 2`) residual output projection scale (0 extra per-weight bits!)
             wo.scale_fixed *= 0.25;
             ff2.scale_fixed *= 0.25;
@@ -584,10 +616,15 @@ impl RealCausalLm {
         }
 
         // 2. Pre-Norm (RMSNorm OR Zero-Mul L1ShiftNorm) + 4-Head Causal Self-Attention!
-        let use_l1_norm = mode == HardwareTrainMode::PureZeroMulAllHardware;
+        let use_l1_norm = matches!(
+            mode,
+            HardwareTrainMode::PureZeroMulAllHardware | HardwareTrainMode::ZeroMulOnChipTrain16
+        );
         let use_rope_qk = matches!(
             mode,
-            HardwareTrainMode::RopeQkZeroMulFullAttn | HardwareTrainMode::PureZeroMulAllHardware
+            HardwareTrainMode::RopeQkZeroMulFullAttn
+                | HardwareTrainMode::PureZeroMulAllHardware
+                | HardwareTrainMode::ZeroMulOnChipTrain16
         );
         let (h0_n, ir0) = if use_l1_norm {
             l1_shift_norm_forward(&h0, seq, d)
@@ -670,6 +707,7 @@ impl RealCausalLm {
                 if mode == HardwareTrainMode::TransformerTileZeroMulAttn
                     || mode == HardwareTrainMode::RopeQkZeroMulFullAttn
                     || mode == HardwareTrainMode::PureZeroMulAllHardware
+                    || mode == HardwareTrainMode::ZeroMulOnChipTrain16
                 {
                     // EXACT `SiCore-TransformerTile` real-transistor CMOS Attention formula (100% bit-exact parity!):
                     //   1) `CausalMax4`: quantize `max_s - score` onto hardware 4-LSB/octave grid (`* 4 / ln(2)`)
@@ -833,19 +871,19 @@ impl RealCausalLm {
         }
 
         // Backward pass (exact Pre-Norm + STE through quantized linear layers!)
-        let dh2_n = self.lm_head.backward(&lmx, &lmw, &dlogits, seq);
+        let dh2_n = self.lm_head.backward(&lmx, &lmw, &dlogits, seq, HardwareTrainMode::Fp32Reference);
         let dh2 = if use_l1_norm {
             l1_shift_norm_backward(&h2_n, &ir2, &dh2_n, seq, d)
         } else {
             rmsnorm_backward(&h2_n, &ir2, &dh2_n, seq, d)
         };
-        let dff_act = self.ff2.backward(&f2x, &f2w, &dh2, seq);
+        let dff_act = self.ff2.backward(&f2x, &f2w, &dh2, seq, mode);
         let dff_pre: Vec<f32> = dff_act
             .iter()
             .zip(ff_mask.iter())
             .map(|(&g, &active)| if active { g } else { 0.0 })
             .collect();
-        let dh1_n = self.ff1.backward(&f1x, &f1w, &dff_pre, seq);
+        let dh1_n = self.ff1.backward(&f1x, &f1w, &dff_pre, seq, mode);
         let dh1_ff = if use_l1_norm {
             l1_shift_norm_backward(&h1_n, &ir1, &dh1_n, seq, d)
         } else {
@@ -856,7 +894,7 @@ impl RealCausalLm {
             dh1[i] = dh2[i] + dh1_ff[i];
         }
 
-        let dctx = self.wo.backward(&ox, &ow, &dh1, seq);
+        let dctx = self.wo.backward(&ox, &ow, &dh1, seq, mode);
         let mut dq = vec![0.0f32; seq * d];
         let mut dk = vec![0.0f32; seq * d];
         let mut dv = vec![0.0f32; seq * d];
@@ -910,9 +948,9 @@ impl RealCausalLm {
             }
         }
 
-        let dh0_q = self.wq.backward(&qx, &qw, &dq, seq);
-        let dh0_k = self.wk.backward(&kx, &kw, &dk, seq);
-        let dh0_v = self.wv.backward(&vx, &vw, &dv, seq);
+        let dh0_q = self.wq.backward(&qx, &qw, &dq, seq, mode);
+        let dh0_k = self.wk.backward(&kx, &kw, &dk, seq, mode);
+        let dh0_v = self.wv.backward(&vx, &vw, &dv, seq, mode);
         let mut dh0_n = vec![0.0f32; seq * d];
         for i in 0..dh0_n.len() {
             dh0_n[i] = dh0_q[i] + dh0_k[i] + dh0_v[i];
@@ -1110,6 +1148,7 @@ pub fn run_ml_reality_benchmark(dataset_path: &str, steps: usize) -> Result<Vec<
         HardwareTrainMode::TransformerTileZeroMulAttn,
         HardwareTrainMode::RopeQkZeroMulFullAttn,
         HardwareTrainMode::PureZeroMulAllHardware,
+        HardwareTrainMode::ZeroMulOnChipTrain16,
         HardwareTrainMode::Master16Q14Ste,
         HardwareTrainMode::HyperTrain4BitMaster,
         HardwareTrainMode::Omega1BitAct2BitMaster,

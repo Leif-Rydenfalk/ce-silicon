@@ -176,6 +176,20 @@ pub const fn ref_qk_csd_mul4x8(q4_bits: u8, k8: i8) -> i16 {
     (q_signed as i16) * (k8 as i16)
 }
 
+/// Exact software reference for `GradOuterCsd8`: `sat_i8(((x4_signed as i16) * (dy8 as i16)) >> 3)`.
+#[inline]
+pub const fn ref_grad_outer_csd8(x4_bits: u8, dy8: i8) -> i8 {
+    let prod = ref_qk_csd_mul4x8(x4_bits, dy8);
+    let scaled = prod >> 3;
+    if scaled > 127 {
+        127
+    } else if scaled < -128 {
+        -128
+    } else {
+        scaled as i8
+    }
+}
+
 /// Exact software reference for `QkScoreDot4`: `sat_i8((sum_{d=0..3} (q8[d] >> 4) * k8[d]) >> 3)`.
 #[inline]
 pub const fn ref_qk_score_dot4(q8: [i8; 4], k8: [i8; 4]) -> i8 {
@@ -477,6 +491,74 @@ silicon_module! {
     }
 }
 
+silicon_module! {
+    /// Zero-Multiplier On-Chip Outer-Product Gradient Lane (`GradOuterCsdPre8`):
+    /// Computes `grad_delta = sat_i8((QkCsdMulPre(e_x, dy8) >>> 3))` using the row-shared
+    /// 7-bit CSD pre-encoded activation `e_x` (**0 hardware multipliers, 0 DSP48E2**)!
+    pub module GradOuterCsdPre8 (name = "grad_outer_csd_pre8") {
+        inputs GradOuterCsdPre8In {
+            e_x: Bus<7>,
+            dy8: Bus<8>,
+        }
+        outputs GradOuterCsdPre8Out {
+            grad_delta: Bus<8>,
+        }
+        build(cir, inp) {
+            let p12 = QkCsdMulPre::wire(
+                cir,
+                inp.e_x.0[0],
+                inp.e_x.0[1],
+                inp.e_x.0[2],
+                inp.e_x.0[3],
+                inp.e_x.0[4],
+                inp.e_x.0[5],
+                inp.e_x.0[6],
+                inp.dy8,
+            )
+            .prod12;
+            // `s9 = p12[11:3]` in `[-128, +128]`; saturate signed 9-bit -> signed 8-bit `[-128, +127]`!
+            let s8 = p12.0[11];
+            let s7 = p12.0[10];
+            let ns8 = inv(cir, s8);
+            let ns7 = inv(cir, s7);
+            let pos_ovf = and2(cir, ns8, s7);
+            let neg_ovf = and2(cir, s8, ns7);
+            let raw8 = Bus::<8>::from_fn(|i| p12.0[i + 3]);
+            let step1 = mux2_bus(cir, pos_ovf, raw8, Bus::<8>::constant(0x7F));
+            let grad_delta = mux2_bus(cir, neg_ovf, step1, Bus::<8>::constant(0x80));
+            GradOuterCsdPre8Out { grad_delta }
+        }
+    }
+}
+
+silicon_module! {
+    /// Standalone Zero-Multiplier Outer-Product Gradient Unit (`GradOuterCsd8`):
+    /// `grad_delta = sat_i8(((x4 as i16) * (dy8 as i16)) >>> 3)` (**0 multipliers, 0 DSP48E2**).
+    pub module GradOuterCsd8 (name = "grad_outer_csd8") {
+        inputs GradOuterCsd8In {
+            x4: Bus<4>,
+            dy8: Bus<8>,
+        }
+        outputs GradOuterCsd8Out {
+            grad_delta: Bus<8>,
+        }
+        build(cir, inp) {
+            let enc = QkCsdEncode4::wire(cir, inp.x4);
+            let e_x = Bus::new([
+                enc.q_neg,
+                enc.t1_en,
+                enc.t1_sel0,
+                enc.t1_sel1,
+                enc.t2_en,
+                enc.t2_sel,
+                enc.t2_sub,
+            ]);
+            let grad_delta = GradOuterCsdPre8::wire(cir, e_x, inp.dy8).grad_delta;
+            GradOuterCsd8Out { grad_delta }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +674,33 @@ mod tests {
             let exp = ref_qk_score_dot4(qv, kv);
             assert_eq!(got, exp, "QkScoreDot4 mismatch q={qv:?} k={kv:?}");
         }
+    }
+
+    #[test]
+    fn grad_outer_csd8_is_100pct_bit_exact_across_all_4096_inputs() {
+        let mut b = CircuitBuilder::new("grad_outer_csd8_test");
+        let x4 = b.input_bus::<4>("x4");
+        let dy8 = b.input_bus::<8>("dy8");
+        let out = GradOuterCsd8::wire(&mut b, x4, dy8).grad_delta;
+        b.output_bus("grad_delta", out);
+        let cir = b.build();
+        assert!(analyze_silicon(&cir).erc_passed(), "GradOuterCsd8 ERC failed");
+
+        let mut sim = FastSiliconSim::from_compiled(
+            CompiledSilicon::compile(&cir).expect("compile GradOuterCsd8"),
+        );
+        for x_bits in 0u8..16 {
+            for dy_u8 in 0u8..=255 {
+                let dy_i8 = dy_u8 as i8;
+                sim.set_bus(x4, x_bits as u64);
+                sim.set_bus(dy8, dy_u8 as u64);
+                sim.settle();
+                let got = (sim.get_bus(out) & 0xFF) as u8 as i8;
+                let exp = ref_grad_outer_csd8(x_bits, dy_i8);
+                assert_eq!(got, exp, "GradOuterCsd8 mismatch x4={x_bits:#x} dy={dy_i8}");
+            }
+        }
+        // Verify exact +128 clamping at extreme (-8 * -128 = +1024 >> 3 = +128 -> +127)!
+        assert_eq!(ref_grad_outer_csd8(0b1000, -128), 127);
     }
 }

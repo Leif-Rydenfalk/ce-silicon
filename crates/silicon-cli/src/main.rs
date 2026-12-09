@@ -7,8 +7,9 @@ use silicon_cpu::{
     emit_omega3d_sv_package, emit_rope_qk_sv_package, emit_simgrid_sv_package,
     emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package,
     emit_transformer_tile_sv_package, emit_xnorpop_sv_package, emit_zeromul_norm_sv_package,
-    format_scaling_table, program_collatz, program_factorial_and_sum, program_fibonacci,
-    prove_abs9_from_i8_formal, prove_attn_exp2_shift_mul_formal, prove_qk_csd_mul4x8_formal,
+    emit_zeromul_train_sv_package, format_scaling_table, program_collatz,
+    program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
+    prove_attn_exp2_shift_mul_formal, prove_grad_outer_csd8_formal, prove_qk_csd_mul4x8_formal,
     prove_sat_res_add8_formal, run_1000x_ai_shootout, run_3d_checkerboard_brain_sim,
     run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
     run_graphics_gpu_benchmark, run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32,
@@ -17,7 +18,7 @@ use silicon_cpu::{
     SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreLogWave,
     SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSimGrid3D,
     SiCoreSparsePodTile, SiCoreSparseRouter, SiCoreTransformerTile, SiCoreXnorPop,
-    SiCoreZeroMulNormBlock, WavePipeChip,
+    SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_llm::{
     run_imperfect_silicon_llm_experiment, run_ml_reality_benchmark,
@@ -63,6 +64,7 @@ fn main() {
         "transformer-bench" | "transformer" | "tx-tile" => cmd_transformer_bench(rest),
         "rope-qk-bench" | "rope-qk" | "rope" => cmd_rope_qk_bench(rest),
         "zeromul-norm" | "l1-norm" | "norm-bench" => cmd_zeromul_norm_bench(rest),
+        "zeromul-train" | "train-tile" | "self-train" => cmd_zeromul_train_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1377,6 +1379,14 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "grad-csd" | "zeromul-train" => {
+            let mut b = CircuitBuilder::new("GRAD_OUTER_CSD8_130NM");
+            let x4 = b.input_bus::<4>("x4");
+            let dy8 = b.input_bus::<8>("dy8");
+            let g = GradOuterCsd8::wire(&mut b, x4, dy8).grad_delta;
+            b.output_bus("grad_delta", g);
+            b.build()
+        }
         "l1-norm" | "zeromul-norm" => {
             let mut b = CircuitBuilder::new("L1_SHIFT_NORM4_130NM");
             let x0 = b.input_bus::<8>("x0");
@@ -2512,6 +2522,140 @@ fn cmd_zeromul_norm_bench(args: &[String]) {
                         };
                         println!(
                             "    {:<50} | {:>7.3} | {:>7.2} | {:>+7.3} | {:<7}",
+                            r.mode_name, r.final_val_loss, r.val_perplexity, r.gap_vs_fp32, gate
+                        );
+                    }
+                }
+            }
+            Err(e) => eprintln!("  [ML BENCH SKIPPED] {e}"),
+        }
+    }
+}
+
+fn cmd_zeromul_train_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-ZeroMulTrainTile: 100% ZERO-MULTIPLIER ON-CHIP SELF-TRAINING AI SILICON");
+
+    let t_build = Instant::now();
+    let chip = SiCoreZeroMulTrainTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreZeroMulTrainTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let (ok, fwd1, g00, m00, fwd2, yout) = chip.verify_end_to_end_self_training();
+
+    println!("  [1/4] END-TO-END ZERO-MULTIPLIER ON-CHIP SELF-TRAINING SIGN-OFF (PreNorm + CSD Outer-Grad + Master16 Q1.14):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (6x5) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Training : Self-Train=[{}] | fwd1={} -> on-chip grad_delta={} -> master 4050->{} (trit 0->+1) -> fwd2={} y_out={:?}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        fwd1, g00, m00, fwd2, yout
+    );
+
+    println!();
+    println!("  [2/4] ZERO-DEP FORMAL SAT EQUIVALENCE PROOF (`GradOuterCsd8`, ALL 2^12 = 4,096 PAIRS):");
+    let fp = prove_grad_outer_csd8_formal();
+    println!(
+        "    SAT Proof: Equiv=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Fault Caught=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/4] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_bus_all(chip.x_in[0], 64);
+        s.set_bus_all(chip.dy_in[0], 40);
+    });
+    println!(
+        "    Speed    : {} parallel ZeroMulTrainTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_zeromul_train".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_zeromul_train dir");
+    let sv = emit_zeromul_train_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write zeromul_train SV");
+    }
+    println!();
+    println!("  [4/4] EXPORTED {} IEEE-1800 SystemVerilog files -> {}/", sv.len(), out_dir);
+
+    if args.iter().any(|a| a == "--steps") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let dataset = opts
+            .data_file
+            .clone()
+            .unwrap_or_else(|| format!("{home}/.cache/ce-silicon/datasets/tinyshakespeare.txt"));
+        println!();
+        println!(
+            "  [GATE 2 REAL-DATA ML CONVERGENCE] Running {} steps on unseen held-out English ({})...",
+            opts.steps, dataset
+        );
+        match run_ml_reality_benchmark(&dataset, opts.steps) {
+            Ok(results) => {
+                println!(
+                    "    {:<54} | {:>7} | {:>7} | {:>7} | {:>7}",
+                    "Hardware Arithmetic Mode", "ValLoss", "ValPPL", "vsFP32", "Gate"
+                );
+                println!("    {}", "-".repeat(96));
+                for r in &results {
+                    if matches!(
+                        r.mode,
+                        HardwareTrainMode::NoComputeBaseline
+                            | HardwareTrainMode::Fp32Reference
+                            | HardwareTrainMode::PureZeroMulAllHardware
+                            | HardwareTrainMode::ZeroMulOnChipTrain16
+                            | HardwareTrainMode::Master16Q14Ste
+                            | HardwareTrainMode::Omega1BitAct2BitMaster
+                    ) {
+                        let gate = if r.mode == HardwareTrainMode::NoComputeBaseline {
+                            "CONTROL"
+                        } else if r.converged {
+                            "PASS"
+                        } else {
+                            "FAIL!"
+                        };
+                        println!(
+                            "    {:<54} | {:>7.3} | {:>7.2} | {:>+7.3} | {:<7}",
                             r.mode_name, r.final_val_loss, r.val_perplexity, r.gap_vs_fp32, gate
                         );
                     }
