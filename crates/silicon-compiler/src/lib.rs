@@ -55,6 +55,8 @@ pub const ZSYS_F3_NOC_AR: u32 = 2;   // 2x2 Torus NoC hop + SHARP in-network sat
 pub const ZSYS_F3_SPEC_VER: u32 = 3; // K=4 speculative draft verify + 1-cycle Paged KV rollback
 pub const ZSYS_F3_TOK_SAMP: u32 = 4; // Zero-mul Pre-LM Norm + W2A8 LM-Head + shift-temperature sampler
 pub const ZSYS_F3_BARRIER: u32 = 5;  // Fault-tolerant 4-chiplet collective barrier (`TileBarrierSync4`)
+pub const ZSYS_F3_ECC_MEM: u32 = 6;  // Extended Hamming (13,8) SEC-DED ECC + 4-bank open-page HBM/LPDDR access
+pub const ZSYS_F3_UCIE_CRC: u32 = 7; // 1-cycle UCIe 16-bit flit CRC-8-CCITT integrity & replay check
 
 /// Target silicon architecture supported by `ce-silc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +71,7 @@ pub enum TargetArch {
     SiCoreRoPEQKTile,
     SiCoreZeroMulNormBlock,
     SiCoreSoCCtrlTile,
+    SiCoreMemPhyTile,
 }
 
 /// Encode an R-type RISC-V instruction (used for `RV32I` ALU + `custom-0` Tensor ops!).
@@ -159,6 +162,12 @@ pub enum TensorOp {
         seq_len: usize,
         draft_k: usize,
         num_chiplets: usize,
+    },
+    /// SEC-DED ECC HBM/LPDDR Burst + UCIe CRC-8 Chiplet Flit Transfer (`custom-3 0x7B, f3=6..7`).
+    MemPhyEccTransfer {
+        name: String,
+        bytes: usize,
+        ucie_flits: usize,
     },
 }
 
@@ -528,6 +537,26 @@ impl SiliconCompiler {
                         "ZSYS.BARRIER x0,x27,x0  # Fault-tolerant {chiplets}-chiplet collective barrier (SAT deadlock-free)"
                     ));
                 }
+                TensorOp::MemPhyEccTransfer {
+                    name: mname,
+                    bytes,
+                    ucie_flits,
+                } => {
+                    let beats = (*bytes).max(1) as u64;
+                    let flits = (*ucie_flits).max(1) as u64;
+                    tensor_cycles += beats + flits;
+                    scalar_cycles += 1;
+                    // 13-bit SEC-DED stored per 8-bit payload + 24-bit UCIe flit+CRC8
+                    sram_bytes += beats + flits * 2;
+                    code.push(enc_r(OPCODE_CUSTOM3_ZEROMUL_SYS, 28, ZSYS_F3_ECC_MEM, 1, 2, (beats as u32) & 0x7F));
+                    asm.push(format!(
+                        "ZSYS.ECC.MEM x28,x1,x2  # {mname} Hamming(13,8) SEC-DED + 4-bank open-page ({beats}B)"
+                    ));
+                    code.push(enc_r(OPCODE_CUSTOM3_ZEROMUL_SYS, 29, ZSYS_F3_UCIE_CRC, 28, 0, (flits as u32) & 0x7F));
+                    asm.push(format!(
+                        "ZSYS.UCIE.CRC x29,x28,x0# 1-cycle GF(2) CRC-8-CCITT UCIe flit integrity ({flits} flits)"
+                    ));
+                }
             }
         }
 
@@ -735,6 +764,12 @@ impl SiliconCompiler {
                         "    // Op {idx}: FullSoCSpecServe {name} (seq={seq_len}, K={draft_k}, chiplets={num_chiplets}, 0-mul 7-chiplet SoC)"
                     );
                 }
+                TensorOp::MemPhyEccTransfer { name, bytes, ucie_flits } => {
+                    let _ = writeln!(
+                        s,
+                        "    // Op {idx}: MemPhyEccTransfer {name} ({bytes}B SEC-DED Hamming13x8 + {ucie_flits} UCIe CRC-8 flits)"
+                    );
+                }
             }
         }
         let _ = writeln!(s, "    let n = out.len().min(a.len()).min(w.len());");
@@ -891,5 +926,20 @@ mod tests {
         assert!(k.disassembly.iter().any(|l| l.starts_with("ZSYS.SPEC.VER")));
         assert!(k.disassembly.iter().any(|l| l.starts_with("ZSYS.BARRIER")));
         assert!(comp.emit_rust_rv32_zeromul_sys_intrinsics().contains(".insn r 0x7B"));
+
+        let phy_ops = [
+            TensorOp::MemPhyEccTransfer {
+                name: "hbm_ucie_burst".into(),
+                bytes: 64,
+                ucie_flits: 32,
+            },
+        ];
+        let kp = comp.compile("memphy_ecc_ucie", &phy_ops);
+        assert_eq!(
+            kp.machine_code.iter().filter(|&&w| (w & 0x7F) == OPCODE_CUSTOM3_ZEROMUL_SYS).count(),
+            2
+        );
+        assert!(kp.disassembly.iter().any(|l| l.starts_with("ZSYS.ECC.MEM")));
+        assert!(kp.disassembly.iter().any(|l| l.starts_with("ZSYS.UCIE.CRC")));
     }
 }

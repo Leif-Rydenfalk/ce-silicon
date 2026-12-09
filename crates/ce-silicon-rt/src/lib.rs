@@ -687,6 +687,88 @@ pub const fn dma_stride_step_hw(
     (next_addr, next_rem, next_busy, done_pulse)
 }
 
+/// Hardware `Hamming13x8SecDedEnc` (`ZSYS.ECC.MEM`, `custom-3 0x7B, f3=6`):
+/// Bit-exact Extended Hamming `(13, 8)` SEC-DED encoder matching `SiCore-MemPhyTile`!
+#[inline(always)]
+pub const fn hamming13x8_encode_hw(data: u8) -> u16 {
+    let d0 = (data >> 0) & 1;
+    let d1 = (data >> 1) & 1;
+    let d2 = (data >> 2) & 1;
+    let d3 = (data >> 3) & 1;
+    let d4 = (data >> 4) & 1;
+    let d5 = (data >> 5) & 1;
+    let d6 = (data >> 6) & 1;
+    let d7 = (data >> 7) & 1;
+    let p1 = d0 ^ d1 ^ d3 ^ d4 ^ d6;
+    let p2 = d0 ^ d2 ^ d3 ^ d5 ^ d6;
+    let p4 = d1 ^ d2 ^ d3 ^ d7;
+    let p8 = d4 ^ d5 ^ d6 ^ d7;
+    let cw12: u16 = ((p1 as u16) << 1)
+        | ((p2 as u16) << 2)
+        | ((d0 as u16) << 3)
+        | ((p4 as u16) << 4)
+        | ((d1 as u16) << 5)
+        | ((d2 as u16) << 6)
+        | ((d3 as u16) << 7)
+        | ((p8 as u16) << 8)
+        | ((d4 as u16) << 9)
+        | ((d5 as u16) << 10)
+        | ((d6 as u16) << 11)
+        | ((d7 as u16) << 12);
+    let p0 = (cw12.count_ones() & 1) as u16;
+    cw12 | p0
+}
+
+/// Hardware `Hamming13x8SecDedDec` (`ZSYS.ECC.MEM`, `custom-3 0x7B, f3=6`):
+/// Returns `(decoded_data, syndrome, sec_corrected, ded_err)` bit-exact with `SiCore-MemPhyTile`!
+#[inline(always)]
+pub const fn hamming13x8_decode_hw(rx13: u16) -> (u8, u8, bool, bool) {
+    let r = rx13 & 0x1FFF;
+    let b0 = ((r >> 1) & 1) as u8;
+    let b1 = ((r >> 2) & 1) as u8;
+    let b2 = ((r >> 3) & 1) as u8;
+    let b3 = ((r >> 4) & 1) as u8;
+    let b4 = ((r >> 5) & 1) as u8;
+    let b5 = ((r >> 6) & 1) as u8;
+    let b6 = ((r >> 7) & 1) as u8;
+    let b7 = ((r >> 8) & 1) as u8;
+    let b8 = ((r >> 9) & 1) as u8;
+    let b9 = ((r >> 10) & 1) as u8;
+    let b10 = ((r >> 11) & 1) as u8;
+    let b11 = ((r >> 12) & 1) as u8;
+    let s0 = b0 ^ b2 ^ b4 ^ b6 ^ b8 ^ b10;
+    let s1 = b1 ^ b2 ^ b5 ^ b6 ^ b9 ^ b10;
+    let s2 = b3 ^ b4 ^ b5 ^ b6 ^ b11;
+    let s3 = b7 ^ b8 ^ b9 ^ b10 ^ b11;
+    let syn = s0 | (s1 << 1) | (s2 << 2) | (s3 << 3);
+    let overall = (r.count_ones() & 1) != 0;
+    let ded = (syn != 0) && !overall;
+    let data = (b2 ^ ((overall && syn == 3) as u8))
+        | ((b4 ^ ((overall && syn == 5) as u8)) << 1)
+        | ((b5 ^ ((overall && syn == 6) as u8)) << 2)
+        | ((b6 ^ ((overall && syn == 7) as u8)) << 3)
+        | ((b8 ^ ((overall && syn == 9) as u8)) << 4)
+        | ((b9 ^ ((overall && syn == 10) as u8)) << 5)
+        | ((b10 ^ ((overall && syn == 11) as u8)) << 6)
+        | ((b11 ^ ((overall && syn == 12) as u8)) << 7);
+    (data, syn, overall, ded)
+}
+
+/// Hardware `Crc8FlitCheck16` (`ZSYS.UCIE.CRC`, `custom-3 0x7B, f3=7`):
+/// Exact MSB-first CRC-8-CCITT (`poly = 0x07`) over a 16-bit UCIe chiplet flit!
+#[inline(always)]
+pub const fn crc8_flit16_hw(flit16: u16) -> u8 {
+    let mut crc: u8 = 0;
+    let mut bit: i32 = 15;
+    while bit >= 0 {
+        let in_bit = ((flit16 >> (bit as u32)) & 1) as u8;
+        let fb = ((crc >> 7) & 1) ^ in_bit;
+        crc = (crc << 1) ^ if fb != 0 { 0x07 } else { 0x00 };
+        bit -= 1;
+    }
+    crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,5 +859,15 @@ mod tests {
         assert_eq!(a1, 0);
         let (addr, rem, busy, done) = dma_stride_step_hw(0x100, 3, true, false, 0, 0x20, 0);
         assert_eq!((addr, rem, busy, done), (0x120, 2, true, false));
+
+        // Verify SEC-DED Hamming(13,8) + UCIe CRC-8 runtime parity
+        let cw = hamming13x8_encode_hw(0x60);
+        let (d_sec, _, sec, ded) = hamming13x8_decode_hw(cw ^ (1 << 7));
+        assert_eq!((d_sec, sec, ded), (0x60, true, false));
+        let (_, _, sec2, ded2) = hamming13x8_decode_hw(cw ^ (1 << 3) ^ (1 << 9));
+        assert_eq!((sec2, ded2), (false, true));
+        assert_eq!(crc8_flit16_hw(0x0001), 0x07);
+        assert_eq!(crc8_flit16_hw(0x0002), 0x0E);
+        assert_eq!(crc8_flit16_hw(0xA55A) ^ crc8_flit16_hw(0x0040), crc8_flit16_hw(0xA51A));
     }
 }
