@@ -6,7 +6,8 @@
 use silicon_core::prelude::*;
 use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
-    MiniTpu3D, SiCore64, SiCore8, WavePipeChip,
+    MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreEdge30, SiCoreRoPEQKTile,
+    SiCoreTransformerTile, WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
@@ -25,6 +26,10 @@ enum ActiveChip {
     NvidiaSm(MiniNvidiaSm),
     Cpu64(SiCore64),
     Gpu64(MiniGpu64),
+    Edge30(SiCoreEdge30),
+    AttnCore(SiCoreAttnCore),
+    TransformerTile(SiCoreTransformerTile),
+    RopeQkTile(SiCoreRoPEQKTile),
 }
 
 struct SignOffWasmApp {
@@ -76,7 +81,11 @@ impl SignOffWasmApp {
             5 => ActiveChip::IntelVCache(MiniIntelCore::build()),
             6 => ActiveChip::NvidiaSm(MiniNvidiaSm::build()),
             7 => ActiveChip::Cpu64(SiCore64::build()),
-            _ => ActiveChip::Gpu64(MiniGpu64::build()),
+            8 => ActiveChip::Gpu64(MiniGpu64::build()),
+            9 => ActiveChip::Edge30(SiCoreEdge30::build()),
+            10 => ActiveChip::AttnCore(SiCoreAttnCore::build()),
+            11 => ActiveChip::TransformerTile(SiCoreTransformerTile::build()),
+            _ => ActiveChip::RopeQkTile(SiCoreRoPEQKTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -89,6 +98,10 @@ impl SignOffWasmApp {
             ActiveChip::NvidiaSm(n) => (&n.circuit, n.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::Cpu64(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 0.0),
             ActiveChip::Gpu64(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::Edge30(e) => (&e.circuit, e.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::AttnCore(a) => (&a.circuit, a.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::TransformerTile(t) => (&t.circuit, t.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::RopeQkTile(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -151,6 +164,10 @@ impl SignOffWasmApp {
             ActiveChip::NvidiaSm(n) => &n.circuit,
             ActiveChip::Cpu64(c) => &c.circuit,
             ActiveChip::Gpu64(g) => &g.circuit,
+            ActiveChip::Edge30(e) => &e.circuit,
+            ActiveChip::AttnCore(a) => &a.circuit,
+            ActiveChip::TransformerTile(t) => &t.circuit,
+            ActiveChip::RopeQkTile(r) => &r.circuit,
         }
     }
 
@@ -229,6 +246,69 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(g.clk);
                 }
+                ActiveChip::Edge30(e) => {
+                    for i in 0..4 {
+                        self.sim.set_bus(e.act_west[i], s.wrapping_add((i as u8) * 19) as u64);
+                        self.sim.set_bus(e.router_scores[i], (s.wrapping_mul((i as u8) + 3)) as u64);
+                    }
+                    self.sim.set_input(e.kv_we, (s & 3) == 0);
+                    self.sim.set_bus(e.kv_waddr, (s & 3) as u64);
+                    self.sim.set_bus(e.kv_wdata, s as u64);
+                    self.sim.set_bus(e.kv_raddr_a, ((s >> 1) & 3) as u64);
+                    self.sim.set_bus(e.kv_raddr_b, ((s >> 2) & 3) as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(e.clk);
+                }
+                ActiveChip::AttnCore(a) => {
+                    self.sim.set_bus(a.causal_mask, 0b0111 | (((s & 1) as u64) << 3));
+                    for k in 0..4 {
+                        self.sim.set_bus(a.scores[k], s.wrapping_add((k as u8) * 11) as u64);
+                        for d in 0..4 {
+                            self.sim.set_bus(a.v_in[d][k], s.wrapping_mul((d as u8) + 2).wrapping_add(k as u8) as u64);
+                        }
+                    }
+                    self.sim.set_input(a.kv_we, (s & 3) == 0);
+                    self.sim.set_bus(a.kv_waddr, (s & 3) as u64);
+                    self.sim.set_bus(a.kv_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(a.clk);
+                }
+                ActiveChip::TransformerTile(t) => {
+                    self.sim.set_bus(t.causal_mask, 0b0111);
+                    for i in 0..4 {
+                        self.sim.set_bus(t.x_in[i], s.wrapping_add((i as u8) * 7) as u64);
+                        self.sim.set_bus(t.attn_scores[i], s.wrapping_add((i as u8) * 9) as u64);
+                        self.sim.set_bus(t.moe_scores[i], s.wrapping_mul((i as u8) + 5) as u64);
+                        for k in 0..4 {
+                            self.sim.set_bus(t.v_in[i][k], s.wrapping_add((i as u8 * 4 + k as u8) * 3) as u64);
+                        }
+                    }
+                    self.sim.set_input(t.kv_we, (s & 3) == 0);
+                    self.sim.set_bus(t.kv_waddr, (s & 3) as u64);
+                    self.sim.set_bus(t.kv_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(t.clk);
+                }
+                ActiveChip::RopeQkTile(r) => {
+                    let is_k = (s & 3) == 0;
+                    self.sim.set_input(r.k_we, is_k);
+                    self.sim.set_bus(r.k_waddr, ((s >> 2) & 3) as u64);
+                    self.sim.set_bus(r.pos_q_lo, (s & 31) as u64);
+                    self.sim.set_bus(r.pos_q_hi, (s.wrapping_add(7) & 31) as u64);
+                    self.sim.set_bus(r.pos_k_lo, (s.wrapping_add(3) & 31) as u64);
+                    self.sim.set_bus(r.pos_k_hi, (s.wrapping_add(11) & 31) as u64);
+                    self.sim.set_bus(r.causal_mask, 0b0111);
+                    for d in 0..4 {
+                        self.sim.set_bus(r.q_in[d], s.wrapping_add((d as u8) * 17) as u64);
+                        self.sim.set_bus(r.k_in[d], s.wrapping_add((d as u8) * 13) as u64);
+                        self.sim.set_bus(r.x_in[d], s.wrapping_add((d as u8) * 5) as u64);
+                        for k in 0..4 {
+                            self.sim.set_bus(r.v_in[d][k], s.wrapping_add((d as u8 * 4 + k as u8) * 3) as u64);
+                        }
+                    }
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(r.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -256,7 +336,11 @@ impl SignOffWasmApp {
             5 => 2.0,  // 2-lane SIMD Intel/AMD core
             6 => 20.0, // 4 CUDA + 16 Tensor ops/cycle
             7 => 2.0,  // 64-bit CPU + FP8 unit
-            _ => 3.0,  // 2x 64-bit CUDA + FP8
+            8 => 3.0,  // 2x 64-bit CUDA + FP8
+            9 => 32.0, // SiCore-Edge30 4x4 W2A8/1.58b Sparse MoE
+            10 => 24.0, // SiCore-AttnCore 0-Mul FlashAttention
+            11 => 56.0, // SiCore-TransformerTile Full Transformer Layer
+            _ => 48.0, // SiCore-RoPEQKTile CORDIC RoPE + CSD Q*K^T + FlashAttn
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -444,6 +528,65 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_bus(g.warp_mask, 0b11);
             sim.settle();
             sim.set_input(g.rst_n, true);
+            sim.settle();
+        }
+        ActiveChip::Edge30(e) => {
+            sim.set_input(e.clk, false);
+            sim.set_input(e.rst_n, false);
+            sim.set_input(e.w2_mode, true);
+            sim.set_input(e.do_relu, true);
+            sim.set_input(e.override_dense, false);
+            sim.settle();
+            sim.clock_tick(e.clk);
+            sim.set_input(e.rst_n, true);
+            sim.set_input(e.load_w, true);
+            for r in 0..4 {
+                sim.set_bus(e.w_row_sel, r as u64);
+                for c in 0..4 {
+                    sim.set_bus(e.w_in_col[c], if (r + c) % 2 == 0 { 1 } else { 2 });
+                }
+                sim.clock_tick(e.clk);
+            }
+            sim.set_input(e.load_w, false);
+            sim.settle();
+        }
+        ActiveChip::AttnCore(a) => {
+            sim.set_input(a.clk, false);
+            sim.set_input(a.rst_n, false);
+            sim.set_bus(a.causal_mask, 0b0111);
+            sim.settle();
+            sim.clock_tick(a.clk);
+            sim.set_input(a.rst_n, true);
+            sim.settle();
+        }
+        ActiveChip::TransformerTile(t) => {
+            sim.set_input(t.clk, false);
+            sim.set_input(t.rst_n, false);
+            sim.set_input(t.w2_mode, true);
+            sim.set_input(t.do_relu, true);
+            sim.set_input(t.override_dense, false);
+            sim.settle();
+            sim.clock_tick(t.clk);
+            sim.set_input(t.rst_n, true);
+            sim.set_input(t.load_w, true);
+            for r in 0..4 {
+                sim.set_bus(t.w_row_sel, r as u64);
+                for c in 0..4 {
+                    sim.set_bus(t.w_in_col[c], if r % 2 == 0 { 1 } else { 2 });
+                }
+                sim.clock_tick(t.clk);
+            }
+            sim.set_input(t.load_w, false);
+            sim.settle();
+        }
+        ActiveChip::RopeQkTile(r) => {
+            sim.set_input(r.clk, false);
+            sim.set_input(r.rst_n, false);
+            sim.set_input(r.k_we, false);
+            sim.set_bus(r.causal_mask, 0b0111);
+            sim.settle();
+            sim.clock_tick(r.clk);
+            sim.set_input(r.rst_n, true);
             sim.settle();
         }
     }

@@ -18,6 +18,7 @@ pub const OPCODE_STORE: u32 = 0x23;
 pub const OPCODE_BRANCH: u32 = 0x63;
 pub const OPCODE_CUSTOM0_TENSOR: u32 = 0x0B; // Standard RISC-V custom-0 extension space!
 pub const OPCODE_CUSTOM1_SPARSE_CIM: u32 = 0x2B; // Standard RISC-V custom-1 extension space!
+pub const OPCODE_CUSTOM2_ZEROMUL_LLM: u32 = 0x5B; // Standard RISC-V custom-2 extension space!
 
 /// `custom-0` funct3 encodings for our `SiCore-AI32` Tensor Engine:
 pub const TENSOR_F3_LOAD_W4: u32 = 0; // Load 4x4 packed 4-bit signed weight tile into MXU
@@ -34,6 +35,16 @@ pub const CIM_F3_MAC: u32 = 2;        // Zero-multiplier 1.58-bit ternary CIM fo
 pub const CIM_F3_M16_BWD: u32 = 3;    // Bi-directional backward pass `W^T * dy` on `SiCore-Master16Train`
 pub const CIM_F3_M16_UPD: u32 = 4;    // In-cell 16-bit Q1.14 saturating master-weight + live STE update!
 
+/// `custom-2` (`0x5B`) funct3 encodings for our Zero-Multiplier LLM Transformer Engines
+/// (`SiCore-Edge30`, `SiCore-AttnCore`, `SiCore-TransformerTile`, `SiCore-RoPEQKTile`):
+pub const ZLLM_F3_ROPE_CORDIC: u32 = 0; // 3-stage shift-add CORDIC RoPE rotation (0 mul, 0 sin/cos LUT!)
+pub const ZLLM_F3_QK_CSD4X8: u32 = 1;   // 2-term CSD INT4xINT8 scaled Q*K^T dot-product (0 mul, 0 DSP48E2!)
+pub const ZLLM_F3_ATTN_EXP2: u32 = 2;   // CausalMax4 + AttnExp2ShiftMul power-of-2 softmax + barrel-shift P*V
+pub const ZLLM_F3_NORM_RECIP: u32 = 3;  // Zero-divider Pow2RecipNorm18 + SatResAdd8 residual skip
+pub const ZLLM_F3_MOE_ROUTE: u32 = 4;   // On-chip Top-2/4 Sparse MoE expert bank router (Edge30MoeRouter)
+pub const ZLLM_F3_MOE_W2A8: u32 = 5;    // Zero-multiplier W2A8 {-1,0,+1,+2} / 1.58b systolic FFN + ReLUQ + Res
+pub const ZLLM_F3_KV_ACCESS: u32 = 6;   // Tier-1 SoIC-X stacked SRAM KV-cache read/write (< 15 um TSV!)
+
 /// Target silicon architecture supported by `ce-silc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetArch {
@@ -41,6 +52,10 @@ pub enum TargetArch {
     SiCoreHyperCim,
     SiCoreSparsePod,
     SiCoreMaster16Train,
+    SiCoreEdge30,
+    SiCoreAttnCore,
+    SiCoreTransformerTile,
+    SiCoreRoPEQKTile,
 }
 
 /// Encode an R-type RISC-V instruction (used for `RV32I` ALU + `custom-0` Tensor ops!).
@@ -104,6 +119,23 @@ pub enum TensorOp {
         name: String,
         rows: usize,
         cols: usize,
+    },
+    /// Complete Zero-Multiplier Raw `(Q,K,V)` Attention Block (`SiCore-RoPEQKTile` + `SiCore-AttnCore`):
+    /// CORDIC RoPE -> 2-Term CSD `Q·K^T` -> Causal Exp2 FlashAttention -> `Pow2RecipNorm18` + Residual!
+    RopeQkFlashAttn {
+        name: String,
+        seq_len: usize,
+        head_dim: usize,
+        n_heads: usize,
+    },
+    /// Zero-Multiplier Top-K Sparse MoE W2A8 `{-1, 0, +1, +2}` / 1.58b FFN + Residual (`SiCore-Edge30` / `SiCore-TransformerTile`).
+    SparseMoeW2A8Ffn {
+        name: String,
+        d_model: usize,
+        d_ff: usize,
+        active_experts: usize,
+        total_experts: usize,
+        residual_skip: bool,
     },
 }
 
@@ -331,6 +363,91 @@ impl SiliconCompiler {
                     code.push(enc_r(OPCODE_CUSTOM1_SPARSE_CIM, 0, CIM_F3_M16_UPD, 1, 3, 0));
                     asm.push("TM16.UPD [x1], x3    # in-cell 16b Q1.14 saturating update + live STE trit".into());
                 }
+                TensorOp::RopeQkFlashAttn {
+                    name: lname,
+                    seq_len,
+                    head_dim,
+                    n_heads,
+                } => {
+                    // Zero-multiplier CORDIC RoPE + 4x4 CSD Q*K^T + FlashAttn Exp2 + Pow2RecipNorm18!
+                    let qk_tiles = (*n_heads * seq_len.div_ceil(ts) * head_dim.div_ceil(ts)) as u64;
+                    let rope_pairs = (*n_heads * (*head_dim / 2).max(1)) as u64;
+                    total_macs += (*n_heads * *seq_len * *head_dim * 2) as u64;
+                    // Pipelined 4-stage tile: 1 cycle RoPE + qk_tiles*(2 cycles QK+Exp2) + 1 cycle RecipNorm+Res
+                    tensor_cycles += rope_pairs.div_ceil(2) + qk_tiles * 2 + (*n_heads as u64);
+                    scalar_cycles += 2; // position angle code & causal mask setup
+                    // Tier-1 SoIC-X KV-SRAM holds INT8 K+V (`2 * seq_len * head_dim * n_heads` bytes)
+                    sram_bytes += (*n_heads * *seq_len * *head_dim * 2) as u64;
+
+                    code.push(enc_r(
+                        OPCODE_CUSTOM2_ZEROMUL_LLM,
+                        16,
+                        ZLLM_F3_ROPE_CORDIC,
+                        2,
+                        1,
+                        (*head_dim as u32) & 0x7F,
+                    ));
+                    asm.push(format!(
+                        "ZROPE.CORDIC x16,x2,x1 # {lname} 3-stage shift-add CORDIC RoPE ({n_heads}h x d={head_dim})"
+                    ));
+                    code.push(enc_r(OPCODE_CUSTOM2_ZEROMUL_LLM, 17, ZLLM_F3_KV_ACCESS, 16, 1, 1));
+                    asm.push("ZKV.SRAM     x17,x16,x1 # write/read Tier-1 SoIC-X KV-SRAM".into());
+                    code.push(enc_r(
+                        OPCODE_CUSTOM2_ZEROMUL_LLM,
+                        18,
+                        ZLLM_F3_QK_CSD4X8,
+                        16,
+                        17,
+                        (*seq_len as u32) & 0x7F,
+                    ));
+                    asm.push(format!(
+                        "ZQK.CSD4X8   x18,x16,x17 # 2-term CSD INT4xINT8 Q*K^T (ctx={seq_len}, 0 mul)"
+                    ));
+                    code.push(enc_r(OPCODE_CUSTOM2_ZEROMUL_LLM, 19, ZLLM_F3_ATTN_EXP2, 18, 17, 1));
+                    asm.push("ZATTN.EXP2   x19,x18,x17 # CausalMax4 + Exp2 barrel-shift P*V (0 mul)".into());
+                    code.push(enc_r(OPCODE_CUSTOM2_ZEROMUL_LLM, 20, ZLLM_F3_NORM_RECIP, 19, 2, 1));
+                    asm.push("ZNORM.RECIP  x20,x19,x2  # Pow2RecipNorm18 + SatResAdd8 skip (0 div)".into());
+                }
+                TensorOp::SparseMoeW2A8Ffn {
+                    name: lname,
+                    d_model,
+                    d_ff,
+                    active_experts,
+                    total_experts,
+                    residual_skip,
+                } => {
+                    let eff_ff = (*d_ff * (*active_experts).max(1)) / (*total_experts).max(1);
+                    let ffn_tiles = (d_model.div_ceil(ts) * eff_ff.div_ceil(ts) * 2) as u64;
+                    total_macs += (*d_model * eff_ff * 2) as u64;
+                    tensor_cycles += 1 + ffn_tiles * (ts as u64 + 1);
+                    scalar_cycles += 2;
+                    // 2-bit W2A8 weights = 0.25 bytes/weight!
+                    sram_bytes += ((*d_model * eff_ff * 2).div_ceil(4) + *d_model * 2) as u64;
+
+                    code.push(enc_r(
+                        OPCODE_CUSTOM2_ZEROMUL_LLM,
+                        21,
+                        ZLLM_F3_MOE_ROUTE,
+                        20,
+                        1,
+                        (*active_experts as u32) & 0x7F,
+                    ));
+                    asm.push(format!(
+                        "ZMOE.ROUTE   x21,x20,x1 # {lname} Top-{active_experts}/{total_experts} Sparse MoE router"
+                    ));
+                    code.push(enc_r(
+                        OPCODE_CUSTOM2_ZEROMUL_LLM,
+                        22,
+                        ZLLM_F3_MOE_W2A8,
+                        20,
+                        21,
+                        if *residual_skip { 1 } else { 0 },
+                    ));
+                    asm.push(format!(
+                        "ZMOE.W2A8    x22,x20,x21 # W2A8 {{-1,0,+1,+2}} FFN + ReLUQ + Res(skip={}) ({ffn_tiles} tiles)",
+                        *residual_skip as u8
+                    ));
+                }
             }
         }
 
@@ -407,6 +524,32 @@ impl SiliconCompiler {
         s
     }
 
+    /// Generate a `#![no_std]` Rust intrinsic header for `rustc --target riscv32i-unknown-none-elf`
+    /// targeting our Zero-Multiplier Transformer Engine (`custom-2` `0x5B`: `ZROPE.CORDIC`,
+    /// `ZQK.CSD4X8`, `ZATTN.EXP2`, `ZNORM.RECIP`, `ZMOE.ROUTE`, `ZMOE.W2A8`, `ZKV.SRAM`)!
+    pub fn emit_rust_rv32_zeromul_llm_intrinsics(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "// Auto-generated by silicon-compiler (ce-silc) for SiCore-RoPEQKTile + SiCore-TransformerTile (RV32I + custom-2 0x5B)");
+        let _ = writeln!(s, "#![no_std]");
+        let _ = writeln!(s, "#[inline(always)]");
+        let _ = writeln!(s, "pub unsafe fn zllm_transformer_layer(qkv_ptr: *const i8, w_ptr: *const u8, out_ptr: *mut i8) {{");
+        let _ = writeln!(s, "    #[cfg(target_arch = \"riscv32\")]");
+        let _ = writeln!(s, "    core::arch::asm!(");
+        let _ = writeln!(s, "        \".insn r 0x5B, 0, 4, x16, {{qkv}}, x0\",  // ZROPE.CORDIC (0 mul)");
+        let _ = writeln!(s, "        \".insn r 0x5B, 6, 1, x17, x16, x0\",      // ZKV.SRAM (Tier-1 SoIC-X)");
+        let _ = writeln!(s, "        \".insn r 0x5B, 1, 4, x18, x16, x17\",     // ZQK.CSD4X8 (2-term CSD)");
+        let _ = writeln!(s, "        \".insn r 0x5B, 2, 1, x19, x18, x17\",     // ZATTN.EXP2 (0 mul P*V)");
+        let _ = writeln!(s, "        \".insn r 0x5B, 3, 1, x20, x19, {{qkv}}\", // ZNORM.RECIP + SatResAdd8 (0 div)");
+        let _ = writeln!(s, "        \".insn r 0x5B, 4, 2, x21, x20, {{w}}\",   // ZMOE.ROUTE (Top-2/4 MoE)");
+        let _ = writeln!(s, "        \".insn r 0x5B, 5, 1, x22, x20, x21\",     // ZMOE.W2A8 + ReLUQ + Res");
+        let _ = writeln!(s, "        \".insn r 0x0B, 4, 0, x0, {{out}}, x22\",  // TSTORE -> SRAM");
+        let _ = writeln!(s, "        qkv = in(reg) qkv_ptr, w = in(reg) w_ptr, out = in(reg) out_ptr");
+        let _ = writeln!(s, "    );");
+        let _ = writeln!(s, "    let _ = (qkv_ptr, w_ptr, out_ptr);");
+        let _ = writeln!(s, "}}");
+        s
+    }
+
     /// Emit a Verilog `$readmemh`-compatible 32-bit ROM hex image for `SiCore-AI32` instruction memory.
     pub fn emit_rom_hex(&self, kernel: &CompiledKernel) -> String {
         let mut s = String::new();
@@ -463,6 +606,18 @@ impl SiliconCompiler {
                     let _ = writeln!(
                         s,
                         "    // Op {idx}: Master16SteUpdate {name} ({rows}x{cols} in-cell Q1.14 STE)"
+                    );
+                }
+                TensorOp::RopeQkFlashAttn { name, seq_len, head_dim, n_heads } => {
+                    let _ = writeln!(
+                        s,
+                        "    // Op {idx}: RopeQkFlashAttn {name} (0-mul CORDIC RoPE + CSD Q*K^T + Exp2Attn: seq={seq_len}, hd={head_dim}, h={n_heads})"
+                    );
+                }
+                TensorOp::SparseMoeW2A8Ffn { name, d_model, d_ff, active_experts, total_experts, residual_skip } => {
+                    let _ = writeln!(
+                        s,
+                        "    // Op {idx}: SparseMoeW2A8Ffn {name} (d={d_model}, ff={d_ff}, top-{active_experts}/{total_experts}, skip={residual_skip})"
                     );
                 }
             }
@@ -541,5 +696,41 @@ mod tests {
         assert!(k.total_macs > 0);
         // 5-trit/byte + stationary master16 keeps SRAM traffic compact!
         assert!(k.sram_bytes_moved < 10_000);
+    }
+
+    #[test]
+    fn test_compile_custom2_zeromul_transformer_layer() {
+        let comp = SiliconCompiler::default();
+        let ops = [
+            TensorOp::RopeQkFlashAttn {
+                name: "self_attn_0mul".into(),
+                seq_len: 32,
+                head_dim: 64,
+                n_heads: 4,
+            },
+            TensorOp::SparseMoeW2A8Ffn {
+                name: "moe_ffn_w2a8".into(),
+                d_model: 256,
+                d_ff: 1024,
+                active_experts: 2,
+                total_experts: 4,
+                residual_skip: true,
+            },
+        ];
+        let k = comp.compile("zeromul_llama_layer", &ops);
+        let custom2_cnt = k
+            .machine_code
+            .iter()
+            .filter(|&&w| (w & 0x7F) == OPCODE_CUSTOM2_ZEROMUL_LLM)
+            .count();
+        assert_eq!(custom2_cnt, 7, "Expected all 7 custom-2 zero-mul LLM instructions");
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZROPE.CORDIC")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZQK.CSD4X8")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZATTN.EXP2")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZNORM.RECIP")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZMOE.ROUTE")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZMOE.W2A8")));
+        assert!(k.tensor_utilization_pct() > 95.0);
+        assert!(comp.emit_rust_rv32_zeromul_llm_intrinsics().contains(".insn r 0x5B"));
     }
 }

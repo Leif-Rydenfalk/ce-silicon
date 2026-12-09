@@ -214,6 +214,282 @@ pub fn matmul_tile_4x4_master16_train(
     }
 }
 
+// =================================================================================================
+// RISC-V `custom-2` (`0x5B`) Zero-Multiplier LLM Transformer Runtime (`SiCore-RoPEQKTile` +
+// `SiCore-TransformerTile` + `SiCore-Edge30`) — 100% `#![no_std]`, Bit-Exact with Static CMOS!
+// =================================================================================================
+
+#[inline(always)]
+const fn clamp_i16_to_i8(v: i16) -> i8 {
+    if v > 127 {
+        127
+    } else if v < -128 {
+        -128
+    } else {
+        v as i8
+    }
+}
+
+/// Hardware `RopeCordicPair8` (`ZROPE.CORDIC`, `custom-2 0x5B, f3=0`):
+/// 3-stage shift-add CORDIC RoPE rotation (0 multipliers, 0 sin/cos LUT ROMs, 0.19% gain fidelity).
+#[inline(always)]
+pub fn rope_cordic_pair8_hw(x: i8, y: i8, angle5: u8) -> (i8, i8) {
+    #[cfg(target_arch = "riscv32")]
+    unsafe {
+        let packed_in = ((x as u8) as u32) | (((y as u8) as u32) << 8);
+        let packed_out: u32;
+        core::arch::asm!(
+            ".insn r 0x5B, 0, 0, {out}, {inp}, {ang}", // ZROPE.CORDIC
+            inp = in(reg) packed_in,
+            ang = in(reg) (angle5 as u32),
+            out = lateout(reg) packed_out,
+            options(nomem, nostack)
+        );
+        return ((packed_out & 0xFF) as u8 as i8, ((packed_out >> 8) & 0xFF) as u8 as i8);
+    }
+
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        let x10 = x as i16;
+        let y10 = y as i16;
+        let (x0, y0) = match (angle5 >> 3) & 3 {
+            0 => (x10, y10),
+            1 => (-y10, x10),
+            2 => (-x10, -y10),
+            _ => (y10, -x10),
+        };
+        let d1 = ((angle5 >> 2) & 1) != 0;
+        let x1 = if d1 { x0 - (y0 >> 1) } else { x0 + (y0 >> 1) };
+        let y1 = if d1 { y0 + (x0 >> 1) } else { y0 - (x0 >> 1) };
+
+        let d2 = ((angle5 >> 1) & 1) != 0;
+        let x2 = if d2 { x1 - (y1 >> 2) } else { x1 + (y1 >> 2) };
+        let y2 = if d2 { y1 + (x1 >> 2) } else { y1 - (x1 >> 2) };
+
+        let d3 = (angle5 & 1) != 0;
+        let x3 = if d3 { x2 - (y2 >> 3) } else { x2 + (y2 >> 3) };
+        let y3 = if d3 { y2 + (x2 >> 3) } else { y2 - (x2 >> 3) };
+
+        let xc = (x3 - (x3 >> 3)) - (x3 >> 6);
+        let yc = (y3 - (y3 >> 3)) - (y3 >> 6);
+        (clamp_i16_to_i8(xc), clamp_i16_to_i8(yc))
+    }
+}
+
+/// Hardware `QkScoreDot4` (`ZQK.CSD4X8`, `custom-2 0x5B, f3=1`):
+/// 100% bit-exact 2-term CSD `INT4×INT8` scaled `Q·K^T` dot-product (`>>> 3`, saturated to INT8).
+#[inline(always)]
+pub fn qk_score_dot4_csd_hw(q8: &[i8; 4], k8: &[i8; 4]) -> i8 {
+    #[cfg(target_arch = "riscv32")]
+    unsafe {
+        let sc: u32;
+        core::arch::asm!(
+            ".insn r 0x5B, 1, 4, {out}, {q}, {k}", // ZQK.CSD4X8
+            q = in(reg) q8.as_ptr(),
+            k = in(reg) k8.as_ptr(),
+            out = lateout(reg) sc,
+            options(nostack)
+        );
+        return (sc & 0xFF) as u8 as i8;
+    }
+
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        let mut acc: i16 = 0;
+        let mut d = 0usize;
+        while d < 4 {
+            let q4 = (q8[d] >> 4) as i16;
+            acc += q4 * (k8[d] as i16);
+            d += 1;
+        }
+        clamp_i16_to_i8(acc >> 3)
+    }
+}
+
+/// Hardware `Pow2RecipNorm18` (`ZNORM.RECIP` core): exact zero-divider priority-encoder shift + `0.75×` half-bit!
+#[inline(always)]
+pub const fn pow2_recip_norm18_hw(num18: i32, den10: u16) -> i8 {
+    let den = den10 & 0x3FF;
+    if den == 0 {
+        return 0;
+    }
+    let msb = 15u32 - (den.leading_zeros());
+    let half_bit = msb >= 1 && ((den >> (msb - 1)) & 1) != 0;
+    let q_base = num18 >> msb;
+    let q_ref = if half_bit { q_base - (q_base >> 2) } else { q_base };
+    if q_ref > 127 {
+        127
+    } else if q_ref < -128 {
+        -128
+    } else {
+        q_ref as i8
+    }
+}
+
+/// Hardware `SatResAdd8`: saturating signed INT8 residual add (`sat_i8(a + b)`).
+#[inline(always)]
+pub const fn sat_res_add8_hw(a: i8, b: i8) -> i8 {
+    a.saturating_add(b)
+}
+
+/// Hardware `CausalMax4 + AttnExp2ShiftMul + Pow2RecipNorm18 + SatResAdd8`
+/// (`ZATTN.EXP2` + `ZNORM.RECIP`, `custom-2 0x5B, f3=2..3`).
+/// Returns `(p_sum_q, attn_norm[4], h_attn[4])` bit-exact with `SiCore-RoPEQKTile` & `SiCore-TransformerTile`!
+#[inline(always)]
+pub fn flash_attn_exp2_recip_norm_hw(
+    scores: &[i8; 4],
+    causal_mask: u8,
+    v: &[[i8; 4]; 4],
+    x_in: &[i8; 4],
+) -> (u16, [i8; 4], [i8; 4]) {
+    let mut ms = [-128i8; 4];
+    let mut k = 0;
+    while k < 4 {
+        if ((causal_mask >> k) & 1) != 0 {
+            ms[k] = scores[k];
+        }
+        k += 1;
+    }
+    let m01 = if ms[0] >= ms[1] { ms[0] } else { ms[1] };
+    let m23 = if ms[2] >= ms[3] { ms[2] } else { ms[3] };
+    let s_max = if m01 >= m23 { m01 } else { m23 };
+
+    let mut p_sum: u16 = 0;
+    let mut pv = [0i32; 4];
+    let mut k = 0;
+    while k < 4 {
+        let valid = ((causal_mask >> k) & 1) != 0;
+        let delta = (s_max as i16 - ms[k] as i16) as u8;
+        if valid && delta < 32 {
+            let sh = 7u32 - ((delta >> 2) as u32);
+            p_sum += 1u16 << sh;
+            let mut d = 0;
+            while d < 4 {
+                pv[d] += (v[d][k] as i32) << sh;
+                d += 1;
+            }
+        }
+        k += 1;
+    }
+
+    let mut attn_norm = [0i8; 4];
+    let mut h_attn = [0i8; 4];
+    let mut d = 0;
+    while d < 4 {
+        attn_norm[d] = pow2_recip_norm18_hw(pv[d], p_sum);
+        h_attn[d] = sat_res_add8_hw(x_in[d], attn_norm[d]);
+        d += 1;
+    }
+    (p_sum, attn_norm, h_attn)
+}
+
+/// Hardware `Edge30MoeRouter` (`ZMOE.ROUTE`, `custom-2 0x5B, f3=4`): Top-2 of 4 active expert mask!
+#[inline(always)]
+pub const fn edge30_top2_router_hw(scores: &[i8; 4], override_dense: bool) -> u8 {
+    if override_dense {
+        return 0x0F;
+    }
+    let (w01, l01) = if scores[0] >= scores[1] { (0usize, 1usize) } else { (1, 0) };
+    let (w23, l23) = if scores[2] >= scores[3] { (2usize, 3usize) } else { (3, 2) };
+    let (top1, top2) = if scores[w01] >= scores[w23] {
+        let runner = if scores[l01] >= scores[w23] { l01 } else { w23 };
+        (w01, runner)
+    } else {
+        let runner = if scores[w01] >= scores[l23] { w01 } else { l23 };
+        (w23, runner)
+    };
+    (1u8 << top1) | (1u8 << top2)
+}
+
+/// Hardware `Edge30MoePe 4x4 + ReluQuantUnit + SatResAdd8` (`ZMOE.W2A8`, `custom-2 0x5B, f3=5`):
+/// Zero-multiplier W2A8 `{-1, 0, +1, +2}` Top-2 Sparse MoE FFN + Residual Skip!
+/// Returns `(expert_mask, ffn_q8[4], y_out[4])` bit-exact with `SiCore-TransformerTile`!
+#[inline(always)]
+pub fn sparse_moe_w2a8_ffn_res_hw(
+    h_in: &[i8; 4],
+    w: &[[i8; 4]; 4],
+    moe_scores: &[i8; 4],
+    override_dense: bool,
+    do_relu: bool,
+) -> (u8, [i8; 4], [i8; 4]) {
+    let mask = edge30_top2_router_hw(moe_scores, override_dense);
+    let mut ffn_q8 = [0i8; 4];
+    let mut y_out = [0i8; 4];
+    let mut c = 0;
+    while c < 4 {
+        let mut acc: i16 = 0;
+        if ((mask >> c) & 1) != 0 {
+            let mut r = 0;
+            while r < 4 {
+                acc = acc.wrapping_add((h_in[r] as i16) * (w[r][c] as i16));
+                r += 1;
+            }
+        }
+        let fq = relu_quant_w4a8(acc, do_relu);
+        ffn_q8[c] = fq;
+        y_out[c] = sat_res_add8_hw(h_in[c], fq);
+        c += 1;
+    }
+    (mask, ffn_q8, y_out)
+}
+
+/// Complete `#![no_std]` End-to-End Zero-Multiplier Transformer Layer executing the FULL
+/// `SiCore-RoPEQKTile` + `SiCore-TransformerTile` `custom-2` (`0x5B`) pipeline:
+/// `Raw (Q, K, V, x_in) -> CORDIC RoPE -> CSD Q·K^T -> Causal FlashAttn -> Pow2RecipNorm18 -> Res1 -> Top-2 MoE W2A8 FFN -> Res2`!
+pub struct ZeroMulLayerOut {
+    pub rq: [i8; 4],
+    pub scores: [i8; 4],
+    pub p_sum: u16,
+    pub attn_norm: [i8; 4],
+    pub h_attn: [i8; 4],
+    pub expert_mask: u8,
+    pub ffn_q8: [i8; 4],
+    pub y_out: [i8; 4],
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_zeromul_transformer_layer_hw(
+    q_raw: &[i8; 4],
+    q_angles: (u8, u8),
+    k_raw: &[[i8; 4]; 4],
+    k_angles: &[(u8, u8); 4],
+    causal_mask: u8,
+    v_mat: &[[i8; 4]; 4],
+    x_in: &[i8; 4],
+    ffn_w: &[[i8; 4]; 4],
+    moe_scores: &[i8; 4],
+    override_dense: bool,
+    do_relu: bool,
+) -> ZeroMulLayerOut {
+    let (rq0, rq1) = rope_cordic_pair8_hw(q_raw[0], q_raw[1], q_angles.0);
+    let (rq2, rq3) = rope_cordic_pair8_hw(q_raw[2], q_raw[3], q_angles.1);
+    let rq = [rq0, rq1, rq2, rq3];
+
+    let mut scores = [0i8; 4];
+    let mut k = 0;
+    while k < 4 {
+        let (rk0, rk1) = rope_cordic_pair8_hw(k_raw[k][0], k_raw[k][1], k_angles[k].0);
+        let (rk2, rk3) = rope_cordic_pair8_hw(k_raw[k][2], k_raw[k][3], k_angles[k].1);
+        scores[k] = qk_score_dot4_csd_hw(&rq, &[rk0, rk1, rk2, rk3]);
+        k += 1;
+    }
+
+    let (p_sum, attn_norm, h_attn) = flash_attn_exp2_recip_norm_hw(&scores, causal_mask, v_mat, x_in);
+    let (expert_mask, ffn_q8, y_out) =
+        sparse_moe_w2a8_ffn_res_hw(&h_attn, ffn_w, moe_scores, override_dense, do_relu);
+
+    ZeroMulLayerOut {
+        rq,
+        scores,
+        p_sum,
+        attn_norm,
+        h_attn,
+        expert_mask,
+        ffn_q8,
+        y_out,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +518,48 @@ mod tests {
         // Pass 2: Row 0 now active (+1) -> sum = 40!
         matmul_tile_4x4_master16_train(&act, &mut masters, &deltas, false, false, &mut out);
         assert_eq!(out, [40, 40, 40, 40]);
+    }
+
+    #[test]
+    fn custom2_zeromul_transformer_layer_matches_cmos_hardware_vectors() {
+        let q_raw = [64i8, 0, 64, 0];
+        let k_raw = [[64i8, 0, 64, 0]; 4];
+        let k_angles = [
+            (0b00_100, 0b00_100),
+            (0b00_100, 0b00_100),
+            (0b10_100, 0b10_100), // 180-deg rotated key
+            (0b00_100, 0b00_100),
+        ];
+        let v_mat = [
+            [10i8, 20, -99, 99],
+            [4, 16, -99, 99],
+            [-12, 4, -99, 99],
+            [20, 4, -99, 99],
+        ];
+        let x_in = [5i8, 10, -4, 8];
+        let ffn_w = [[1i8, 1, 1, 1], [2, 2, 2, 2], [1, 1, 1, 1], [0, 0, 0, 0]];
+        let moe_scores = [-10i8, 80, 5, 95];
+
+        let out = run_zeromul_transformer_layer_hw(
+            &q_raw,
+            (0b00_100, 0b00_100),
+            &k_raw,
+            &k_angles,
+            0b0111,
+            &v_mat,
+            &x_in,
+            &ffn_w,
+            &moe_scores,
+            false,
+            true,
+        );
+        assert_eq!(out.rq, [64, 7, 64, 7]);
+        assert_eq!(out.scores, [64, 64, -62, 64]);
+        assert_eq!(out.p_sum, 256);
+        assert_eq!(out.attn_norm, [15, 10, -4, 12]);
+        assert_eq!(out.h_attn, [20, 20, -8, 20]);
+        assert_eq!(out.expert_mask, 0b1010);
+        assert_eq!(out.ffn_q8, [0, 6, 0, 6]);
+        assert_eq!(out.y_out, [20, 26, -8, 26]);
     }
 }

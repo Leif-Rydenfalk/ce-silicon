@@ -476,7 +476,8 @@ function renderDefectCanvas() {
 function renderParetoAndBench(liveMetrics) {
   const m = liveMetrics || new Float32Array(wasm.memory.buffer, wasm.wasm_metrics_ptr(), 16);
   const fmaxGhz = m[13] / 1000;
-  const opsPerCyc = meta.arch_id === 0 ? 64 : meta.arch_id === 1 ? 32 : meta.arch_id === 2 ? 6 : meta.arch_id === 3 ? 4 : 1;
+  const opsTable = [64, 32, 6, 4, 1, 2, 20, 2, 3, 32, 24, 56, 48];
+  const opsPerCyc = opsTable[meta.arch_id] ?? 1;
   const peakGops = fmaxGhz * opsPerCyc;
   const powerW = Math.max(0.002, m[6] / 1000);
   const myArea = Math.max(1e-5, meta.footprint_mm2);

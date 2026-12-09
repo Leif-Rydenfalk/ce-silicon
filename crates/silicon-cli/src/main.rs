@@ -61,6 +61,7 @@ fn main() {
         "attn-bench" | "attn" | "flash-attn" => cmd_attn_bench(rest),
         "transformer-bench" | "transformer" | "tx-tile" => cmd_transformer_bench(rest),
         "rope-qk-bench" | "rope-qk" | "rope" => cmd_rope_qk_bench(rest),
+        "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
         "gfx-bench" | "gfx" => cmd_gfx_bench(rest),

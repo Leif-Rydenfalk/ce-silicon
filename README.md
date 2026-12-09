@@ -427,3 +427,20 @@ ce-silicon rope-qk --steps 1000 --out out_rtl_rope_qk
 ce-silicon tapeout --arch rope-qk --out out_tapeout/rope_cordic_qk_csd_130nm.gds
 ce-silicon cell ValidateArch '{"arch":"rope-qk","foundry":"tsmc-n3e"}'
 ```
+
+---
+
+### 15. Full-Stack `RV32I + custom-2 (0x5B)` Zero-Multiplier LLM Compiler (`ce-silc`), `#![no_std]` Runtime (`ce-silicon-rt`), & 13-Architecture Live WASM 3D Workbench
+Built in [silicon-compiler/src/lib.rs](crates/silicon-compiler/src/lib.rs), [ce-silicon-rt/src/lib.rs](crates/ce-silicon-rt/src/lib.rs), [silicon-wasm/src/lib.rs](crates/silicon-wasm/src/lib.rs), and [visualizer/](visualizer/index.html):
+- **Standard RISC-V `custom-2` (`0x5B`) Zero-Multiplier Transformer ISA (`ce-silc`)**:
+  - Lowers `TensorOp::RopeQkFlashAttn` and `TensorOp::SparseMoeW2A8Ffn` into 7 real 32-bit R-type `0x5B` hardware opcodes: `ZROPE.CORDIC` (`f3=0`), `ZQK.CSD4X8` (`f3=1`), `ZATTN.EXP2` (`f3=2`), `ZNORM.RECIP` (`f3=3`), `ZMOE.ROUTE` (`f3=4`), `ZMOE.W2A8` (`f3=5`), and `ZKV.SRAM` (`f3=6`), plus Verilog `$readmemh` ROM hex and `#![no_std]` RISC-V inline `asm!` intrinsics (`emit_rust_rv32_zeromul_llm_intrinsics`).
+- **`#![no_std]` Zero-Dep Hardware Runtime & Cross-Stack Bit-Exact CMOS Co-Verification (`ce-silicon zllm-isa`)**:
+  - `ce-silicon-rt` implements `rope_cordic_pair8_hw`, `qk_score_dot4_csd_hw`, `flash_attn_exp2_recip_norm_hw`, `edge30_top2_router_hw`, `sparse_moe_w2a8_ffn_res_hw`, and `run_zeromul_transformer_layer_hw` with bare-metal `riscv32` `.insn r 0x5B` intrinsics and bit-exact host mirrors.
+  - Verified **100% BIT-EXACT** against **217,086 real NMOS/PMOS MOSFETs** across both `SiCore-RoPEQKTile` (`114,882T`) and `SiCore-TransformerTile` (`102,204T`): `rq=[64,7,64,7] → scores=[64,64,-62,64] → p_sum=256 → norm=[15,10,-4,12] → h_attn=[20,20,-8,20] → y_out=[20,26,-8,26]`.
+- **13-Architecture Live Zero-Dep WebAssembly 3D Workbench (`visualizer/silicon_wasm.wasm`, `663 KB`)**:
+  - Wired `SiCore-Edge30` (`arch 9`), `SiCore-AttnCore` (`arch 10`), `SiCore-TransformerTile` (`arch 11`), and `SiCore-RoPEQKTile` (`arch 12`) directly into `silicon-wasm` + `visualizer/index.html` + `visualizer/app.js` with live transistor toggle heatfields, 3D SoIC-X stacks, PVT corners, IR-drop, and 300mm wafer yield.
+
+```bash
+# Compile RV32I + custom-2 (0x5B) Zero-Mul Llama layer & run cross-stack bit-exact CMOS co-verification
+ce-silicon zllm-isa
+```

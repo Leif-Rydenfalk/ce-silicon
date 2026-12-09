@@ -10,3 +10,4 @@ silicon-std = { path = "../silicon-std" }
 silicon-cpu = { path = "../silicon-cpu" }
 silicon-compiler = { path = "../silicon-compiler" }
 silicon-llm = { path = "../silicon-llm" }
+ce-silicon-rt = { path = "../ce-silicon-rt" }
