@@ -9,6 +9,7 @@ pub mod l5_domains;
 pub mod l5_edge30;
 pub mod l5_llm;
 pub mod l5_master16_train;
+pub mod l5_noc;
 pub mod l5_norm;
 pub mod l5_resilient;
 pub mod l5_rope_qk;
@@ -29,6 +30,7 @@ pub mod prelude {
     pub use crate::l5_edge30::*;
     pub use crate::l5_llm::*;
     pub use crate::l5_master16_train::*;
+    pub use crate::l5_noc::*;
     pub use crate::l5_norm::*;
     pub use crate::l5_resilient::*;
     pub use crate::l5_rope_qk::*;

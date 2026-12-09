@@ -12,12 +12,13 @@ use silicon_cpu::{
     emit_gfx3d_sv_package, emit_hyper_cim_sv_package, emit_master16_train_sv_package,
     emit_rope_qk_sv_package, emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package,
     emit_sparse_router_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
-    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, prove_abs9_from_i8_formal,
+    emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package,
+    prove_abs9_from_i8_formal, prove_arbiter4_mutex_and_work_conserving_formal,
     prove_edge30_dual_mode_mul_formal, prove_grad_outer_csd8_formal, prove_qk_csd_mul4x8_formal,
     prove_temp_jitter_argmax_formal, run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64,
     SiCoreAi32, SiCoreAttnCore, SiCoreEdge30, SiCoreHyperCim, SiCoreMaster16Train,
     SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSparseRouter, SiCoreTokenGenTile,
-    SiCoreTransformerTile, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
+    SiCoreTransformerTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
 };
 use silicon_llm::{run_ml_reality_benchmark, HardwareTrainMode};
 use silicon_std::prelude::*;
@@ -324,6 +325,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 40.0, ArithmeticClass::Ternary158Bit, false)
         }
+        "fabric4" | "zeromul-fabric" | "sicore-fabric4" => {
+            let c = SiCoreZeroMulFabric4::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 64.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -432,6 +438,13 @@ fn cell_validate_arch(payload: &str) {
         )
     } else if matches!(arch.to_ascii_lowercase().as_str(), "tokengen" | "sicore-tokengen" | "sampler") {
         let fp = prove_temp_jitter_argmax_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
+        )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "fabric4" | "zeromul-fabric" | "sicore-fabric4") {
+        let fp = prove_arbiter4_mutex_and_work_conserving_formal();
         (
             fp.equiv_passed && fp.fault_caught,
             fp.equiv_clauses,
@@ -561,6 +574,7 @@ fn cell_export_rtl(payload: &str) {
         "zeromul-norm" | "l1-norm" | "norm-block" => emit_zeromul_norm_sv_package(),
         "zeromul-train" | "train-tile" => emit_zeromul_train_sv_package(),
         "tokengen" | "sicore-tokengen" | "sampler" => emit_tokengen_sv_package(),
+        "fabric4" | "zeromul-fabric" | "sicore-fabric4" => emit_zeromul_fabric_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -624,6 +638,34 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "noc-router" | "fabric4" => {
+            let mut b = CircuitBuilder::new("TOKEN_NOC_ROUTER4_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let req = b.input_bus::<4>("req");
+            let reduce_en = b.input("reduce_en");
+            let p: [[Bus<8>; 4]; 4] = std::array::from_fn(|port| {
+                std::array::from_fn(|i| b.input_bus::<8>(&format!("p{port}_{i}")))
+            });
+            let dst: [Bus<2>; 4] =
+                std::array::from_fn(|port| b.input_bus::<2>(&format!("dst{port}")));
+            let u = TokenNoCRouter4::wire(
+                &mut b, clk, rst_n, req, reduce_en,
+                p[0][0], p[0][1], p[0][2], p[0][3],
+                p[1][0], p[1][1], p[1][2], p[1][3],
+                p[2][0], p[2][1], p[2][2], p[2][3],
+                p[3][0], p[3][1], p[3][2], p[3][3],
+                dst[0], dst[1], dst[2], dst[3],
+            );
+            b.output_bus("grant_q", u.grant_q);
+            b.output("valid_q", u.valid_q);
+            b.output_bus("dst_q", u.dst_q);
+            b.output_bus("out0", u.out0);
+            b.output_bus("out1", u.out1);
+            b.output_bus("out2", u.out2);
+            b.output_bus("out3", u.out3);
+            b.build()
+        }
         "tokengen-sampler" | "sampler" => {
             let mut b = CircuitBuilder::new("TOKENGEN_SAMPLER_130NM");
             let l0 = b.input_bus::<8>("l0");

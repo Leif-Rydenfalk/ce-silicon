@@ -7,8 +7,8 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreEdge30, SiCoreRoPEQKTile,
-    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
-    WavePipeChip,
+    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
+    SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
@@ -34,6 +34,7 @@ enum ActiveChip {
     ZeroMulNorm(SiCoreZeroMulNormBlock),
     ZeroMulTrain(SiCoreZeroMulTrainTile),
     TokenGen(SiCoreTokenGenTile),
+    ZeroMulFabric4(SiCoreZeroMulFabric4),
 }
 
 struct SignOffWasmApp {
@@ -92,7 +93,8 @@ impl SignOffWasmApp {
             12 => ActiveChip::RopeQkTile(SiCoreRoPEQKTile::build()),
             13 => ActiveChip::ZeroMulNorm(SiCoreZeroMulNormBlock::build()),
             14 => ActiveChip::ZeroMulTrain(SiCoreZeroMulTrainTile::build()),
-            _ => ActiveChip::TokenGen(SiCoreTokenGenTile::build()),
+            15 => ActiveChip::TokenGen(SiCoreTokenGenTile::build()),
+            _ => ActiveChip::ZeroMulFabric4(SiCoreZeroMulFabric4::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -112,6 +114,7 @@ impl SignOffWasmApp {
             ActiveChip::ZeroMulNorm(z) => (&z.circuit, z.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::ZeroMulTrain(z) => (&z.circuit, z.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::TokenGen(t) => (&t.circuit, t.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::ZeroMulFabric4(f) => (&f.circuit, f.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -181,6 +184,7 @@ impl SignOffWasmApp {
             ActiveChip::ZeroMulNorm(z) => &z.circuit,
             ActiveChip::ZeroMulTrain(z) => &z.circuit,
             ActiveChip::TokenGen(t) => &t.circuit,
+            ActiveChip::ZeroMulFabric4(f) => &f.circuit,
         }
     }
 
@@ -355,6 +359,24 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(t.clk);
                 }
+                ActiveChip::ZeroMulFabric4(f) => {
+                    for r in 0..4 {
+                        self.sim.set_input(f.tile_req[r], ((s >> r) & 1) != 0);
+                        self.sim.set_input(f.ring_fwd_en[r], true);
+                        self.sim.set_input(f.diag_fwd_en[r], (s & 2) != 0);
+                        self.sim.set_bus(f.tile_dst[r], ((r as u8 + s) & 3) as u64);
+                        for i in 0..4 {
+                            self.sim.set_bus(f.tile_in[r][i], s.wrapping_add((r as u8) * 19 + (i as u8) * 7) as u64);
+                        }
+                    }
+                    self.sim.set_input(f.all_reduce_en, (s & 4) != 0);
+                    self.sim.set_input(f.step_tok, (s & 7) == 0);
+                    self.sim.set_bus(f.win_tok_id, (s & 1) as u64);
+                    self.sim.set_input(f.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(f.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(f.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -389,7 +411,8 @@ impl SignOffWasmApp {
             12 => 48.0, // SiCore-RoPEQKTile CORDIC RoPE + CSD Q*K^T + FlashAttn
             13 => 40.0, // SiCore-ZeroMulNormBlock L1ShiftNorm4 + MoE W2A8
             14 => 48.0, // SiCore-ZeroMulTrainTile 0-Mul On-Chip Self-Training
-            _ => 40.0,  // SiCore-TokenGenTile 0-Mul LM-Head + Sampler + AutoRegFSM
+            15 => 40.0, // SiCore-TokenGenTile 0-Mul LM-Head + Sampler + AutoRegFSM
+            _ => 64.0,  // SiCore-ZeroMulFabric4 2x2 Torus NoC + SHARP All-Reduce
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -692,6 +715,22 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
                 sim.clock_tick(t.clk);
             }
             sim.set_input(t.load_w, false);
+            sim.settle();
+        }
+        ActiveChip::ZeroMulFabric4(f) => {
+            sim.set_input(f.clk, false);
+            sim.set_input(f.rst_n, false);
+            sim.set_input(f.all_reduce_en, false);
+            sim.set_bus(f.eos_id, 3);
+            for r in 0..4 {
+                sim.set_input(f.tile_req[r], false);
+                sim.set_input(f.ring_fwd_en[r], false);
+                sim.set_input(f.diag_fwd_en[r], false);
+                sim.set_input(f.bcast_req[r], false);
+            }
+            sim.settle();
+            sim.clock_tick(f.clk);
+            sim.set_input(f.rst_n, true);
             sim.settle();
         }
     }
