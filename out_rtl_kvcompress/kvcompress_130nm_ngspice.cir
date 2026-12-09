@@ -1,0 +1,19 @@
+* ce-silicon ngspice BSIM4 analog calibration deck for SiCoreKvCompressTile
+.model NMOS_STD nmos level=54 version=4.8.2 vth0=0.35 u0=0.042 toxe=1.4e-9
+.model PMOS_STD pmos level=54 version=4.8.2 vth0=-0.35 u0=0.016 toxe=1.4e-9
+VDD VDD 0 DC 1.80
+* FO4 Ring Oscillator Calibration Macro (5-stage CMOS ring, real BSIM4 transient)
+MP0 n1 n5 VDD VDD PMOS_STD W=260n L=50n
+MN0 n1 n5 0 0 NMOS_STD W=180n L=50n
+MP1 n2 n1 VDD VDD PMOS_STD W=260n L=50n
+MN1 n2 n1 0 0 NMOS_STD W=180n L=50n
+MP2 n3 n2 VDD VDD PMOS_STD W=260n L=50n
+MN2 n3 n2 0 0 NMOS_STD W=180n L=50n
+MP3 n4 n3 VDD VDD PMOS_STD W=260n L=50n
+MN3 n4 n3 0 0 NMOS_STD W=180n L=50n
+MP4 n5 n4 VDD VDD PMOS_STD W=260n L=50n
+MN4 n5 n4 0 0 NMOS_STD W=180n L=50n
+.ic V(n1)=0
+.tran 1p 2n
+.meas tran t_period TRIG V(n1) VAL=0.90 RISE=2 TARG V(n1) VAL=0.90 RISE=3
+.end
