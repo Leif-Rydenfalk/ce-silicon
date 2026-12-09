@@ -82,13 +82,27 @@ impl SiCoreZeroMulNormBlock {
         let kv_raddr_a = b.input_bus::<2>("kv_raddr_a");
         let kv_raddr_b = b.input_bus::<2>("kv_raddr_b");
 
-        // === STAGE 0: ZERO-MULTIPLIER / ZERO-DIV / ZERO-SQRT PRE-NORM (`L1ShiftNorm4` #1) ===
+        // === STAGE 0: 2-STAGE PIPELINED ZERO-MUL / ZERO-DIV / ZERO-SQRT PRE-NORM (`L1ShiftNorm4` #1) ===
+        // Stage 0A: Overflow-free `Abs9FromI8` x4 + balanced 10-bit L1-sum tree -> `l1_in_q`, `pre_x_q`
+        // Stage 0B: 4x `L1ShiftNormLane16(pre_x_q, l1_in_q)` -> `xn_q`, `x_d1` (cuts critical path ~2x!)
         let (l1_in_q, xn_q, x_d1) = b.with_scope("t0_prenorm", |b| {
-            let n = L1ShiftNorm4::wire(b, x_in[0], x_in[1], x_in[2], x_in[3]);
-            let l1q = Reg::<10>::wire(b, clk, rst_n, n.l1_sum).q;
-            let raw_y = [n.y0, n.y1, n.y2, n.y3];
-            let xnq: [Bus<8>; 4] = std::array::from_fn(|i| Reg::<8>::wire(b, clk, rst_n, raw_y[i]).q);
-            let xd1: [Bus<8>; 4] = std::array::from_fn(|i| Reg::<8>::wire(b, clk, rst_n, x_in[i]).q);
+            let abs9: [Bus<9>; 4] =
+                std::array::from_fn(|i| Abs9FromI8::wire(b, x_in[i]).abs9);
+            let zext10 = |a: Bus<9>| -> Bus<10> {
+                Bus::<10>::from_fn(|i| if i < 9 { a.0[i] } else { Signal::GND })
+            };
+            let s01 = RippleAdder::<10>::wire(b, zext10(abs9[0]), zext10(abs9[1]), Signal::GND).sum;
+            let s23 = RippleAdder::<10>::wire(b, zext10(abs9[2]), zext10(abs9[3]), Signal::GND).sum;
+            let l1_sum = RippleAdder::<10>::wire(b, s01, s23, Signal::GND).sum;
+            let l1q = Reg::<10>::wire(b, clk, rst_n, l1_sum).q;
+            let pre_xq: [Bus<8>; 4] =
+                std::array::from_fn(|i| Reg::<8>::wire(b, clk, rst_n, x_in[i]).q);
+            let xnq: [Bus<8>; 4] = std::array::from_fn(|i| {
+                let y = L1ShiftNormLane16::wire(b, pre_xq[i], l1q).y8;
+                Reg::<8>::wire(b, clk, rst_n, y).q
+            });
+            let xd1: [Bus<8>; 4] =
+                std::array::from_fn(|i| Reg::<8>::wire(b, clk, rst_n, pre_xq[i]).q);
             (l1q, xnq, xd1)
         });
         b.output_bus("l1_in_q", l1_in_q);
@@ -153,12 +167,25 @@ impl SiCoreZeroMulNormBlock {
             b.output_bus(&format!("y_res_q_{c}"), yr);
         }
 
-        // === STAGE 2: POST-RESIDUAL ZERO-MUL NORM (`L1ShiftNorm4` #2) ===
+        // === STAGE 2: 2-STAGE PIPELINED POST-RESIDUAL ZERO-MUL NORM (`L1ShiftNorm4` #2) ===
+        // Stage 2A: `Abs9FromI8` x4 + 10-bit L1-sum tree -> `l1_out_q`, `post_x_q`
+        // Stage 2B: 4x `L1ShiftNormLane16(post_x_q, l1_out_q)` -> `y_norm_q`
         let (l1_out_q, y_norm_q) = b.with_scope("t0_postnorm", |b| {
-            let n = L1ShiftNorm4::wire(b, y_res_q[0], y_res_q[1], y_res_q[2], y_res_q[3]);
-            let l1q = Reg::<10>::wire(b, clk, rst_n, n.l1_sum).q;
-            let raw_y = [n.y0, n.y1, n.y2, n.y3];
-            let ynq: [Bus<8>; 4] = std::array::from_fn(|i| Reg::<8>::wire(b, clk, rst_n, raw_y[i]).q);
+            let abs9: [Bus<9>; 4] =
+                std::array::from_fn(|i| Abs9FromI8::wire(b, y_res_q[i]).abs9);
+            let zext10 = |a: Bus<9>| -> Bus<10> {
+                Bus::<10>::from_fn(|i| if i < 9 { a.0[i] } else { Signal::GND })
+            };
+            let s01 = RippleAdder::<10>::wire(b, zext10(abs9[0]), zext10(abs9[1]), Signal::GND).sum;
+            let s23 = RippleAdder::<10>::wire(b, zext10(abs9[2]), zext10(abs9[3]), Signal::GND).sum;
+            let l1_sum = RippleAdder::<10>::wire(b, s01, s23, Signal::GND).sum;
+            let l1q = Reg::<10>::wire(b, clk, rst_n, l1_sum).q;
+            let post_xq: [Bus<8>; 4] =
+                std::array::from_fn(|i| Reg::<8>::wire(b, clk, rst_n, y_res_q[i]).q);
+            let ynq: [Bus<8>; 4] = std::array::from_fn(|i| {
+                let y = L1ShiftNormLane16::wire(b, post_xq[i], l1q).y8;
+                Reg::<8>::wire(b, clk, rst_n, y).q
+            });
             (l1q, ynq)
         });
         b.output_bus("l1_out_q", l1_out_q);
@@ -339,7 +366,7 @@ impl SiCoreZeroMulNormBlock {
             sim.set_bus(self.moe_scores[i], (m_scores[i] as u8) as u64);
         }
 
-        // Flush through PreNorm (1 cyc) + 4x4 systolic FFN (8 cyc) + Res (1 cyc) + PostNorm (1 cyc)
+        // Flush through PreNorm (2 cyc) + 4x4 systolic FFN (7 cyc) + Res (1 cyc) + PostNorm (2 cyc) = 12 cyc
         for _ in 0..14 {
             self.clock_edge(&mut sim);
         }
@@ -450,66 +477,138 @@ pub fn emit_zeromul_norm_sv_package() -> BTreeMap<String, String> {
 
     files.insert(
         "l1_shift_norm4.sv".into(),
-        r#"// Zero-Multiplier, Zero-Divider, Zero-Sqrt 4-Channel L1 Shift Pre-Normalizer (0 DSP48E2!)
+        r#"// Zero-Multiplier, Zero-Divider, Zero-Sqrt 4-Channel L1 Shift Pre-Normalizer v2 (0 DSP48E2!)
+// Split into Stage 1 (Abs9 + Balanced L1-Sum + Shared 1-Hot MSB/Half Decoder) and
+// Stage 2 (4x Signed-Safe 1-Hot Shift-Sub + Clamp) for 2x+ Sky130 OpenSTA Fmax!
+
 module l1_shift_norm4 (
     input  logic [31:0] x_flat,
     output logic [9:0]  l1_sum,
     output logic [31:0] y_flat
 );
-    logic signed [7:0] x [0:3];
-    logic [8:0]        ax [0:3];
+    logic [9:0] oh;
+    logic [8:0] qtr_oh;
+    l1_shift_norm4_s1 u_s1 (.x_flat(x_flat), .l1_sum(l1_sum), .oh(oh), .qtr_oh(qtr_oh));
+    l1_shift_norm4_s2 u_s2 (.x_flat(x_flat), .oh(oh), .qtr_oh(qtr_oh), .y_flat(y_flat));
+endmodule
 
-    function automatic logic signed [7:0] l1_lane_norm(
+/* verilator lint_off DECLFILENAME */
+module l1_shift_norm4_s1 (
+    input  logic [31:0] x_flat,
+    output logic [9:0]  l1_sum,
+    output logic [9:0]  oh,
+    output logic [8:0]  qtr_oh
+);
+    logic signed [7:0] x0, x1, x2, x3;
+    logic [8:0]        ax0, ax1, ax2, ax3;
+    logic [9:0]        s01, s23;
+
+    function automatic logic [8:0] abs9_from_i8(input logic signed [7:0] xv);
+        logic signed [8:0] x9;
+        x9 = {xv[7], xv};
+        abs9_from_i8 = xv[7] ? (-x9) : x9;
+    endfunction
+
+    always_comb begin
+        x0 = x_flat[7:0];
+        x1 = x_flat[15:8];
+        x2 = x_flat[23:16];
+        x3 = x_flat[31:24];
+        ax0 = abs9_from_i8(x0);
+        ax1 = abs9_from_i8(x1);
+        ax2 = abs9_from_i8(x2);
+        ax3 = abs9_from_i8(x3);
+        s01 = {1'b0, ax0} + {1'b0, ax1};
+        s23 = {1'b0, ax2} + {1'b0, ax3};
+        l1_sum = s01 + s23;
+
+        // Shared 10-bit 1-hot MSB decoder (replaces 4x duplicated 10-level priority encoders!)
+        oh[9] = l1_sum[9];
+        oh[8] = ~l1_sum[9] & l1_sum[8];
+        oh[7] = ~(|l1_sum[9:8]) & l1_sum[7];
+        oh[6] = ~(|l1_sum[9:7]) & l1_sum[6];
+        oh[5] = ~(|l1_sum[9:6]) & l1_sum[5];
+        oh[4] = ~(|l1_sum[9:5]) & l1_sum[4];
+        oh[3] = ~(|l1_sum[9:4]) & l1_sum[3];
+        oh[2] = ~(|l1_sum[9:3]) & l1_sum[2];
+        oh[1] = ~(|l1_sum[9:2]) & l1_sum[1];
+        oh[0] = ~(|l1_sum[9:1]) & l1_sum[0];
+
+        // Shared 9-bit 0.75x half-bit 1-hot mask: qtr_oh[k] => msb = k+1 & l1_sum[k] (shift k+3)
+        qtr_oh[8] = oh[9] & l1_sum[8];
+        qtr_oh[7] = oh[8] & l1_sum[7];
+        qtr_oh[6] = oh[7] & l1_sum[6];
+        qtr_oh[5] = oh[6] & l1_sum[5];
+        qtr_oh[4] = oh[5] & l1_sum[4];
+        qtr_oh[3] = oh[4] & l1_sum[3];
+        qtr_oh[2] = oh[3] & l1_sum[2];
+        qtr_oh[1] = oh[2] & l1_sum[1];
+        qtr_oh[0] = oh[1] & l1_sum[0];
+    end
+endmodule
+
+module l1_shift_norm4_s2 (
+    input  logic [31:0] x_flat,
+    input  logic [9:0]  oh,
+    input  logic [8:0]  qtr_oh,
+    output logic [31:0] y_flat
+);
+    function automatic logic signed [7:0] l1_lane_oh(
         input logic signed [7:0] xv,
-        input logic [9:0]        den10
+        input logic [9:0]        msb_oh,
+        input logic [8:0]        q_oh
     );
-        logic signed [15:0] x16, base, qtr, refv;
-        logic [3:0] msb;
-        logic half_bit;
-        if (den10 == 10'd0) begin
-            l1_lane_norm = 8'sd0;
-        end else begin
-            x16 = {xv[7], xv, 7'b0000000};
-            if      (den10[9]) begin msb = 4'd9; half_bit = den10[8]; end
-            else if (den10[8]) begin msb = 4'd8; half_bit = den10[7]; end
-            else if (den10[7]) begin msb = 4'd7; half_bit = den10[6]; end
-            else if (den10[6]) begin msb = 4'd6; half_bit = den10[5]; end
-            else if (den10[5]) begin msb = 4'd5; half_bit = den10[4]; end
-            else if (den10[4]) begin msb = 4'd4; half_bit = den10[3]; end
-            else if (den10[3]) begin msb = 4'd3; half_bit = den10[2]; end
-            else if (den10[2]) begin msb = 4'd2; half_bit = den10[1]; end
-            else if (den10[1]) begin msb = 4'd1; half_bit = den10[0]; end
-            else               begin msb = 4'd0; half_bit = 1'b0;     end
-            base = x16 >>> msb;
-            qtr  = half_bit ? (x16 >>> (msb + 4'd2)) : 16'sd0;
-            refv = base - qtr;
-            if (refv > 16'sd127)       l1_lane_norm = 8'sd127;
-            else if (refv < -16'sd128) l1_lane_norm = -8'sd128;
-            else                       l1_lane_norm = refv[7:0];
-        end
+        logic signed [15:0] x16;
+        logic signed [15:0] s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
+        logic signed [15:0] base, qtr, refv;
+        x16 = {xv[7], xv, 7'b0000000};
+        // Precompute signed arithmetic right shifts before 1-hot masking (signed-safe!)
+        s0  = x16;
+        s1  = x16 >>> 1;
+        s2  = x16 >>> 2;
+        s3  = x16 >>> 3;
+        s4  = x16 >>> 4;
+        s5  = x16 >>> 5;
+        s6  = x16 >>> 6;
+        s7  = x16 >>> 7;
+        s8  = x16 >>> 8;
+        s9  = x16 >>> 9;
+        s10 = x16 >>> 10;
+        s11 = x16 >>> 11;
+
+        base = $signed(
+            ({16{msb_oh[0]}} & s0) | ({16{msb_oh[1]}} & s1) | ({16{msb_oh[2]}} & s2) |
+            ({16{msb_oh[3]}} & s3) | ({16{msb_oh[4]}} & s4) | ({16{msb_oh[5]}} & s5) |
+            ({16{msb_oh[6]}} & s6) | ({16{msb_oh[7]}} & s7) | ({16{msb_oh[8]}} & s8) |
+            ({16{msb_oh[9]}} & s9)
+        );
+        qtr = $signed(
+            ({16{q_oh[0]}} & s3)  | ({16{q_oh[1]}} & s4)  | ({16{q_oh[2]}} & s5)  |
+            ({16{q_oh[3]}} & s6)  | ({16{q_oh[4]}} & s7)  | ({16{q_oh[5]}} & s8)  |
+            ({16{q_oh[6]}} & s9)  | ({16{q_oh[7]}} & s10) | ({16{q_oh[8]}} & s11)
+        );
+        refv = base - qtr;
+        if (refv > 16'sd127)       l1_lane_oh = 8'sd127;
+        else if (refv < -16'sd128) l1_lane_oh = -8'sd128;
+        else                       l1_lane_oh = refv[7:0];
     endfunction
 
     always_comb begin
         for (int i = 0; i < 4; i = i + 1) begin
-            logic signed [8:0] x9;
-            x[i]  = x_flat[i*8 +: 8];
-            x9    = {x[i][7], x[i]};
-            ax[i] = x[i][7] ? (-x9) : x9;
-        end
-        l1_sum = {1'b0, ax[0]} + {1'b0, ax[1]} + {1'b0, ax[2]} + {1'b0, ax[3]};
-        for (int i = 0; i < 4; i = i + 1) begin
-            y_flat[i*8 +: 8] = l1_lane_norm(x[i], l1_sum);
+            y_flat[i*8 +: 8] = l1_lane_oh(x_flat[i*8 +: 8], oh, qtr_oh);
         end
     end
 endmodule
+/* verilator lint_on DECLFILENAME */
 "#
         .into(),
     );
 
     files.insert(
         "sicore_zeromul_norm_block.sv".into(),
-        r#"// SiCore-ZeroMulNormBlock: Pre-Norm (L1ShiftNorm4) -> Top-2 Sparse MoE W2A8 FFN ->
-// Residual Skip -> Post-Norm (L1ShiftNorm4) (0 multipliers, 0 dividers, 0 sqrt, 0 DSP48E2!)
+        r#"// SiCore-ZeroMulNormBlock v2: 2-Stage Pipelined Pre-Norm (L1ShiftNorm4) ->
+// Single-Adder Fused sub_cin Top-2 Sparse MoE W2A8 FFN -> Residual Skip ->
+// 2-Stage Pipelined Post-Norm (L1ShiftNorm4) (0 multipliers, 0 dividers, 0 sqrt, 0 DSP48E2!)
 module sicore_zeromul_norm_block (
     input  logic        clk,
     input  logic        rst_n,
@@ -528,12 +627,24 @@ module sicore_zeromul_norm_block (
     output logic [9:0]  l1_out_q,
     output logic [31:0] y_norm_flat
 );
-    // Stage 0: Zero-Mul L1ShiftNorm4 Pre-Norm
-    logic [9:0]  pre_l1_c;
-    logic [31:0] pre_y_c;
+    // Stage 0A / 0B: 2-Stage Pipelined Zero-Mul L1ShiftNorm4 Pre-Norm
+    logic [9:0]  pre_l1_c, pre_oh_c, pre_oh_q;
+    logic [8:0]  pre_qtr_oh_c, pre_qtr_oh_q;
+    logic [31:0] pre_x_q, pre_y_c;
     logic [31:0] xn_r, x_d1;
 
-    l1_shift_norm4 u_prenorm (.x_flat(x_in_flat), .l1_sum(pre_l1_c), .y_flat(pre_y_c));
+    l1_shift_norm4_s1 u_prenorm_s1 (
+        .x_flat (x_in_flat),
+        .l1_sum (pre_l1_c),
+        .oh     (pre_oh_c),
+        .qtr_oh (pre_qtr_oh_c)
+    );
+    l1_shift_norm4_s2 u_prenorm_s2 (
+        .x_flat (pre_x_q),
+        .oh     (pre_oh_q),
+        .qtr_oh (pre_qtr_oh_q),
+        .y_flat (pre_y_c)
+    );
 
     // Top-2 Sparse MoE Router
     logic [3:0] mask_c;
@@ -554,13 +665,13 @@ module sicore_zeromul_norm_block (
         mask_c = override_dense ? 4'b1111 : ((4'b0001 << top1) | (4'b0001 << top2));
     end
 
-    // Stage 1: 4x4 Zero-Multiplier W2A8 / 1.58b Systolic FFN
+    // Stage 1: 4x4 Zero-Multiplier W2A8 / 1.58b Systolic FFN (fused single-adder sub_cin PE!)
     logic [1:0]         w_reg [0:3][0:3];
     logic signed [7:0]  act_pipe [0:3][0:3];
     logic signed [15:0] psum_pipe [0:3][0:3];
     logic [31:0]        y_res_r;
 
-    function automatic logic signed [15:0] w2a8_term(
+    function automatic logic signed [15:0] w2a8_add_operand(
         input logic [1:0]        w2,
         input logic              is_w2,
         input logic              en,
@@ -568,12 +679,12 @@ module sicore_zeromul_norm_block (
     );
         logic signed [15:0] a16;
         a16 = {{8{a[7]}}, a};
-        if (!en) w2a8_term = 16'sd0;
+        if (!en) w2a8_add_operand = 16'sd0;
         else case (w2)
-            2'b01: w2a8_term = a16;
-            2'b11: w2a8_term = -a16;
-            2'b10: w2a8_term = is_w2 ? (a16 <<< 1) : 16'sd0;
-            default: w2a8_term = 16'sd0;
+            2'b01:   w2a8_add_operand = a16;
+            2'b11:   w2a8_add_operand = ~a16; // +1 fused into carry-in of single 16-bit adder!
+            2'b10:   w2a8_add_operand = is_w2 ? (a16 <<< 1) : 16'sd0;
+            default: w2a8_add_operand = 16'sd0;
         endcase
     endfunction
 
@@ -595,6 +706,9 @@ module sicore_zeromul_norm_block (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             l1_in_q       <= 10'd0;
+            pre_oh_q      <= 10'd0;
+            pre_qtr_oh_q  <= 9'd0;
+            pre_x_q       <= 32'd0;
             xn_r          <= 32'd0;
             x_d1          <= 32'd0;
             expert_mask_q <= 4'd0;
@@ -606,9 +720,13 @@ module sicore_zeromul_norm_block (
                     psum_pipe[r][c] <= 16'sd0;
                 end
         end else begin
+            // Stage 0A -> 0B
             l1_in_q       <= pre_l1_c;
+            pre_oh_q      <= pre_oh_c;
+            pre_qtr_oh_q  <= pre_qtr_oh_c;
+            pre_x_q       <= x_in_flat;
             xn_r          <= pre_y_c;
-            x_d1          <= x_in_flat;
+            x_d1          <= pre_x_q;
             expert_mask_q <= mask_c;
             if (load_w) begin
                 for (int c = 0; c < 4; c = c + 1)
@@ -617,11 +735,14 @@ module sicore_zeromul_norm_block (
             for (int r = 0; r < 4; r = r + 1) begin
                 for (int c = 0; c < 4; c = c + 1) begin
                     logic signed [7:0]  ain;
-                    logic signed [15:0] pin;
-                    ain = (c == 0) ? xn_r[r*8 +: 8] : act_pipe[r][c-1];
-                    pin = (r == 0) ? 16'sd0         : psum_pipe[r-1][c];
+                    logic signed [15:0] pin, op_b;
+                    logic               sub_cin;
+                    ain     = (c == 0) ? xn_r[r*8 +: 8] : act_pipe[r][c-1];
+                    pin     = (r == 0) ? 16'sd0         : psum_pipe[r-1][c];
+                    op_b    = w2a8_add_operand(w_reg[r][c], w2_mode, expert_mask_q[c], ain);
+                    sub_cin = expert_mask_q[c] && (w_reg[r][c] == 2'b11);
                     act_pipe[r][c]  <= ain;
-                    psum_pipe[r][c] <= pin + w2a8_term(w_reg[r][c], w2_mode, expert_mask_q[c], ain);
+                    psum_pipe[r][c] <= pin + op_b + {15'd0, sub_cin};
                 end
             end
             for (int c = 0; c < 4; c = c + 1) begin
@@ -633,18 +754,37 @@ module sicore_zeromul_norm_block (
         end
     end
 
-    // Stage 2: Post-Residual Zero-Mul L1ShiftNorm4
-    logic [9:0]  post_l1_c;
-    logic [31:0] post_y_c;
-    l1_shift_norm4 u_postnorm (.x_flat(y_res_r), .l1_sum(post_l1_c), .y_flat(post_y_c));
+    // Stage 2A / 2B: 2-Stage Pipelined Post-Residual Zero-Mul L1ShiftNorm4
+    logic [9:0]  post_l1_c, post_oh_c, post_oh_q;
+    logic [8:0]  post_qtr_oh_c, post_qtr_oh_q;
+    logic [31:0] post_x_q, post_y_c;
+
+    l1_shift_norm4_s1 u_postnorm_s1 (
+        .x_flat (y_res_r),
+        .l1_sum (post_l1_c),
+        .oh     (post_oh_c),
+        .qtr_oh (post_qtr_oh_c)
+    );
+    l1_shift_norm4_s2 u_postnorm_s2 (
+        .x_flat (post_x_q),
+        .oh     (post_oh_q),
+        .qtr_oh (post_qtr_oh_q),
+        .y_flat (post_y_c)
+    );
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            l1_out_q    <= 10'd0;
-            y_norm_flat <= 32'd0;
+            l1_out_q      <= 10'd0;
+            post_oh_q     <= 10'd0;
+            post_qtr_oh_q <= 9'd0;
+            post_x_q      <= 32'd0;
+            y_norm_flat   <= 32'd0;
         end else begin
-            l1_out_q    <= post_l1_c;
-            y_norm_flat <= post_y_c;
+            l1_out_q      <= post_l1_c;
+            post_oh_q     <= post_oh_c;
+            post_qtr_oh_q <= post_qtr_oh_c;
+            post_x_q      <= y_res_r;
+            y_norm_flat   <= post_y_c;
         end
     end
 

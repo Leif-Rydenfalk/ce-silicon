@@ -1,5 +1,6 @@
-// SiCore-ZeroMulNormBlock: Pre-Norm (L1ShiftNorm4) -> Top-2 Sparse MoE W2A8 FFN ->
-// Residual Skip -> Post-Norm (L1ShiftNorm4) (0 multipliers, 0 dividers, 0 sqrt, 0 DSP48E2!)
+// SiCore-ZeroMulNormBlock v2: 2-Stage Pipelined Pre-Norm (L1ShiftNorm4) ->
+// Single-Adder Fused sub_cin Top-2 Sparse MoE W2A8 FFN -> Residual Skip ->
+// 2-Stage Pipelined Post-Norm (L1ShiftNorm4) (0 multipliers, 0 dividers, 0 sqrt, 0 DSP48E2!)
 module sicore_zeromul_norm_block (
     input  logic        clk,
     input  logic        rst_n,
@@ -18,12 +19,24 @@ module sicore_zeromul_norm_block (
     output logic [9:0]  l1_out_q,
     output logic [31:0] y_norm_flat
 );
-    // Stage 0: Zero-Mul L1ShiftNorm4 Pre-Norm
-    logic [9:0]  pre_l1_c;
-    logic [31:0] pre_y_c;
+    // Stage 0A / 0B: 2-Stage Pipelined Zero-Mul L1ShiftNorm4 Pre-Norm
+    logic [9:0]  pre_l1_c, pre_oh_c, pre_oh_q;
+    logic [8:0]  pre_qtr_oh_c, pre_qtr_oh_q;
+    logic [31:0] pre_x_q, pre_y_c;
     logic [31:0] xn_r, x_d1;
 
-    l1_shift_norm4 u_prenorm (.x_flat(x_in_flat), .l1_sum(pre_l1_c), .y_flat(pre_y_c));
+    l1_shift_norm4_s1 u_prenorm_s1 (
+        .x_flat (x_in_flat),
+        .l1_sum (pre_l1_c),
+        .oh     (pre_oh_c),
+        .qtr_oh (pre_qtr_oh_c)
+    );
+    l1_shift_norm4_s2 u_prenorm_s2 (
+        .x_flat (pre_x_q),
+        .oh     (pre_oh_q),
+        .qtr_oh (pre_qtr_oh_q),
+        .y_flat (pre_y_c)
+    );
 
     // Top-2 Sparse MoE Router
     logic [3:0] mask_c;
@@ -44,13 +57,13 @@ module sicore_zeromul_norm_block (
         mask_c = override_dense ? 4'b1111 : ((4'b0001 << top1) | (4'b0001 << top2));
     end
 
-    // Stage 1: 4x4 Zero-Multiplier W2A8 / 1.58b Systolic FFN
+    // Stage 1: 4x4 Zero-Multiplier W2A8 / 1.58b Systolic FFN (fused single-adder sub_cin PE!)
     logic [1:0]         w_reg [0:3][0:3];
     logic signed [7:0]  act_pipe [0:3][0:3];
     logic signed [15:0] psum_pipe [0:3][0:3];
     logic [31:0]        y_res_r;
 
-    function automatic logic signed [15:0] w2a8_term(
+    function automatic logic signed [15:0] w2a8_add_operand(
         input logic [1:0]        w2,
         input logic              is_w2,
         input logic              en,
@@ -58,12 +71,12 @@ module sicore_zeromul_norm_block (
     );
         logic signed [15:0] a16;
         a16 = {{8{a[7]}}, a};
-        if (!en) w2a8_term = 16'sd0;
+        if (!en) w2a8_add_operand = 16'sd0;
         else case (w2)
-            2'b01: w2a8_term = a16;
-            2'b11: w2a8_term = -a16;
-            2'b10: w2a8_term = is_w2 ? (a16 <<< 1) : 16'sd0;
-            default: w2a8_term = 16'sd0;
+            2'b01:   w2a8_add_operand = a16;
+            2'b11:   w2a8_add_operand = ~a16; // +1 fused into carry-in of single 16-bit adder!
+            2'b10:   w2a8_add_operand = is_w2 ? (a16 <<< 1) : 16'sd0;
+            default: w2a8_add_operand = 16'sd0;
         endcase
     endfunction
 
@@ -85,6 +98,9 @@ module sicore_zeromul_norm_block (
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             l1_in_q       <= 10'd0;
+            pre_oh_q      <= 10'd0;
+            pre_qtr_oh_q  <= 9'd0;
+            pre_x_q       <= 32'd0;
             xn_r          <= 32'd0;
             x_d1          <= 32'd0;
             expert_mask_q <= 4'd0;
@@ -96,9 +112,13 @@ module sicore_zeromul_norm_block (
                     psum_pipe[r][c] <= 16'sd0;
                 end
         end else begin
+            // Stage 0A -> 0B
             l1_in_q       <= pre_l1_c;
+            pre_oh_q      <= pre_oh_c;
+            pre_qtr_oh_q  <= pre_qtr_oh_c;
+            pre_x_q       <= x_in_flat;
             xn_r          <= pre_y_c;
-            x_d1          <= x_in_flat;
+            x_d1          <= pre_x_q;
             expert_mask_q <= mask_c;
             if (load_w) begin
                 for (int c = 0; c < 4; c = c + 1)
@@ -107,11 +127,14 @@ module sicore_zeromul_norm_block (
             for (int r = 0; r < 4; r = r + 1) begin
                 for (int c = 0; c < 4; c = c + 1) begin
                     logic signed [7:0]  ain;
-                    logic signed [15:0] pin;
-                    ain = (c == 0) ? xn_r[r*8 +: 8] : act_pipe[r][c-1];
-                    pin = (r == 0) ? 16'sd0         : psum_pipe[r-1][c];
+                    logic signed [15:0] pin, op_b;
+                    logic               sub_cin;
+                    ain     = (c == 0) ? xn_r[r*8 +: 8] : act_pipe[r][c-1];
+                    pin     = (r == 0) ? 16'sd0         : psum_pipe[r-1][c];
+                    op_b    = w2a8_add_operand(w_reg[r][c], w2_mode, expert_mask_q[c], ain);
+                    sub_cin = expert_mask_q[c] && (w_reg[r][c] == 2'b11);
                     act_pipe[r][c]  <= ain;
-                    psum_pipe[r][c] <= pin + w2a8_term(w_reg[r][c], w2_mode, expert_mask_q[c], ain);
+                    psum_pipe[r][c] <= pin + op_b + {15'd0, sub_cin};
                 end
             end
             for (int c = 0; c < 4; c = c + 1) begin
@@ -123,18 +146,37 @@ module sicore_zeromul_norm_block (
         end
     end
 
-    // Stage 2: Post-Residual Zero-Mul L1ShiftNorm4
-    logic [9:0]  post_l1_c;
-    logic [31:0] post_y_c;
-    l1_shift_norm4 u_postnorm (.x_flat(y_res_r), .l1_sum(post_l1_c), .y_flat(post_y_c));
+    // Stage 2A / 2B: 2-Stage Pipelined Post-Residual Zero-Mul L1ShiftNorm4
+    logic [9:0]  post_l1_c, post_oh_c, post_oh_q;
+    logic [8:0]  post_qtr_oh_c, post_qtr_oh_q;
+    logic [31:0] post_x_q, post_y_c;
+
+    l1_shift_norm4_s1 u_postnorm_s1 (
+        .x_flat (y_res_r),
+        .l1_sum (post_l1_c),
+        .oh     (post_oh_c),
+        .qtr_oh (post_qtr_oh_c)
+    );
+    l1_shift_norm4_s2 u_postnorm_s2 (
+        .x_flat (post_x_q),
+        .oh     (post_oh_q),
+        .qtr_oh (post_qtr_oh_q),
+        .y_flat (post_y_c)
+    );
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            l1_out_q    <= 10'd0;
-            y_norm_flat <= 32'd0;
+            l1_out_q      <= 10'd0;
+            post_oh_q     <= 10'd0;
+            post_qtr_oh_q <= 9'd0;
+            post_x_q      <= 32'd0;
+            y_norm_flat   <= 32'd0;
         end else begin
-            l1_out_q    <= post_l1_c;
-            y_norm_flat <= post_y_c;
+            l1_out_q      <= post_l1_c;
+            post_oh_q     <= post_oh_c;
+            post_qtr_oh_q <= post_qtr_oh_c;
+            post_x_q      <= y_res_r;
+            y_norm_flat   <= post_y_c;
         end
     end
 
