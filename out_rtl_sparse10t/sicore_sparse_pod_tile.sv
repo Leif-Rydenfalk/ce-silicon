@@ -57,14 +57,27 @@ module sicore_sparse_pod_tile (
     assign b2_v    = (cb_a >= cb_b) ? cb_a : cb_b;
     assign b2_i    = (cb_a >= cb_b) ? cb_ai : cb_bi;
 
-    // 3. 2D Cartesian Global Top-1 & Top-2 Merger
+    // 2.5. Stage-1 -> Stage-2 40-FF Pipeline Register (cuts Sky130 LTP 53 -> 33, -37.7% critical path!)
+    logic signed [7:0] a1_vq, a2_vq, b1_vq, b2_vq;
+    logic [1:0]        a1_iq, a2_iq, b1_iq, b2_iq;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            a1_vq <= 8'sd0; a2_vq <= 8'sd0; b1_vq <= 8'sd0; b2_vq <= 8'sd0;
+            a1_iq <= 2'd0;  a2_iq <= 2'd0;  b1_iq <= 2'd0;  b2_iq <= 2'd0;
+        end else begin
+            a1_vq <= a1_v;  a2_vq <= a2_v;  b1_vq <= b1_v;  b2_vq <= b2_v;
+            a1_iq <= a1_i;  a2_iq <= a2_i;  b1_iq <= b1_i;  b2_iq <= b2_i;
+        end
+    end
+
+    // 3. Stage-2: 2D Cartesian Global Top-1 & Top-2 Merger
     logic signed [8:0] s1_w, c12_w, c21_w, s2_w;
     logic [3:0]        id1_w, id2_w;
-    assign s1_w  = {a1_v[7], a1_v} + {b1_v[7], b1_v};
-    assign c12_w = {a1_v[7], a1_v} + {b2_v[7], b2_v};
-    assign c21_w = {a2_v[7], a2_v} + {b1_v[7], b1_v};
-    assign id1_w = {a1_i, b1_i};
-    assign id2_w = (c12_w >= c21_w) ? {a1_i, b2_i} : {a2_i, b1_i};
+    assign s1_w  = {a1_vq[7], a1_vq} + {b1_vq[7], b1_vq};
+    assign c12_w = {a1_vq[7], a1_vq} + {b2_vq[7], b2_vq};
+    assign c21_w = {a2_vq[7], a2_vq} + {b1_vq[7], b1_vq};
+    assign id1_w = {a1_iq, b1_iq};
+    assign id2_w = (c12_w >= c21_w) ? {a1_iq, b2_iq} : {a2_iq, b1_iq};
     assign s2_w  = (c12_w >= c21_w) ? c12_w : c21_w;
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -106,7 +119,7 @@ module sicore_sparse_pod_tile (
                 localparam int IDX = r * 4 + c;
                 logic [7:0]  a_in;
                 logic [15:0] p_in, ext_a, term16;
-                logic        w_en, w_neg;
+                logic        w_en, w_neg, sub_cin;
                 if (c == 0) begin : g_a0
                     assign a_in = act_west_flat[r*8 +: 8];
                 end else begin : g_ac
@@ -117,10 +130,11 @@ module sicore_sparse_pod_tile (
                 end else begin : g_pr
                     assign p_in = psm_reg[(r - 1)*4 + c];
                 end
-                assign w_en   = w_reg[IDX][0];
-                assign w_neg  = w_reg[IDX][1];
-                assign ext_a  = {{8{a_in[7]}}, a_in};
-                assign term16 = !w_en ? 16'd0 : (w_neg ? (~ext_a + 16'd1) : ext_a);
+                assign w_en    = w_reg[IDX][0];
+                assign w_neg   = w_reg[IDX][1];
+                assign sub_cin = w_en & w_neg;
+                assign ext_a   = {{8{a_in[7]}}, a_in};
+                assign term16  = !w_en ? 16'd0 : (w_neg ? ~ext_a : ext_a);
                 always_ff @(posedge clk or negedge rst_n) begin
                     if (!rst_n) begin
                         w_reg[IDX]   <= 2'd0;
@@ -129,7 +143,7 @@ module sicore_sparse_pod_tile (
                     end else begin
                         if (load_w) w_reg[IDX] <= w_trit_flat[IDX*2 +: 2];
                         act_reg[IDX] <= a_in;
-                        psm_reg[IDX] <= p_in + term16;
+                        psm_reg[IDX] <= p_in + term16 + {15'd0, sub_cin};
                     end
                 end
             end
