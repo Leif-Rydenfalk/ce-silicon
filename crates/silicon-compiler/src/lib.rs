@@ -19,6 +19,7 @@ pub const OPCODE_BRANCH: u32 = 0x63;
 pub const OPCODE_CUSTOM0_TENSOR: u32 = 0x0B; // Standard RISC-V custom-0 extension space!
 pub const OPCODE_CUSTOM1_SPARSE_CIM: u32 = 0x2B; // Standard RISC-V custom-1 extension space!
 pub const OPCODE_CUSTOM2_ZEROMUL_LLM: u32 = 0x5B; // Standard RISC-V custom-2 extension space!
+pub const OPCODE_CUSTOM3_ZEROMUL_SYS: u32 = 0x7B; // Standard RISC-V custom-3 Full-SoC extension!
 
 /// `custom-0` funct3 encodings for our `SiCore-AI32` Tensor Engine:
 pub const TENSOR_F3_LOAD_W4: u32 = 0; // Load 4x4 packed 4-bit signed weight tile into MXU
@@ -46,6 +47,15 @@ pub const ZLLM_F3_MOE_W2A8: u32 = 5;    // Zero-multiplier W2A8 {-1,0,+1,+2} / 1
 pub const ZLLM_F3_KV_ACCESS: u32 = 6;   // Tier-1 SoIC-X stacked SRAM KV-cache read/write (< 15 um TSV!)
 pub const ZLLM_F3_L1_NORM: u32 = 7;     // Zero-mul/div/sqrt L1ShiftNorm4 Pre-Norm (replaces FP32 RMSNorm!)
 
+/// `custom-3` (`0x7B`) funct3 encodings for the complete 7-Chiplet Autonomous Zero-Multiplier SoC
+/// (`SiCore-SoCCtrlTile` + `KvCompress` + `ZeroMulFabric4` + `TokenGen` + `SpecDecode`):
+pub const ZSYS_F3_DMA2D: u32 = 0;    // 2D strided tensor DMA burst descriptor (`DmaStrideEngine12`)
+pub const ZSYS_F3_KVQ: u32 = 1;      // 4-bit shift-scale KV quant/dequant + StreamingLLM H2O sink evict
+pub const ZSYS_F3_NOC_AR: u32 = 2;   // 2x2 Torus NoC hop + SHARP in-network saturating All-Reduce
+pub const ZSYS_F3_SPEC_VER: u32 = 3; // K=4 speculative draft verify + 1-cycle Paged KV rollback
+pub const ZSYS_F3_TOK_SAMP: u32 = 4; // Zero-mul Pre-LM Norm + W2A8 LM-Head + shift-temperature sampler
+pub const ZSYS_F3_BARRIER: u32 = 5;  // Fault-tolerant 4-chiplet collective barrier (`TileBarrierSync4`)
+
 /// Target silicon architecture supported by `ce-silc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetArch {
@@ -58,6 +68,7 @@ pub enum TargetArch {
     SiCoreTransformerTile,
     SiCoreRoPEQKTile,
     SiCoreZeroMulNormBlock,
+    SiCoreSoCCtrlTile,
 }
 
 /// Encode an R-type RISC-V instruction (used for `RV32I` ALU + `custom-0` Tensor ops!).
@@ -141,6 +152,14 @@ pub enum TensorOp {
     },
     /// Zero-Multiplier / Zero-Divider / Zero-Sqrt Hardware Pre-Norm (`L1ShiftNorm4`, replaces RMSNorm!).
     L1ShiftPreNorm { d_model: usize },
+    /// Complete 7-Chiplet Autonomous Zero-Multiplier Speculative Serving Step (`custom-3 0x7B`):
+    /// `ZSYS.DMA2D -> ZSYS.KVQ -> ZSYS.NOC.AR -> ZSYS.TOK.SAMP -> ZSYS.SPEC.VER -> ZSYS.BARRIER`!
+    FullSoCSpecServe {
+        name: String,
+        seq_len: usize,
+        draft_k: usize,
+        num_chiplets: usize,
+    },
 }
 
 /// Compiled `SiCore-AI32` artifact: real 32-bit `RV32I + custom-0` machine code + cycle breakdown!
@@ -469,6 +488,46 @@ impl SiliconCompiler {
                         "ZNORM.L1SHFT x15,x2,x0  # 0-mul/0-div/0-sqrt L1ShiftNorm(d={d_model}, {chunks} chunks)"
                     ));
                 }
+                TensorOp::FullSoCSpecServe {
+                    name: sname,
+                    seq_len,
+                    draft_k,
+                    num_chiplets,
+                } => {
+                    let k = (*draft_k).max(1);
+                    let chiplets = (*num_chiplets).max(1);
+                    let kv_blocks = seq_len.div_ceil(4) as u64;
+                    total_macs += (k * chiplets * 64) as u64;
+                    tensor_cycles += 6 + kv_blocks + (k as u64) * 8;
+                    scalar_cycles += 2;
+                    // 19-bit compressed 4-bit KV + 4-byte token packets across 2x2 Torus NoC
+                    sram_bytes += (kv_blocks * 3) + (k as u64) * 16;
+
+                    code.push(enc_r(OPCODE_CUSTOM3_ZEROMUL_SYS, 23, ZSYS_F3_DMA2D, 1, 2, (k as u32) & 0x7F));
+                    asm.push(format!(
+                        "ZSYS.DMA2D   x23,x1,x2  # {sname} 2D strided DMA burst (K={k}, seq={seq_len})"
+                    ));
+                    code.push(enc_r(OPCODE_CUSTOM3_ZEROMUL_SYS, 24, ZSYS_F3_KVQ, 23, 0, (kv_blocks as u32) & 0x7F));
+                    asm.push(format!(
+                        "ZSYS.KVQ     x24,x23,x0 # 4b shift-scale KV quant/dequant + H2O sink lock ({kv_blocks} blks)"
+                    ));
+                    code.push(enc_r(OPCODE_CUSTOM3_ZEROMUL_SYS, 25, ZSYS_F3_NOC_AR, 24, 22, (chiplets as u32) & 0x7F));
+                    asm.push(format!(
+                        "ZSYS.NOC.AR  x25,x24,x22# 2x2 Torus NoC + SHARP in-network all-reduce ({chiplets} chiplets)"
+                    ));
+                    code.push(enc_r(OPCODE_CUSTOM3_ZEROMUL_SYS, 26, ZSYS_F3_TOK_SAMP, 25, 0, 1));
+                    asm.push(
+                        "ZSYS.TOK.SAMP x26,x25,x0# Pre-LM L1Norm + W2A8 LM-Head + shift-temp sampler (0 mul)".into(),
+                    );
+                    code.push(enc_r(OPCODE_CUSTOM3_ZEROMUL_SYS, 27, ZSYS_F3_SPEC_VER, 26, 24, (k as u32) & 0x7F));
+                    asm.push(format!(
+                        "ZSYS.SPEC.VER x27,x26,x24# K={k} speculative prefix commit + 1-cyc KV rollback (0 div/log)"
+                    ));
+                    code.push(enc_r(OPCODE_CUSTOM3_ZEROMUL_SYS, 0, ZSYS_F3_BARRIER, 27, 0, (chiplets as u32) & 0x7F));
+                    asm.push(format!(
+                        "ZSYS.BARRIER x0,x27,x0  # Fault-tolerant {chiplets}-chiplet collective barrier (SAT deadlock-free)"
+                    ));
+                }
             }
         }
 
@@ -571,6 +630,32 @@ impl SiliconCompiler {
         s
     }
 
+    /// Generate a `#![no_std]` Rust intrinsic header for `rustc --target riscv32i-unknown-none-elf`
+    /// targeting the complete 7-Chiplet Autonomous Zero-Multiplier SoC (`custom-3` `0x7B`:
+    /// `ZSYS.DMA2D`, `ZSYS.KVQ`, `ZSYS.NOC.AR`, `ZSYS.TOK.SAMP`, `ZSYS.SPEC.VER`, `ZSYS.BARRIER`)!
+    pub fn emit_rust_rv32_zeromul_sys_intrinsics(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "// Auto-generated by silicon-compiler (ce-silc) for 7-Chiplet Zero-Multiplier SoC (RV32I + custom-3 0x7B)");
+        let _ = writeln!(s, "#![no_std]");
+        let _ = writeln!(s, "#[inline(always)]");
+        let _ = writeln!(s, "pub unsafe fn zsys_full_soc_spec_step(desc_ptr: *const u16, kv_ptr: *mut u8, fault_mask: u32) -> u32 {{");
+        let _ = writeln!(s, "    let mut committed: u32 = 0;");
+        let _ = writeln!(s, "    #[cfg(target_arch = \"riscv32\")]");
+        let _ = writeln!(s, "    core::arch::asm!(");
+        let _ = writeln!(s, "        \".insn r 0x7B, 0, 4, x23, {{desc}}, {{kv}}\", // ZSYS.DMA2D (2D strided DMA)");
+        let _ = writeln!(s, "        \".insn r 0x7B, 1, 1, x24, x23, x0\",          // ZSYS.KVQ (4b shift-scale + H2O sink)");
+        let _ = writeln!(s, "        \".insn r 0x7B, 2, 4, x25, x24, x22\",         // ZSYS.NOC.AR (2x2 Torus SHARP)");
+        let _ = writeln!(s, "        \".insn r 0x7B, 4, 1, x26, x25, x0\",          // ZSYS.TOK.SAMP (0-mul LM-Head+Samp)");
+        let _ = writeln!(s, "        \".insn r 0x7B, 3, 4, {{out}}, x26, x24\",     // ZSYS.SPEC.VER (K=4 + KV rollback)");
+        let _ = writeln!(s, "        \".insn r 0x7B, 5, 4, x0, {{out}}, {{fmask}}\", // ZSYS.BARRIER (fault-tolerant sync)");
+        let _ = writeln!(s, "        desc = in(reg) desc_ptr, kv = in(reg) kv_ptr, fmask = in(reg) fault_mask, out = lateout(reg) committed");
+        let _ = writeln!(s, "    );");
+        let _ = writeln!(s, "    let _ = (desc_ptr, kv_ptr, fault_mask);");
+        let _ = writeln!(s, "    committed");
+        let _ = writeln!(s, "}}");
+        s
+    }
+
     /// Emit a Verilog `$readmemh`-compatible 32-bit ROM hex image for `SiCore-AI32` instruction memory.
     pub fn emit_rom_hex(&self, kernel: &CompiledKernel) -> String {
         let mut s = String::new();
@@ -643,6 +728,12 @@ impl SiliconCompiler {
                 }
                 TensorOp::L1ShiftPreNorm { d_model } => {
                     let _ = writeln!(s, "    // Op {idx}: L1ShiftPreNorm(d={d_model}, 0-mul/0-div/0-sqrt)");
+                }
+                TensorOp::FullSoCSpecServe { name, seq_len, draft_k, num_chiplets } => {
+                    let _ = writeln!(
+                        s,
+                        "    // Op {idx}: FullSoCSpecServe {name} (seq={seq_len}, K={draft_k}, chiplets={num_chiplets}, 0-mul 7-chiplet SoC)"
+                    );
                 }
             }
         }
@@ -758,5 +849,47 @@ mod tests {
         assert!(k.disassembly.iter().any(|l| l.starts_with("ZMOE.W2A8")));
         assert!(k.tensor_utilization_pct() > 95.0);
         assert!(comp.emit_rust_rv32_zeromul_llm_intrinsics().contains(".insn r 0x5B"));
+    }
+
+    #[test]
+    fn test_compile_custom3_zeromul_full_soc() {
+        let comp = SiliconCompiler::default();
+        let ops = [
+            TensorOp::L1ShiftPreNorm { d_model: 256 },
+            TensorOp::RopeQkFlashAttn {
+                name: "soc_attn_0mul".into(),
+                seq_len: 128,
+                head_dim: 64,
+                n_heads: 4,
+            },
+            TensorOp::SparseMoeW2A8Ffn {
+                name: "soc_moe_ffn".into(),
+                d_model: 256,
+                d_ff: 1024,
+                active_experts: 2,
+                total_experts: 4,
+                residual_skip: true,
+            },
+            TensorOp::FullSoCSpecServe {
+                name: "soc_7chiplet_serve".into(),
+                seq_len: 128,
+                draft_k: 4,
+                num_chiplets: 4,
+            },
+        ];
+        let k = comp.compile("full_soc_7chiplet_serve", &ops);
+        let custom3_cnt = k
+            .machine_code
+            .iter()
+            .filter(|&&w| (w & 0x7F) == OPCODE_CUSTOM3_ZEROMUL_SYS)
+            .count();
+        assert_eq!(custom3_cnt, 6, "Expected all 6 custom-3 SoC instructions (funct3 0..=5)");
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZSYS.DMA2D")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZSYS.KVQ")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZSYS.NOC.AR")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZSYS.TOK.SAMP")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZSYS.SPEC.VER")));
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZSYS.BARRIER")));
+        assert!(comp.emit_rust_rv32_zeromul_sys_intrinsics().contains(".insn r 0x7B"));
     }
 }

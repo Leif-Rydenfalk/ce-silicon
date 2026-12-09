@@ -7,8 +7,9 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreEdge30, SiCoreKvCompressTile,
-    SiCoreRoPEQKTile, SiCoreSpecDecodeTile, SiCoreTokenGenTile, SiCoreTransformerTile,
-    SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
+    SiCoreRoPEQKTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreTokenGenTile,
+    SiCoreTransformerTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
+    WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
@@ -37,6 +38,7 @@ enum ActiveChip {
     ZeroMulFabric4(SiCoreZeroMulFabric4),
     SpecDecode(SiCoreSpecDecodeTile),
     KvCompress(SiCoreKvCompressTile),
+    SoCCtrl(SiCoreSoCCtrlTile),
 }
 
 struct SignOffWasmApp {
@@ -98,7 +100,8 @@ impl SignOffWasmApp {
             15 => ActiveChip::TokenGen(SiCoreTokenGenTile::build()),
             16 => ActiveChip::ZeroMulFabric4(SiCoreZeroMulFabric4::build()),
             17 => ActiveChip::SpecDecode(SiCoreSpecDecodeTile::build()),
-            _ => ActiveChip::KvCompress(SiCoreKvCompressTile::build()),
+            18 => ActiveChip::KvCompress(SiCoreKvCompressTile::build()),
+            _ => ActiveChip::SoCCtrl(SiCoreSoCCtrlTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -121,6 +124,7 @@ impl SignOffWasmApp {
             ActiveChip::ZeroMulFabric4(f) => (&f.circuit, f.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::SpecDecode(s) => (&s.circuit, s.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::KvCompress(k) => (&k.circuit, k.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::SoCCtrl(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -193,6 +197,7 @@ impl SignOffWasmApp {
             ActiveChip::ZeroMulFabric4(f) => &f.circuit,
             ActiveChip::SpecDecode(s) => &s.circuit,
             ActiveChip::KvCompress(k) => &k.circuit,
+            ActiveChip::SoCCtrl(c) => &c.circuit,
         }
     }
 
@@ -417,6 +422,25 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(kv.clk);
                 }
+                ActiveChip::SoCCtrl(sc) => {
+                    self.sim.set_input(sc.cmd_enq, (s & 3) == 0);
+                    self.sim.set_input(sc.cmd_deq, (s & 3) == 2);
+                    self.sim.set_bus(sc.cmd_in, ((s as u64) << 8) | (s.wrapping_mul(5) as u64));
+                    self.sim.set_input(sc.dma_start, (s & 7) == 0);
+                    self.sim.set_bus(sc.dma_base, ((s as u64) & 0xF) << 8);
+                    self.sim.set_bus(sc.dma_stride, 0x20);
+                    self.sim.set_bus(sc.dma_burst_len, 4);
+                    self.sim.set_bus(sc.tile_done, (1u64 << (s & 3)) | 1);
+                    self.sim.set_bus(sc.fault_mask, 0b1000);
+                    self.sim.set_bus(sc.tmr_a, s as u64);
+                    self.sim.set_bus(sc.tmr_b, s.wrapping_add(17) as u64);
+                    self.sim.set_input(sc.tmr_sub, (s & 4) != 0);
+                    self.sim.set_input(sc.tmr_f0, (s & 8) != 0);
+                    self.sim.set_input(sc.desc_we, (s & 3) == 0);
+                    self.sim.set_bus(sc.desc_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(sc.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -454,7 +478,8 @@ impl SignOffWasmApp {
             15 => 40.0, // SiCore-TokenGenTile 0-Mul LM-Head + Sampler + AutoRegFSM
             16 => 64.0, // SiCore-ZeroMulFabric4 2x2 Torus NoC + SHARP All-Reduce
             17 => 48.0, // SiCore-SpecDecodeTile K=4 Speculative Decode + Paged KV Rollback
-            _ => 32.0,  // SiCore-KvCompressTile 4-Bit Shift-Scale KV Quant + H2O Sink Evict
+            18 => 32.0, // SiCore-KvCompressTile 4-Bit Shift-Scale KV Quant + H2O Sink Evict
+            _ => 16.0,  // SiCore-SoCCtrlTile Autonomous CmdFIFO + 2D DMA + Fault-Tolerant Barrier + TMR
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -805,6 +830,20 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.settle();
             sim.clock_tick(kv.clk);
             sim.set_input(kv.rst_n, true);
+            sim.settle();
+        }
+        ActiveChip::SoCCtrl(sc) => {
+            sim.set_input(sc.clk, false);
+            sim.set_input(sc.rst_n, false);
+            sim.set_input(sc.cmd_enq, false);
+            sim.set_input(sc.cmd_deq, false);
+            sim.set_input(sc.dma_start, false);
+            sim.set_bus(sc.fault_mask, 0b1000);
+            sim.set_input(sc.tmr_f0, false);
+            sim.set_input(sc.tmr_f1, false);
+            sim.settle();
+            sim.clock_tick(sc.clk);
+            sim.set_input(sc.rst_n, true);
             sim.settle();
         }
     }

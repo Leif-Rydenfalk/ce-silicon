@@ -15,6 +15,7 @@ pub mod l5_norm;
 pub mod l5_resilient;
 pub mod l5_rope_qk;
 pub mod l5_scalable;
+pub mod l5_soc_ctrl;
 pub mod l5_sparse;
 pub mod l5_specdecode;
 pub mod l5_tokengen;
@@ -38,6 +39,7 @@ pub mod prelude {
     pub use crate::l5_resilient::*;
     pub use crate::l5_rope_qk::*;
     pub use crate::l5_scalable::*;
+    pub use crate::l5_soc_ctrl::*;
     pub use crate::l5_sparse::*;
     pub use crate::l5_specdecode::*;
     pub use crate::l5_tokengen::*;

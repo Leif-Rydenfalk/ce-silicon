@@ -533,6 +533,160 @@ pub fn run_zeromul_transformer_layer_hw(
     }
 }
 
+/// Hardware `KvShiftQuant4x4 + KvShiftDequant4x4` (`ZSYS.KVQ`, `custom-3 0x7B, f3=1`):
+/// 4-bit zero-multiplier shared-exponent power-of-2 KV quantize + bit-exact shift dequantize!
+/// Returns `(exp3, q[4], deq[4])` matching `SiCore-KvCompressTile` static CMOS transistors 100%!
+#[inline(always)]
+pub const fn kv_shift_quant_dequant_hw(x: [i8; 4]) -> (u8, [i8; 4], [i8; 4]) {
+    let mut or_mag: u8 = 0;
+    let mut i = 0;
+    while i < 4 {
+        let a = if x[i] < 0 {
+            (-(x[i] as i16)) as u8
+        } else {
+            x[i] as u8
+        };
+        or_mag |= a;
+        i += 1;
+    }
+    let exp3: u8 = if (or_mag & 0x80) != 0 {
+        5
+    } else if (or_mag & 0x40) != 0 {
+        4
+    } else if (or_mag & 0x20) != 0 {
+        3
+    } else if (or_mag & 0x10) != 0 {
+        2
+    } else if (or_mag & 0x08) != 0 {
+        1
+    } else {
+        0
+    };
+    let mut q = [0i8; 4];
+    let mut deq = [0i8; 4];
+    let mut j = 0;
+    while j < 4 {
+        let mut qi = (x[j] >> exp3) as i16;
+        if qi > 7 {
+            qi = 7;
+        } else if qi < -8 {
+            qi = -8;
+        }
+        q[j] = qi as i8;
+        let mut yi = qi << exp3;
+        if yi > 127 {
+            yi = 127;
+        } else if yi < -128 {
+            yi = -128;
+        }
+        deq[j] = yi as i8;
+        j += 1;
+    }
+    (exp3, q, deq)
+}
+
+/// Hardware `H2oSinkEvict4` (`ZSYS.KVQ`, `custom-3 0x7B, f3=1`):
+/// StreamingLLM Attention-Sink lock (Slot 0 protected when `sink_lock=true`) + Heavy-Hitter min-importance eviction!
+#[inline(always)]
+pub const fn h2o_sink_evict4_hw(sink_lock: bool, imp: [u8; 4]) -> (u8, u8) {
+    let eff0 = if sink_lock { 255u8 } else { imp[0] };
+    let (id01, sc01) = if eff0 <= imp[1] { (0u8, eff0) } else { (1u8, imp[1]) };
+    let (id23, sc23) = if imp[2] <= imp[3] { (2u8, imp[2]) } else { (3u8, imp[3]) };
+    if sc01 <= sc23 { (id01, sc01) } else { (id23, sc23) }
+}
+
+/// Hardware `SatVecAdd4` (`ZSYS.NOC.AR`, `custom-3 0x7B, f3=2`):
+/// SHARP in-network saturating 4-lane INT8 All-Reduce matching `SiCore-ZeroMulFabric4`!
+#[inline(always)]
+pub const fn sat_vec_add4_hw(a: [i8; 4], b: [i8; 4]) -> [i8; 4] {
+    [
+        a[0].saturating_add(b[0]),
+        a[1].saturating_add(b[1]),
+        a[2].saturating_add(b[2]),
+        a[3].saturating_add(b[3]),
+    ]
+}
+
+/// Hardware `SpecPrefixCommit4` (`ZSYS.SPEC.VER`, `custom-3 0x7B, f3=3`):
+/// Contiguous K=4 prefix-AND commit + recovery/bonus token + EOS halt matching `SiCore-SpecDecodeTile`!
+/// Returns `(prefix_mask, accept_count, final_tok, eos_hit)`.
+#[inline(always)]
+pub const fn spec_prefix_commit4_hw(
+    ok_mask: u8,
+    draft_tok: [u8; 4],
+    target_tok: [u8; 4],
+    bonus_tok: u8,
+    eos_tok: u8,
+) -> (u8, u8, u8, bool) {
+    let ok0 = (ok_mask & 1) != 0;
+    let ok1 = ((ok_mask >> 1) & 1) != 0;
+    let ok2 = ((ok_mask >> 2) & 1) != 0;
+    let ok3 = ((ok_mask >> 3) & 1) != 0;
+    let p0 = ok0;
+    let p1 = p0 && ok1;
+    let p2 = p1 && ok2;
+    let p3 = p2 && ok3;
+    let prefix_mask = (p0 as u8) | ((p1 as u8) << 1) | ((p2 as u8) << 2) | ((p3 as u8) << 3);
+    let accept_count = (p0 as u8) + (p1 as u8) + (p2 as u8) + (p3 as u8);
+    let final_tok = if p3 {
+        bonus_tok & 0xF
+    } else if p2 {
+        target_tok[3] & 0xF
+    } else if p1 {
+        target_tok[2] & 0xF
+    } else if p0 {
+        target_tok[1] & 0xF
+    } else {
+        target_tok[0] & 0xF
+    };
+    let eos = eos_tok & 0xF;
+    let eos_hit = (p0 && (draft_tok[0] & 0xF) == eos)
+        || (p1 && (draft_tok[1] & 0xF) == eos)
+        || (p2 && (draft_tok[2] & 0xF) == eos)
+        || (p3 && (draft_tok[3] & 0xF) == eos)
+        || final_tok == eos;
+    (prefix_mask, accept_count, final_tok, eos_hit)
+}
+
+/// Hardware `TileBarrierSync4` (`ZSYS.BARRIER`, `custom-3 0x7B, f3=5`):
+/// Fault-tolerant 4-chiplet collective barrier synchronizer (dead chiplets masked via `fault_mask`!).
+/// Returns `(next_arrive_mask, release)`.
+#[inline(always)]
+pub const fn tile_barrier_step_hw(arrive_q: u8, tile_done: u8, fault_mask: u8) -> (u8, bool) {
+    let eff = (arrive_q | tile_done | fault_mask) & 0x0F;
+    let release = eff == 0x0F;
+    let next = if release { 0 } else { (arrive_q | tile_done) & 0x0F };
+    (next, release)
+}
+
+/// Hardware `DmaStrideEngine12` (`ZSYS.DMA2D`, `custom-3 0x7B, f3=0`):
+/// 12-bit 2D strided tensor DMA step matching `SiCore-SoCCtrlTile`!
+/// Returns `(next_addr, next_rem, next_busy, done_pulse)`.
+#[inline(always)]
+pub const fn dma_stride_step_hw(
+    cur_addr: u16,
+    rem_cnt: u8,
+    busy: bool,
+    start: bool,
+    base: u16,
+    stride: u16,
+    burst_len: u8,
+) -> (u16, u8, bool, bool) {
+    let done_pulse = busy && rem_cnt == 1;
+    let (next_addr, next_rem, next_busy) = if start {
+        (base & 0xFFF, burst_len & 0xF, (burst_len & 0xF) != 0)
+    } else if busy {
+        if rem_cnt <= 1 {
+            (cur_addr & 0xFFF, 0, false)
+        } else {
+            ((cur_addr.wrapping_add(stride)) & 0xFFF, rem_cnt - 1, true)
+        }
+    } else {
+        (cur_addr & 0xFFF, rem_cnt & 0xF, false)
+    };
+    (next_addr, next_rem, next_busy, done_pulse)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +758,24 @@ mod tests {
         assert_eq!(out.expert_mask, 0b1010);
         assert_eq!(out.ffn_q8, [0, 6, 0, 6]);
         assert_eq!(out.y_out, [20, 26, -8, 26]);
+    }
+
+    #[test]
+    fn custom3_zeromul_sys_runtime_bit_exact() {
+        let (exp, q, deq) = kv_shift_quant_dequant_hw([96, -80, 48, -32]);
+        assert_eq!(exp, 4);
+        assert_eq!(q, [6, -5, 3, -2]);
+        assert_eq!(deq, [96, -80, 48, -32]);
+        assert_eq!(h2o_sink_evict4_hw(true, [5, 100, 12, 80]), (2, 12));
+        assert_eq!(sat_vec_add4_hw([100, -100, 50, -20], [50, -50, 20, 5]), [127, -128, 70, -15]);
+        assert_eq!(
+            spec_prefix_commit4_hw(0b1011, [1, 2, 3, 4], [1, 2, 9, 4], 15, 0),
+            (0b0011, 2, 9, false)
+        );
+        let (a1, r1) = tile_barrier_step_hw(0b0011, 0b0100, 0b1000);
+        assert!(r1);
+        assert_eq!(a1, 0);
+        let (addr, rem, busy, done) = dma_stride_step_hw(0x100, 3, true, false, 0, 0x20, 0);
+        assert_eq!((addr, rem, busy, done), (0x120, 2, true, false));
     }
 }

@@ -5,23 +5,25 @@ use silicon_cpu::{
     emit_brain3d_sv_package, emit_gfx3d_sv_package, emit_hyper_cim_sv_package,
     emit_hypertrain3d_sv_package, emit_kvcompress_sv_package, emit_logwave_sv_package,
     emit_master16_train_sv_package, emit_omega3d_sv_package, emit_rope_qk_sv_package,
-    emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package,
-    emit_specdecode_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
-    emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package,
-    emit_zeromul_train_sv_package, format_scaling_table, program_collatz,
-    program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
+    emit_simgrid_sv_package, emit_soc_ctrl_sv_package, emit_sparse_pod_tile_sv_package,
+    emit_sparse_router_sv_package, emit_specdecode_sv_package, emit_tokengen_sv_package,
+    emit_transformer_tile_sv_package, emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package,
+    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, format_scaling_table,
+    program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
     prove_grad_outer_csd8_formal, prove_h2o_sink_evict4_formal, prove_qk_csd_mul4x8_formal,
     prove_sat_res_add8_formal, prove_spec_prefix_commit4_formal, prove_temp_jitter_argmax_formal,
-    run_1000x_ai_shootout, run_3d_checkerboard_brain_sim, run_beat_intel_fault_shootout,
-    run_bitwidth_scaling_bench, run_cache_noc_ablation, run_chained_3tile_cmos_llm_pipeline,
-    run_graphics_gpu_benchmark, run_kvcompress_context_roofline,
-    run_multichiplet_scaling_roofline, run_physics_sim_benchmark, run_specdecode_roofline,
-    AiChipInt8Tpu, AiChipScalar32, AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2,
-    CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8,
-    SiCoreAi32, SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D,
-    SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi,
-    SiCoreRoPEQKTile, SiCoreSimGrid3D, SiCoreSparsePodTile, SiCoreSparseRouter,
+    prove_tile_barrier_deadlock_free_formal, run_1000x_ai_shootout,
+    run_3d_checkerboard_brain_sim, run_7chiplet_full_soc_cmos_pipeline,
+    run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
+    run_chained_3tile_cmos_llm_pipeline, run_graphics_gpu_benchmark,
+    run_kvcompress_context_roofline, run_multichiplet_scaling_roofline,
+    run_physics_sim_benchmark, run_specdecode_roofline, AiChipInt8Tpu, AiChipScalar32,
+    AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
+    MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
+    SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreKvCompressTile,
+    SiCoreLogWave, SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi, SiCoreRoPEQKTile,
+    SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile, SiCoreSparseRouter,
     SiCoreSpecDecodeTile, SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreXnorPop,
     SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
 };
@@ -75,6 +77,7 @@ fn main() {
         "fabric4" | "zeromul-fabric" | "noc" => cmd_fabric4_bench(rest),
         "specdecode" | "spec-decode" | "medusa" => cmd_specdecode_bench(rest),
         "kvcompress" | "kv-compress" | "h2o" => cmd_kvcompress_bench(rest),
+        "soc-ctrl" | "full-soc" | "socctrl" => cmd_soc_ctrl_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1389,6 +1392,26 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "soc-ctrl" | "dma-barrier" | "socctrl" => {
+            let mut b = CircuitBuilder::new("SOC_CTRL_BARRIER_DMA_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let start = b.input("dma_start");
+            let base = b.input_bus::<12>("dma_base");
+            let stride = b.input_bus::<12>("dma_stride");
+            let blen = b.input_bus::<4>("dma_burst_len");
+            let tile_done = b.input_bus::<4>("tile_done");
+            let fault_mask = b.input_bus::<4>("fault_mask");
+            let dma = DmaStrideEngine12::wire(&mut b, clk, rst_n, start, base, stride, blen);
+            let bar = TileBarrierSync4::wire(&mut b, clk, rst_n, tile_done, fault_mask);
+            b.output_bus("cur_addr_q", dma.cur_addr_q);
+            b.output_bus("rem_cnt_q", dma.rem_cnt_q);
+            b.output("busy_q", dma.busy_q);
+            b.output("done_pulse", dma.done_pulse);
+            b.output_bus("arrive_q", bar.arrive_q);
+            b.output("barrier_release", bar.barrier_release);
+            b.build()
+        }
         "kv-compress" | "kvcompress" => {
             let mut b = CircuitBuilder::new("KV_SHIFT_QUANT4X4_130NM");
             let x: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("x{i}")));
@@ -3318,6 +3341,196 @@ fn cmd_kvcompress_bench(args: &[String]) {
         .expect("Write kvcompress ngspice deck");
     println!();
     println!("  [5/5] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_soc_ctrl_bench(args: &[String]) {
+    use silicon_compiler::{SiliconCompiler, TensorOp, OPCODE_CUSTOM3_ZEROMUL_SYS};
+
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-SoCCtrlTile + LIVE 7-CHIPLET ~392K-MOSFET AUTONOMOUS ZERO-MUL AI SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreSoCCtrlTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreSoCCtrlTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, dma_addrs, cmd_pop, barrier_rel, tmr_sum) = chip.verify_end_to_end_soc_ctrl();
+
+    println!("  [1/6] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-SoCCtrlTile`, 0 Multipliers / TMR Supervisor):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : SoCCtrl=[{}] | CmdFIFO=0x{:04X} | DMA=[0x{:03X},0x{:03X},0x{:03X}] | Barrier(1 dead)=[{}] | TMR(1 fault)={}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        cmd_pop,
+        dma_addrs[0],
+        dma_addrs[1],
+        dma_addrs[2],
+        if barrier_rel { "RELEASED" } else { "STALLED" },
+        tmr_sum
+    );
+
+    println!();
+    println!("  [2/6] LIVE 7-CHIPLET FULL-SOC CMOS PIPELINE (ALL 7 ZERO-MUL CHIPLETS CHAINED LIVE ON REAL MOSFETS):");
+    let full = run_7chiplet_full_soc_cmos_pipeline();
+    println!(
+        "    Chiplets : SoCCtrl({}T) + KvCompress({}T) + RoPEQK({}T) + Fabric4({}T)",
+        full.soc_ctrl_mosfets, full.kvcompress_mosfets, full.rope_qk_mosfets, full.fabric4_mosfets
+    );
+    println!(
+        "             + ZeroMulNorm({}T) + TokenGen({}T) + SpecDecode({}T) = {} REAL MOSFETS (0 Multipliers!)",
+        full.norm_block_mosfets, full.tokengen_mosfets, full.specdecode_mosfets, full.total_soc_mosfets
+    );
+    println!(
+        "    Dataflow : DMA=[0x{:03X},0x{:03X},0x{:03X}] -> KVdeq={:?} -> Attn={:?} -> NoC_AR={:?}",
+        full.dma_addrs[0], full.dma_addrs[1], full.dma_addrs[2],
+        full.kv_deq_vec, full.attn_out, full.noc_allreduce_out
+    );
+    println!(
+        "             -> MoE_FFN={:?} -> LM_Logits={:?} -> SpecRollback={}->FinalPos={} | Verified=[{}] ({:.1} ms)",
+        full.moe_ffn_out,
+        full.lm_logits,
+        full.spec_rollback_pos,
+        full.spec_final_pos,
+        if full.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        full.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/6] ZERO-DEP FORMAL SAT DEADLOCK-FREEDOM PROOF (`TileBarrierSync4`, All 4,096 Symbolic States):");
+    let fp = prove_tile_barrier_deadlock_free_formal();
+    println!(
+        "    SAT Proof: Equiv=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Deadlock-Mutant Caught=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN DEADLOCK-FREE" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/6] `RV32I + custom-3 (0x7B)` FULL-SOC ISA COMPILER + `#![no_std]` RUNTIME BIT-EXACT PARITY:");
+    let comp = SiliconCompiler::default();
+    let ops = [
+        TensorOp::L1ShiftPreNorm { d_model: 256 },
+        TensorOp::RopeQkFlashAttn {
+            name: "soc_rope_qk_attn".into(),
+            seq_len: 128,
+            head_dim: 64,
+            n_heads: 4,
+        },
+        TensorOp::SparseMoeW2A8Ffn {
+            name: "soc_moe_w2a8".into(),
+            d_model: 256,
+            d_ff: 1024,
+            active_experts: 2,
+            total_experts: 4,
+            residual_skip: true,
+        },
+        TensorOp::FullSoCSpecServe {
+            name: "soc_7chiplet_serve".into(),
+            seq_len: 128,
+            draft_k: 4,
+            num_chiplets: 4,
+        },
+    ];
+    let kernel = comp.compile("full_soc_7chiplet_serve", &ops);
+    let c3_cnt = kernel
+        .machine_code
+        .iter()
+        .filter(|&&w| (w & 0x7F) == OPCODE_CUSTOM3_ZEROMUL_SYS)
+        .count();
+    let (rt_exp, _, rt_kvdeq) = ce_silicon_rt::kv_shift_quant_dequant_hw([96, -80, 48, -32]);
+    let (rt_bnext, rt_brel) = ce_silicon_rt::tile_barrier_step_hw(0b0011, 0b0100, 0b1000);
+    let (rt_a1, _, _, _) = ce_silicon_rt::dma_stride_step_hw(0x100, 3, true, false, 0, 0x20, 0);
+    let rt_ok = rt_exp == 4 && rt_kvdeq == full.kv_deq_vec && rt_bnext == 0 && rt_brel && rt_a1 == 0x120;
+    println!(
+        "    Compiler : {} RV32 words ({} custom-3 0x7B ops) | Util {:.1}% | #![no_std] RT Parity=[{}]",
+        kernel.machine_code.len(),
+        c3_cnt,
+        kernel.tensor_utilization_pct(),
+        if rt_ok { "100% BIT-EXACT" } else { "MISMATCH" }
+    );
+    for line in kernel.disassembly.iter().filter(|l| l.starts_with("ZSYS.")) {
+        println!("      {line}");
+    }
+
+    println!();
+    println!("  [5/6] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_bus_all(chip.fault_mask, 0b1000);
+        s.set_bus_all(chip.tile_done, 0b0111);
+        s.set_bus_all(chip.dma_base, 0x100);
+        s.set_bus_all(chip.dma_stride, 0x20);
+        s.set_bus_all(chip.dma_burst_len, 4);
+        s.set_input_all(chip.dma_start, true);
+    });
+    println!(
+        "    Speed    : {} parallel SoCCtrlTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_soc_ctrl".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_soc_ctrl dir");
+    let sv = emit_soc_ctrl_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write soc_ctrl SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("soc_ctrl_130nm_ngspice.cir"), spice_deck)
+        .expect("Write soc_ctrl ngspice deck");
+    println!();
+    println!("  [6/6] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }
 
 fn cmd_attn_bench(args: &[String]) {

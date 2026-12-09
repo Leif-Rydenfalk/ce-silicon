@@ -11,7 +11,7 @@
 //! 3. **`H2oSinkEvict4`**: StreamingLLM Attention-Sink (`sink_lock=1` strictly pins Slot 0!) + H2O Heavy-Hitter
 //!    minimum-importance 4-slot eviction tournament (formally SAT-proven to never evict a locked sink!).
 
-use crate::l0_cmos::{and2, inv, mux2, or2};
+use crate::l0_cmos::{and2, inv, or2};
 use crate::l1_datapath::{mux2_bus, mux4_bus};
 use crate::l2_math::RippleAdder;
 use crate::l5_norm::Abs9FromI8;
