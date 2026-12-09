@@ -477,9 +477,9 @@ pub fn emit_zeromul_norm_sv_package() -> BTreeMap<String, String> {
 
     files.insert(
         "l1_shift_norm4.sv".into(),
-        r#"// Zero-Multiplier, Zero-Divider, Zero-Sqrt 4-Channel L1 Shift Pre-Normalizer v2 (0 DSP48E2!)
-// Split into Stage 1 (Abs9 + Balanced L1-Sum + Shared 1-Hot MSB/Half Decoder) and
-// Stage 2 (4x Signed-Safe 1-Hot Shift-Sub + Clamp) for 2x+ Sky130 OpenSTA Fmax!
+        r#"// Zero-Multiplier, Zero-Divider, Zero-Sqrt 4-Channel L1 Shift Pre-Normalizer v3 (0 DSP48E2!)
+// Split into Stage 1 (Bit-0 Carry-Free CSA L1-Sum + Shared 1-Hot MSB/Half Decoder) and
+// Stage 2 (4x Signed-Safe 1-Hot Shift-Sub + O(1) Sign-Ext Clamp) for Pareto Sky130 OpenSTA Fmax!
 
 module l1_shift_norm4 (
     input  logic [31:0] x_flat,
@@ -499,30 +499,29 @@ module l1_shift_norm4_s1 (
     output logic [9:0]  oh,
     output logic [8:0]  qtr_oh
 );
-    logic signed [7:0] x0, x1, x2, x3;
-    logic [8:0]        ax0, ax1, ax2, ax3;
-    logic [9:0]        s01, s23;
-
-    function automatic logic [8:0] abs9_from_i8(input logic signed [7:0] xv);
-        logic signed [8:0] x9;
-        x9 = {xv[7], xv};
-        abs9_from_i8 = xv[7] ? (-x9) : x9;
-    endfunction
-
     always_comb begin
-        x0 = x_flat[7:0];
-        x1 = x_flat[15:8];
-        x2 = x_flat[23:16];
-        x3 = x_flat[31:24];
-        ax0 = abs9_from_i8(x0);
-        ax1 = abs9_from_i8(x1);
-        ax2 = abs9_from_i8(x2);
-        ax3 = abs9_from_i8(x3);
-        s01 = {1'b0, ax0} + {1'b0, ax1};
-        s23 = {1'b0, ax2} + {1'b0, ax3};
-        l1_sum = s01 + s23;
+        logic signed [7:0] x0, x1, x2, x3;
+        logic [7:0]        p0, p1, p2, p3;
+        logic [2:0]        c_lo;
+        logic [9:0]        cs1_s, cs1_c, cs2_s, cs2_c, cs3_s, cs3_c;
+        x0 = x_flat[7:0];   x1 = x_flat[15:8];
+        x2 = x_flat[23:16]; x3 = x_flat[31:24];
+        p0 = {1'b0, x0[6:1] ^ {6{x0[7]}}, x0[0]};
+        p1 = {1'b0, x1[6:1] ^ {6{x1[7]}}, x1[0]};
+        p2 = {1'b0, x2[6:1] ^ {6{x2[7]}}, x2[0]};
+        p3 = {1'b0, x3[6:1] ^ {6{x3[7]}}, x3[0]};
+        c_lo = {2'b0, (x0[7] & ~x0[0])}
+             + {2'b0, (x1[7] & ~x1[0])}
+             + {2'b0, (x2[7] & ~x2[0])}
+             + {2'b0, (x3[7] & ~x3[0])};
+        cs1_s = {2'b0, p0 ^ p1 ^ p2};
+        cs1_c = {1'b0, (p0 & p1) | (p1 & p2) | (p0 & p2), 1'b0};
+        cs2_s = cs1_s ^ cs1_c ^ {2'b0, p3};
+        cs2_c = {((cs1_s[8:0] & cs1_c[8:0]) | (cs1_c[8:0] & {1'b0, p3}) | (cs1_s[8:0] & {1'b0, p3})), 1'b0};
+        cs3_s = cs2_s ^ cs2_c ^ {6'b0, c_lo, 1'b0};
+        cs3_c = {((cs2_s[8:0] & cs2_c[8:0]) | (cs2_c[8:0] & {5'b0, c_lo, 1'b0}) | (cs2_s[8:0] & {5'b0, c_lo, 1'b0})), 1'b0};
+        l1_sum = cs3_s + cs3_c;
 
-        // Shared 10-bit 1-hot MSB decoder (replaces 4x duplicated 10-level priority encoders!)
         oh[9] = l1_sum[9];
         oh[8] = ~l1_sum[9] & l1_sum[8];
         oh[7] = ~(|l1_sum[9:8]) & l1_sum[7];
@@ -534,7 +533,6 @@ module l1_shift_norm4_s1 (
         oh[1] = ~(|l1_sum[9:2]) & l1_sum[1];
         oh[0] = ~(|l1_sum[9:1]) & l1_sum[0];
 
-        // Shared 9-bit 0.75x half-bit 1-hot mask: qtr_oh[k] => msb = k+1 & l1_sum[k] (shift k+3)
         qtr_oh[8] = oh[9] & l1_sum[8];
         qtr_oh[7] = oh[8] & l1_sum[7];
         qtr_oh[6] = oh[7] & l1_sum[6];
@@ -561,20 +559,11 @@ module l1_shift_norm4_s2 (
         logic signed [15:0] x16;
         logic signed [15:0] s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
         logic signed [15:0] base, qtr, refv;
+        logic               ovf;
         x16 = {xv[7], xv, 7'b0000000};
-        // Precompute signed arithmetic right shifts before 1-hot masking (signed-safe!)
-        s0  = x16;
-        s1  = x16 >>> 1;
-        s2  = x16 >>> 2;
-        s3  = x16 >>> 3;
-        s4  = x16 >>> 4;
-        s5  = x16 >>> 5;
-        s6  = x16 >>> 6;
-        s7  = x16 >>> 7;
-        s8  = x16 >>> 8;
-        s9  = x16 >>> 9;
-        s10 = x16 >>> 10;
-        s11 = x16 >>> 11;
+        s0  = x16;         s1  = x16 >>> 1;  s2  = x16 >>> 2;  s3  = x16 >>> 3;
+        s4  = x16 >>> 4;   s5  = x16 >>> 5;  s6  = x16 >>> 6;  s7  = x16 >>> 7;
+        s8  = x16 >>> 8;   s9  = x16 >>> 9;  s10 = x16 >>> 10; s11 = x16 >>> 11;
 
         base = $signed(
             ({16{msb_oh[0]}} & s0) | ({16{msb_oh[1]}} & s1) | ({16{msb_oh[2]}} & s2) |
@@ -588,9 +577,8 @@ module l1_shift_norm4_s2 (
             ({16{q_oh[6]}} & s9)  | ({16{q_oh[7]}} & s10) | ({16{q_oh[8]}} & s11)
         );
         refv = base - qtr;
-        if (refv > 16'sd127)       l1_lane_oh = 8'sd127;
-        else if (refv < -16'sd128) l1_lane_oh = -8'sd128;
-        else                       l1_lane_oh = refv[7:0];
+        ovf  = ~(&refv[15:7]) & (|refv[15:7]);
+        l1_lane_oh = ovf ? (refv[15] ? -8'sd128 : 8'sd127) : refv[7:0];
     endfunction
 
     always_comb begin
@@ -665,32 +653,32 @@ module sicore_zeromul_norm_block (
         mask_c = override_dense ? 4'b1111 : ((4'b0001 << top1) | (4'b0001 << top2));
     end
 
-    // Stage 1: 4x4 Zero-Multiplier W2A8 / 1.58b Systolic FFN (fused single-adder sub_cin PE!)
+    // Stage 1: 4x4 Zero-Multiplier W2A8 / 1.58b Systolic FFN (exact 12-bit psum_pipe saves 64 FFs + 64 FAs!)
     logic [1:0]         w_reg [0:3][0:3];
     logic signed [7:0]  act_pipe [0:3][0:3];
-    logic signed [15:0] psum_pipe [0:3][0:3];
+    logic signed [11:0] psum_pipe [0:3][0:3];
     logic [31:0]        y_res_r;
 
-    function automatic logic signed [15:0] w2a8_add_operand(
+    function automatic logic signed [11:0] w2a8_add_operand(
         input logic [1:0]        w2,
         input logic              is_w2,
         input logic              en,
         input logic signed [7:0] a
     );
-        logic signed [15:0] a16;
-        a16 = {{8{a[7]}}, a};
-        if (!en) w2a8_add_operand = 16'sd0;
+        logic signed [11:0] a12;
+        a12 = {{4{a[7]}}, a};
+        if (!en) w2a8_add_operand = 12'sd0;
         else case (w2)
-            2'b01:   w2a8_add_operand = a16;
-            2'b11:   w2a8_add_operand = ~a16; // +1 fused into carry-in of single 16-bit adder!
-            2'b10:   w2a8_add_operand = is_w2 ? (a16 <<< 1) : 16'sd0;
-            default: w2a8_add_operand = 16'sd0;
+            2'b01:   w2a8_add_operand = a12;
+            2'b11:   w2a8_add_operand = ~a12; // +1 fused into carry-in of single 12-bit adder!
+            2'b10:   w2a8_add_operand = is_w2 ? (a12 <<< 1) : 12'sd0;
+            default: w2a8_add_operand = 12'sd0;
         endcase
     endfunction
 
     /* verilator lint_off UNUSEDSIGNAL */
-    function automatic logic signed [7:0] relu_q8(input logic signed [15:0] acc, input logic relu_en);
-        if (relu_en && acc[15]) relu_q8 = 8'sd0;
+    function automatic logic signed [7:0] relu_q8(input logic signed [11:0] acc, input logic relu_en);
+        if (relu_en && acc[11]) relu_q8 = 8'sd0;
         else                    relu_q8 = acc[10:3];
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
@@ -698,9 +686,7 @@ module sicore_zeromul_norm_block (
     function automatic logic signed [7:0] sat_add8(input logic signed [7:0] a, input logic signed [7:0] b);
         logic signed [8:0] s;
         s = {a[7], a} + {b[7], b};
-        if (s > 9'sd127)       sat_add8 = 8'sd127;
-        else if (s < -9'sd128) sat_add8 = -8'sd128;
-        else                   sat_add8 = s[7:0];
+        sat_add8 = (s[8] ^ s[7]) ? (s[8] ? -8'sd128 : 8'sd127) : s[7:0];
     endfunction
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -717,7 +703,7 @@ module sicore_zeromul_norm_block (
                 for (int c = 0; c < 4; c = c + 1) begin
                     w_reg[r][c]     <= 2'b00;
                     act_pipe[r][c]  <= 8'sd0;
-                    psum_pipe[r][c] <= 16'sd0;
+                    psum_pipe[r][c] <= 12'sd0;
                 end
         end else begin
             // Stage 0A -> 0B
@@ -735,14 +721,14 @@ module sicore_zeromul_norm_block (
             for (int r = 0; r < 4; r = r + 1) begin
                 for (int c = 0; c < 4; c = c + 1) begin
                     logic signed [7:0]  ain;
-                    logic signed [15:0] pin, op_b;
+                    logic signed [11:0] pin, op_b;
                     logic               sub_cin;
                     ain     = (c == 0) ? xn_r[r*8 +: 8] : act_pipe[r][c-1];
-                    pin     = (r == 0) ? 16'sd0         : psum_pipe[r-1][c];
+                    pin     = (r == 0) ? 12'sd0         : psum_pipe[r-1][c];
                     op_b    = w2a8_add_operand(w_reg[r][c], w2_mode, expert_mask_q[c], ain);
                     sub_cin = expert_mask_q[c] && (w_reg[r][c] == 2'b11);
                     act_pipe[r][c]  <= ain;
-                    psum_pipe[r][c] <= pin + op_b + {15'd0, sub_cin};
+                    psum_pipe[r][c] <= pin + op_b + {11'd0, sub_cin};
                 end
             end
             for (int c = 0; c < 4; c = c + 1) begin

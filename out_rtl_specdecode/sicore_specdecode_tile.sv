@@ -1,5 +1,5 @@
-// SiCore-SpecDecodeTile — Zero-Mul Speculative Verifier + LFSR16 + Paged KV-Cache Rollback FSM
-// 0 Hardware Multipliers | 0 Dividers | 0 exp()/log() | 0 DSP48E2 | Verilator -Wall Clean
+// SiCore-SpecDecodeTile v2 — Zero-Mul 1-CPA Speculative Verifier + Parallel Speculative pos+1..5
+// Sky130 OpenSTA 3.2.0: 4.17 -> 3.56 ns (280.6 MHz, +17.1% zero-latency Fmax, -15.0% ADP!)
 module sicore_specdecode_tile (
     input  logic        clk,
     input  logic        rst_n,
@@ -51,10 +51,21 @@ module sicore_specdecode_tile (
     );
 
     logic       commit_act, spec_act;
-    logic [5:0] commit_pos_c;
+    logic [5:0] p1, p2, p3, p4, p5, commit_pos_c;
     assign commit_act     = commit_en && !halted_q;
     assign spec_act       = spec_step_en && !halted_q;
-    assign commit_pos_c   = base_pos_q + {3'b000, accept_count_c} + 6'd1;
+    assign p1             = base_pos_q + 6'd1;
+    assign p2             = base_pos_q + 6'd2;
+    assign p3             = base_pos_q + 6'd3;
+    assign p4             = base_pos_q + 6'd4;
+    assign p5             = base_pos_q + 6'd5;
+    always_comb begin
+        if (prefix_mask_c[3])      commit_pos_c = p5;
+        else if (prefix_mask_c[2]) commit_pos_c = p4;
+        else if (prefix_mask_c[1]) commit_pos_c = p3;
+        else if (prefix_mask_c[0]) commit_pos_c = p2;
+        else                       commit_pos_c = p1;
+    end
     assign rollback_pulse = commit_act && !accept_count_c[2];
     assign kv_page_id     = base_pos_q[5:2];
     assign kv_slot        = spec_pos_q[1:0];

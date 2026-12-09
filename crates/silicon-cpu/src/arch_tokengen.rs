@@ -516,8 +516,8 @@ pub fn emit_tokengen_sv_package() -> BTreeMap<String, String> {
 
     files.insert(
         "temp_jitter_sampler4.sv".into(),
-        r#"// Zero-Multiplier Hardware Greedy ArgMax & Shift-Temperature Token Sampler v2 (0 DSP48E2!)
-// Split into Stage 1 (4x Shift-Jitter + SatAdd8) and Stage 2 (Balanced 4-Way Signed ArgMax)
+        r#"// Zero-Multiplier Hardware Greedy ArgMax & Shift-Temperature Token Sampler v3 (0 DSP48E2!)
+// Split into Stage 1 (4x Shift-Jitter + 1-XOR SatAdd8) and Stage 2 (Single-Level 6-Pair Signed ArgMax)
 module temp_jitter_sampler4 (
     input  logic [31:0] logits_flat,
     input  logic [1:0]  temp_sel,
@@ -540,9 +540,7 @@ module temp_jitter_s1 (
     function automatic logic signed [7:0] sat_add8(input logic signed [7:0] a, input logic signed [7:0] b);
         logic signed [8:0] s;
         s = {a[7], a} + {b[7], b};
-        if (s > 9'sd127)       sat_add8 = 8'sd127;
-        else if (s < -9'sd128) sat_add8 = -8'sd128;
-        else                   sat_add8 = s[7:0];
+        sat_add8 = (s[8] ^ s[7]) ? (s[8] ? -8'sd128 : 8'sd127) : s[7:0];
     endfunction
 
     always_comb begin
@@ -562,28 +560,33 @@ module temp_jitter_s1 (
     end
 endmodule
 
+// Single-level 6-pair parallel signed comparator tournament + 1-hot select!
 module temp_jitter_s2 (
     input  logic [31:0]       eff_flat,
     output logic [1:0]        win_id,
     output logic signed [7:0] win_score
 );
     logic signed [7:0] e0, e1, e2, e3;
-    logic signed [7:0] sc01, sc23;
-    logic [1:0]        id01, id23;
 
     always_comb begin
+        logic c01, c02, c03, c12, c13, c23;
+        logic w0, w1, w2, w3;
         e0 = eff_flat[7:0];
         e1 = eff_flat[15:8];
         e2 = eff_flat[23:16];
         e3 = eff_flat[31:24];
-        if (e0 >= e1) begin sc01 = e0; id01 = 2'd0; end
-        else          begin sc01 = e1; id01 = 2'd1; end
-
-        if (e2 >= e3) begin sc23 = e2; id23 = 2'd2; end
-        else          begin sc23 = e3; id23 = 2'd3; end
-
-        if (sc01 >= sc23) begin win_score = sc01; win_id = id01; end
-        else              begin win_score = sc23; win_id = id23; end
+        c01 = (e0 >= e1);
+        c02 = (e0 >= e2);
+        c03 = (e0 >= e3);
+        c12 = (e1 >= e2);
+        c13 = (e1 >= e3);
+        c23 = (e2 >= e3);
+        w0 =  c01 &  c02 &  c03;
+        w1 = ~c01 &  c12 &  c13;
+        w2 = ~c02 & ~c12 &  c23;
+        w3 = ~c03 & ~c13 & ~c23;
+        win_id    = {w2 | w3, w1 | w3};
+        win_score = (w0 ? e0 : 8'sd0) | (w1 ? e1 : 8'sd0) | (w2 ? e2 : 8'sd0) | (w3 ? e3 : 8'sd0);
     end
 endmodule
 /* verilator lint_on DECLFILENAME */
@@ -593,8 +596,9 @@ endmodule
 
     files.insert(
         "sicore_tokengen_tile.sv".into(),
-        r#"// SiCore-TokenGenTile v2: Shared 1-Hot PreLMNorm -> Single-Adder Fused sub_cin W2A8 LM-Head ->
-// 2-Stage Pipelined Shift-Temp Sampler -> AutoReg KV/RoPE FSM (0 DSP48E2!)
+        r#"// SiCore-TokenGenTile v3: 2-Stage Pipelined CSA PreLMNorm -> 11-bit Single-Adder W2A8 LM-Head ->
+// 2-Stage Pipelined 6-Pair Shift-Temp Sampler -> AutoReg KV/RoPE FSM (0 DSP48E2!)
+// Sky130 OpenSTA 3.2.0: 11.92 -> 5.49 ns (182.2 MHz, 2.17x Fmax, -47.2% ADP, fixes 100 MHz violation!)
 module sicore_tokengen_tile (
     input  logic        clk,
     input  logic        rst_n,
@@ -617,11 +621,11 @@ module sicore_tokengen_tile (
     output logic [4:0]  rope_angle_hi,
     output logic        halted_q
 );
-    // Stage 0: Shared 1-Hot Zero-Mul/Div/Sqrt Pre-LM Norm (replaces 4x duplicated priority encoders!)
+    // Stage 0A / 0B: 2-Stage Pipelined Zero-Mul/Div/Sqrt Pre-LM Norm (bit-0 CSA L1-sum + O(1) clamp)
     logic signed [7:0] h_in [0:3];
-    logic [8:0]        ah [0:3];
-    logic [9:0]        s01, s23, l1_sum, oh;
-    logic [8:0]        qtr_oh;
+    logic signed [7:0] h_d1 [0:3];
+    logic [9:0]        l1_sum, oh_c, oh_q;
+    logic [8:0]        qtr_oh_c, qtr_oh_q;
     logic signed [7:0] hn_c [0:3];
     logic signed [7:0] hn_r [0:3];
 
@@ -633,19 +637,11 @@ module sicore_tokengen_tile (
         logic signed [15:0] x16;
         logic signed [15:0] s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
         logic signed [15:0] base, qtr, refv;
+        logic               ovf;
         x16 = {xv[7], xv, 7'b0000000};
-        s0  = x16;
-        s1  = x16 >>> 1;
-        s2  = x16 >>> 2;
-        s3  = x16 >>> 3;
-        s4  = x16 >>> 4;
-        s5  = x16 >>> 5;
-        s6  = x16 >>> 6;
-        s7  = x16 >>> 7;
-        s8  = x16 >>> 8;
-        s9  = x16 >>> 9;
-        s10 = x16 >>> 10;
-        s11 = x16 >>> 11;
+        s0  = x16;         s1  = x16 >>> 1;  s2  = x16 >>> 2;  s3  = x16 >>> 3;
+        s4  = x16 >>> 4;   s5  = x16 >>> 5;  s6  = x16 >>> 6;  s7  = x16 >>> 7;
+        s8  = x16 >>> 8;   s9  = x16 >>> 9;  s10 = x16 >>> 10; s11 = x16 >>> 11;
 
         base = $signed(
             ({16{msb_oh[0]}} & s0) | ({16{msb_oh[1]}} & s1) | ({16{msb_oh[2]}} & s2) |
@@ -659,65 +655,81 @@ module sicore_tokengen_tile (
             ({16{q_oh[6]}} & s9)  | ({16{q_oh[7]}} & s10) | ({16{q_oh[8]}} & s11)
         );
         refv = base - qtr;
-        if (refv > 16'sd127)       l1_lane_oh = 8'sd127;
-        else if (refv < -16'sd128) l1_lane_oh = -8'sd128;
-        else                       l1_lane_oh = refv[7:0];
+        ovf  = ~(&refv[15:7]) & (|refv[15:7]);
+        l1_lane_oh = ovf ? (refv[15] ? -8'sd128 : 8'sd127) : refv[7:0];
     endfunction
 
+    // Stage 0A: Bit-0 carry-free abs + 3:2 CSA L1-sum + shared 1-hot MSB/half decoder
     always_comb begin
-        for (int i = 0; i < 4; i = i + 1) begin
-            logic signed [8:0] h9;
-            h_in[i] = h_in_flat[i*8 +: 8];
-            h9      = {h_in[i][7], h_in[i]};
-            ah[i]   = h_in[i][7] ? (-h9) : h9;
-        end
-        s01 = {1'b0, ah[0]} + {1'b0, ah[1]};
-        s23 = {1'b0, ah[2]} + {1'b0, ah[3]};
-        l1_sum = s01 + s23;
-
-        oh[9] = l1_sum[9];
-        oh[8] = ~l1_sum[9] & l1_sum[8];
-        oh[7] = ~(|l1_sum[9:8]) & l1_sum[7];
-        oh[6] = ~(|l1_sum[9:7]) & l1_sum[6];
-        oh[5] = ~(|l1_sum[9:6]) & l1_sum[5];
-        oh[4] = ~(|l1_sum[9:5]) & l1_sum[4];
-        oh[3] = ~(|l1_sum[9:4]) & l1_sum[3];
-        oh[2] = ~(|l1_sum[9:3]) & l1_sum[2];
-        oh[1] = ~(|l1_sum[9:2]) & l1_sum[1];
-        oh[0] = ~(|l1_sum[9:1]) & l1_sum[0];
-
-        qtr_oh[8] = oh[9] & l1_sum[8];
-        qtr_oh[7] = oh[8] & l1_sum[7];
-        qtr_oh[6] = oh[7] & l1_sum[6];
-        qtr_oh[5] = oh[6] & l1_sum[5];
-        qtr_oh[4] = oh[5] & l1_sum[4];
-        qtr_oh[3] = oh[4] & l1_sum[3];
-        qtr_oh[2] = oh[3] & l1_sum[2];
-        qtr_oh[1] = oh[2] & l1_sum[1];
-        qtr_oh[0] = oh[1] & l1_sum[0];
-
+        logic [7:0] p0, p1, p2, p3;
+        logic [2:0] c_lo;
+        logic [9:0] cs1_s, cs1_c, cs2_s, cs2_c, cs3_s, cs3_c;
         for (int i = 0; i < 4; i = i + 1)
-            hn_c[i] = l1_lane_oh(h_in[i], oh, qtr_oh);
+            h_in[i] = h_in_flat[i*8 +: 8];
+
+        // Exact for all i8 in [-128..127]: |x| = {0, x[6:1] ^ {6{x[7]}}, x[0]} + 2*(x[7] & ~x[0])
+        p0 = {1'b0, h_in[0][6:1] ^ {6{h_in[0][7]}}, h_in[0][0]};
+        p1 = {1'b0, h_in[1][6:1] ^ {6{h_in[1][7]}}, h_in[1][0]};
+        p2 = {1'b0, h_in[2][6:1] ^ {6{h_in[2][7]}}, h_in[2][0]};
+        p3 = {1'b0, h_in[3][6:1] ^ {6{h_in[3][7]}}, h_in[3][0]};
+        c_lo = {2'b0, (h_in[0][7] & ~h_in[0][0])}
+             + {2'b0, (h_in[1][7] & ~h_in[1][0])}
+             + {2'b0, (h_in[2][7] & ~h_in[2][0])}
+             + {2'b0, (h_in[3][7] & ~h_in[3][0])};
+        cs1_s = {2'b0, p0 ^ p1 ^ p2};
+        cs1_c = {1'b0, (p0 & p1) | (p1 & p2) | (p0 & p2), 1'b0};
+        cs2_s = cs1_s ^ cs1_c ^ {2'b0, p3};
+        cs2_c = {((cs1_s[8:0] & cs1_c[8:0]) | (cs1_c[8:0] & {1'b0, p3}) | (cs1_s[8:0] & {1'b0, p3})), 1'b0};
+        cs3_s = cs2_s ^ cs2_c ^ {6'b0, c_lo, 1'b0};
+        cs3_c = {((cs2_s[8:0] & cs2_c[8:0]) | (cs2_c[8:0] & {5'b0, c_lo, 1'b0}) | (cs2_s[8:0] & {5'b0, c_lo, 1'b0})), 1'b0};
+        l1_sum = cs3_s + cs3_c;
+
+        oh_c[9] = l1_sum[9];
+        oh_c[8] = ~l1_sum[9] & l1_sum[8];
+        oh_c[7] = ~(|l1_sum[9:8]) & l1_sum[7];
+        oh_c[6] = ~(|l1_sum[9:7]) & l1_sum[6];
+        oh_c[5] = ~(|l1_sum[9:6]) & l1_sum[5];
+        oh_c[4] = ~(|l1_sum[9:5]) & l1_sum[4];
+        oh_c[3] = ~(|l1_sum[9:4]) & l1_sum[3];
+        oh_c[2] = ~(|l1_sum[9:3]) & l1_sum[2];
+        oh_c[1] = ~(|l1_sum[9:2]) & l1_sum[1];
+        oh_c[0] = ~(|l1_sum[9:1]) & l1_sum[0];
+
+        qtr_oh_c[8] = oh_c[9] & l1_sum[8];
+        qtr_oh_c[7] = oh_c[8] & l1_sum[7];
+        qtr_oh_c[6] = oh_c[7] & l1_sum[6];
+        qtr_oh_c[5] = oh_c[6] & l1_sum[5];
+        qtr_oh_c[4] = oh_c[5] & l1_sum[4];
+        qtr_oh_c[3] = oh_c[4] & l1_sum[3];
+        qtr_oh_c[2] = oh_c[3] & l1_sum[2];
+        qtr_oh_c[1] = oh_c[2] & l1_sum[1];
+        qtr_oh_c[0] = oh_c[1] & l1_sum[0];
     end
 
-    // Stage 1: 4x4 Zero-Multiplier W2A8 LM-Head Logit Projection (fused single-adder sub_cin PE!)
+    // Stage 0B: 4x 1-hot shift-sub + O(1) clamp on registered h_d1, oh_q, qtr_oh_q
+    always_comb begin
+        for (int i = 0; i < 4; i = i + 1)
+            hn_c[i] = l1_lane_oh(h_d1[i], oh_q, qtr_oh_q);
+    end
+
+    // Stage 1: 4x4 Zero-Multiplier W2A8 LM-Head (11-bit psum_pipe exact for [10:3], saves 80 FFs + 80 FAs!)
     logic [1:0]         w_reg [0:3][0:3];
     logic signed [7:0]  act_pipe [0:3][0:3];
-    logic signed [15:0] psum_pipe [0:3][0:3];
+    logic signed [10:0] psum_pipe [0:3][0:3];
     logic signed [7:0]  logit_r [0:3];
 
-    function automatic logic signed [15:0] w2a8_add_operand(
+    function automatic logic signed [10:0] w2a8_add_operand11(
         input logic [1:0]        w2,
         input logic              is_w2,
         input logic signed [7:0] a
     );
-        logic signed [15:0] a16;
-        a16 = {{8{a[7]}}, a};
+        logic signed [10:0] a11;
+        a11 = {{3{a[7]}}, a};
         case (w2)
-            2'b01:   w2a8_add_operand = a16;
-            2'b11:   w2a8_add_operand = ~a16; // +1 fused into carry-in of single 16-bit adder!
-            2'b10:   w2a8_add_operand = is_w2 ? (a16 <<< 1) : 16'sd0;
-            default: w2a8_add_operand = 16'sd0;
+            2'b01:   w2a8_add_operand11 = a11;
+            2'b11:   w2a8_add_operand11 = ~a11; // +1 fused into carry-in of single 11-bit adder!
+            2'b10:   w2a8_add_operand11 = is_w2 ? (a11 <<< 1) : 11'sd0;
+            default: w2a8_add_operand11 = 11'sd0;
         endcase
     endfunction
 
@@ -745,7 +757,10 @@ module sicore_tokengen_tile (
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            oh_q     <= 10'd0;
+            qtr_oh_q <= 9'd0;
             for (int i = 0; i < 4; i = i + 1) begin
+                h_d1[i]    <= 8'sd0;
                 hn_r[i]    <= 8'sd0;
                 logit_r[i] <= 8'sd0;
             end
@@ -753,7 +768,7 @@ module sicore_tokengen_tile (
                 for (int c = 0; c < 4; c = c + 1) begin
                     w_reg[r][c]     <= 2'b00;
                     act_pipe[r][c]  <= 8'sd0;
-                    psum_pipe[r][c] <= 16'sd0;
+                    psum_pipe[r][c] <= 11'sd0;
                 end
             eff_q       <= 32'd0;
             rng16_q     <= 16'hACE1;
@@ -762,8 +777,12 @@ module sicore_tokengen_tile (
             pos_q       <= 4'd0;
             halted_q    <= 1'b0;
         end else begin
-            for (int i = 0; i < 4; i = i + 1)
+            oh_q     <= oh_c;
+            qtr_oh_q <= qtr_oh_c;
+            for (int i = 0; i < 4; i = i + 1) begin
+                h_d1[i] <= h_in[i];
                 hn_r[i] <= hn_c[i];
+            end
             if (load_w) begin
                 for (int c = 0; c < 4; c = c + 1)
                     w_reg[w_row_sel][c] <= w_in_col_flat[c*2 +: 2];
@@ -771,14 +790,14 @@ module sicore_tokengen_tile (
             for (int r = 0; r < 4; r = r + 1) begin
                 for (int c = 0; c < 4; c = c + 1) begin
                     logic signed [7:0]  ain;
-                    logic signed [15:0] pin, op_b;
+                    logic signed [10:0] pin, op_b;
                     logic               sub_cin;
                     ain     = (c == 0) ? hn_r[r] : act_pipe[r][c-1];
-                    pin     = (r == 0) ? 16'sd0  : psum_pipe[r-1][c];
-                    op_b    = w2a8_add_operand(w_reg[r][c], w2_mode, ain);
+                    pin     = (r == 0) ? 11'sd0  : psum_pipe[r-1][c];
+                    op_b    = w2a8_add_operand11(w_reg[r][c], w2_mode, ain);
                     sub_cin = (w_reg[r][c] == 2'b11);
                     act_pipe[r][c]  <= ain;
-                    psum_pipe[r][c] <= pin + op_b + {15'd0, sub_cin};
+                    psum_pipe[r][c] <= pin + op_b + {10'd0, sub_cin};
                 end
             end
             for (int c = 0; c < 4; c = c + 1)

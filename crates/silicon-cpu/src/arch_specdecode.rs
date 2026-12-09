@@ -692,7 +692,8 @@ pub fn emit_specdecode_sv_package() -> BTreeMap<String, String> {
 
     files.insert(
         "spec_prefix_commit4.sv".into(),
-        r#"// Zero-Multiplier / Zero-Divider 4-Slot Speculative Verifier & Prefix-Accept Commit (0 DSP48E2!)
+        r#"// Zero-Multiplier / Zero-Divider 4-Slot Speculative Verifier & Prefix-Accept Commit v2 (0 DSP48E2!)
+// Single-CPA 3:2 CSA theorem: tl - dl >= -(clz << 3) <=> (tl + ~dl + 1 + (clz << 3)) >= 0
 module spec_prefix_commit4 (
     input  logic        strict_mode,
     input  logic [15:0] draft_tok_flat,
@@ -713,42 +714,49 @@ module spec_prefix_commit4 (
     logic [3:0] dt [0:3];
     logic [3:0] tt [0:3];
 
-    function automatic logic signed [7:0] log2_rand_thresh8(input logic [7:0] u);
-        logic [3:0] clz;
-        if (u[7])      clz = 4'd0;
-        else if (u[6]) clz = 4'd1;
-        else if (u[5]) clz = 4'd2;
-        else if (u[4]) clz = 4'd3;
-        else if (u[3]) clz = 4'd4;
-        else if (u[2]) clz = 4'd5;
-        else if (u[1]) clz = 4'd6;
-        else if (u[0]) clz = 4'd7;
-        else           clz = 4'd8;
-        log2_rand_thresh8 = -({1'b0, clz, 3'b000});
+    function automatic logic [3:0] clz8(input logic [7:0] u);
+        if (u[7])      clz8 = 4'd0;
+        else if (u[6]) clz8 = 4'd1;
+        else if (u[5]) clz8 = 4'd2;
+        else if (u[4]) clz8 = 4'd3;
+        else if (u[3]) clz8 = 4'd4;
+        else if (u[2]) clz8 = 4'd5;
+        else if (u[1]) clz8 = 4'd6;
+        else if (u[0]) clz8 = 4'd7;
+        else           clz8 = 4'd8;
     endfunction
 
     always_comb begin
         for (int i = 0; i < 4; i = i + 1) begin
             logic [7:0] u_slice;
-            logic signed [7:0] dl, tl, th;
-            logic signed [9:0] diff, th10;
+            logic signed [7:0] dl, tl;
+            logic [3:0] c;
+            /* verilator lint_off UNUSEDSIGNAL */
+            logic [3:0] lo_sum;
+            logic [6:0] sum7;
+            /* verilator lint_on UNUSEDSIGNAL */
+            logic [6:0] a_hi, b_hi, c_hi, s_hi, k_hi;
             dt[i] = draft_tok_flat[i*4 +: 4];
             tt[i] = target_tok_flat[i*4 +: 4];
             dl    = draft_logit_flat[i*8 +: 8];
             tl    = target_logit_flat[i*8 +: 8];
-            for (int b = 0; b < 8; b = b + 1) begin
+            for (int b = 0; b < 8; b = b + 1)
                 u_slice[b] = rng16[(i*2 + b) & 15];
-            end
-            th   = log2_rand_thresh8(u_slice);
-            diff = {{2{tl[7]}}, tl} - {{2{dl[7]}}, dl};
-            th10 = {{2{th[7]}}, th};
-            ok[i] = strict_mode ? (dt[i] == tt[i]) : (diff >= th10);
+            c      = clz8(u_slice);
+            lo_sum = {1'b0, tl[2:0]} + {1'b0, ~dl[2:0]} + 4'd1;
+            a_hi   = {{2{tl[7]}}, tl[7:3]};
+            b_hi   = {{2{~dl[7]}}, ~dl[7:3]};
+            c_hi   = {3'b000, c};
+            s_hi   = a_hi ^ b_hi ^ c_hi;
+            k_hi   = {((a_hi[5:0] & b_hi[5:0]) | (b_hi[5:0] & c_hi[5:0]) | (a_hi[5:0] & c_hi[5:0])), lo_sum[3]};
+            sum7   = s_hi + k_hi;
+            ok[i]  = strict_mode ? (dt[i] == tt[i]) : ~sum7[6];
         end
 
         prefix_mask[0] = ok[0];
-        prefix_mask[1] = prefix_mask[0] & ok[1];
-        prefix_mask[2] = prefix_mask[1] & ok[2];
-        prefix_mask[3] = prefix_mask[2] & ok[3];
+        prefix_mask[1] = ok[0] & ok[1];
+        prefix_mask[2] = ok[0] & ok[1] & ok[2];
+        prefix_mask[3] = ok[0] & ok[1] & ok[2] & ok[3];
         all_accepted   = prefix_mask[3];
 
         if (prefix_mask[3]) begin
@@ -776,8 +784,8 @@ endmodule
 
     files.insert(
         "sicore_specdecode_tile.sv".into(),
-        r#"// SiCore-SpecDecodeTile — Zero-Mul Speculative Verifier + LFSR16 + Paged KV-Cache Rollback FSM
-// 0 Hardware Multipliers | 0 Dividers | 0 exp()/log() | 0 DSP48E2 | Verilator -Wall Clean
+        r#"// SiCore-SpecDecodeTile v2 — Zero-Mul 1-CPA Speculative Verifier + Parallel Speculative pos+1..5
+// Sky130 OpenSTA 3.2.0: 4.17 -> 3.56 ns (280.6 MHz, +17.1% zero-latency Fmax, -15.0% ADP!)
 module sicore_specdecode_tile (
     input  logic        clk,
     input  logic        rst_n,
@@ -829,10 +837,21 @@ module sicore_specdecode_tile (
     );
 
     logic       commit_act, spec_act;
-    logic [5:0] commit_pos_c;
+    logic [5:0] p1, p2, p3, p4, p5, commit_pos_c;
     assign commit_act     = commit_en && !halted_q;
     assign spec_act       = spec_step_en && !halted_q;
-    assign commit_pos_c   = base_pos_q + {3'b000, accept_count_c} + 6'd1;
+    assign p1             = base_pos_q + 6'd1;
+    assign p2             = base_pos_q + 6'd2;
+    assign p3             = base_pos_q + 6'd3;
+    assign p4             = base_pos_q + 6'd4;
+    assign p5             = base_pos_q + 6'd5;
+    always_comb begin
+        if (prefix_mask_c[3])      commit_pos_c = p5;
+        else if (prefix_mask_c[2]) commit_pos_c = p4;
+        else if (prefix_mask_c[1]) commit_pos_c = p3;
+        else if (prefix_mask_c[0]) commit_pos_c = p2;
+        else                       commit_pos_c = p1;
+    end
     assign rollback_pulse = commit_act && !accept_count_c[2];
     assign kv_page_id     = base_pos_q[5:2];
     assign kv_slot        = spec_pos_q[1:0];

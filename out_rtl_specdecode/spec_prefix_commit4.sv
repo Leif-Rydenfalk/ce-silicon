@@ -1,4 +1,5 @@
-// Zero-Multiplier / Zero-Divider 4-Slot Speculative Verifier & Prefix-Accept Commit (0 DSP48E2!)
+// Zero-Multiplier / Zero-Divider 4-Slot Speculative Verifier & Prefix-Accept Commit v2 (0 DSP48E2!)
+// Single-CPA 3:2 CSA theorem: tl - dl >= -(clz << 3) <=> (tl + ~dl + 1 + (clz << 3)) >= 0
 module spec_prefix_commit4 (
     input  logic        strict_mode,
     input  logic [15:0] draft_tok_flat,
@@ -19,42 +20,49 @@ module spec_prefix_commit4 (
     logic [3:0] dt [0:3];
     logic [3:0] tt [0:3];
 
-    function automatic logic signed [7:0] log2_rand_thresh8(input logic [7:0] u);
-        logic [3:0] clz;
-        if (u[7])      clz = 4'd0;
-        else if (u[6]) clz = 4'd1;
-        else if (u[5]) clz = 4'd2;
-        else if (u[4]) clz = 4'd3;
-        else if (u[3]) clz = 4'd4;
-        else if (u[2]) clz = 4'd5;
-        else if (u[1]) clz = 4'd6;
-        else if (u[0]) clz = 4'd7;
-        else           clz = 4'd8;
-        log2_rand_thresh8 = -({1'b0, clz, 3'b000});
+    function automatic logic [3:0] clz8(input logic [7:0] u);
+        if (u[7])      clz8 = 4'd0;
+        else if (u[6]) clz8 = 4'd1;
+        else if (u[5]) clz8 = 4'd2;
+        else if (u[4]) clz8 = 4'd3;
+        else if (u[3]) clz8 = 4'd4;
+        else if (u[2]) clz8 = 4'd5;
+        else if (u[1]) clz8 = 4'd6;
+        else if (u[0]) clz8 = 4'd7;
+        else           clz8 = 4'd8;
     endfunction
 
     always_comb begin
         for (int i = 0; i < 4; i = i + 1) begin
             logic [7:0] u_slice;
-            logic signed [7:0] dl, tl, th;
-            logic signed [9:0] diff, th10;
+            logic signed [7:0] dl, tl;
+            logic [3:0] c;
+            /* verilator lint_off UNUSEDSIGNAL */
+            logic [3:0] lo_sum;
+            logic [6:0] sum7;
+            /* verilator lint_on UNUSEDSIGNAL */
+            logic [6:0] a_hi, b_hi, c_hi, s_hi, k_hi;
             dt[i] = draft_tok_flat[i*4 +: 4];
             tt[i] = target_tok_flat[i*4 +: 4];
             dl    = draft_logit_flat[i*8 +: 8];
             tl    = target_logit_flat[i*8 +: 8];
-            for (int b = 0; b < 8; b = b + 1) begin
+            for (int b = 0; b < 8; b = b + 1)
                 u_slice[b] = rng16[(i*2 + b) & 15];
-            end
-            th   = log2_rand_thresh8(u_slice);
-            diff = {{2{tl[7]}}, tl} - {{2{dl[7]}}, dl};
-            th10 = {{2{th[7]}}, th};
-            ok[i] = strict_mode ? (dt[i] == tt[i]) : (diff >= th10);
+            c      = clz8(u_slice);
+            lo_sum = {1'b0, tl[2:0]} + {1'b0, ~dl[2:0]} + 4'd1;
+            a_hi   = {{2{tl[7]}}, tl[7:3]};
+            b_hi   = {{2{~dl[7]}}, ~dl[7:3]};
+            c_hi   = {3'b000, c};
+            s_hi   = a_hi ^ b_hi ^ c_hi;
+            k_hi   = {((a_hi[5:0] & b_hi[5:0]) | (b_hi[5:0] & c_hi[5:0]) | (a_hi[5:0] & c_hi[5:0])), lo_sum[3]};
+            sum7   = s_hi + k_hi;
+            ok[i]  = strict_mode ? (dt[i] == tt[i]) : ~sum7[6];
         end
 
         prefix_mask[0] = ok[0];
-        prefix_mask[1] = prefix_mask[0] & ok[1];
-        prefix_mask[2] = prefix_mask[1] & ok[2];
-        prefix_mask[3] = prefix_mask[2] & ok[3];
+        prefix_mask[1] = ok[0] & ok[1];
+        prefix_mask[2] = ok[0] & ok[1] & ok[2];
+        prefix_mask[3] = ok[0] & ok[1] & ok[2] & ok[3];
         all_accepted   = prefix_mask[3];
 
         if (prefix_mask[3]) begin

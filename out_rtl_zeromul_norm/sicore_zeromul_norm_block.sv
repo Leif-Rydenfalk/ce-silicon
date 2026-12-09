@@ -57,32 +57,32 @@ module sicore_zeromul_norm_block (
         mask_c = override_dense ? 4'b1111 : ((4'b0001 << top1) | (4'b0001 << top2));
     end
 
-    // Stage 1: 4x4 Zero-Multiplier W2A8 / 1.58b Systolic FFN (fused single-adder sub_cin PE!)
+    // Stage 1: 4x4 Zero-Multiplier W2A8 / 1.58b Systolic FFN (exact 12-bit psum_pipe saves 64 FFs + 64 FAs!)
     logic [1:0]         w_reg [0:3][0:3];
     logic signed [7:0]  act_pipe [0:3][0:3];
-    logic signed [15:0] psum_pipe [0:3][0:3];
+    logic signed [11:0] psum_pipe [0:3][0:3];
     logic [31:0]        y_res_r;
 
-    function automatic logic signed [15:0] w2a8_add_operand(
+    function automatic logic signed [11:0] w2a8_add_operand(
         input logic [1:0]        w2,
         input logic              is_w2,
         input logic              en,
         input logic signed [7:0] a
     );
-        logic signed [15:0] a16;
-        a16 = {{8{a[7]}}, a};
-        if (!en) w2a8_add_operand = 16'sd0;
+        logic signed [11:0] a12;
+        a12 = {{4{a[7]}}, a};
+        if (!en) w2a8_add_operand = 12'sd0;
         else case (w2)
-            2'b01:   w2a8_add_operand = a16;
-            2'b11:   w2a8_add_operand = ~a16; // +1 fused into carry-in of single 16-bit adder!
-            2'b10:   w2a8_add_operand = is_w2 ? (a16 <<< 1) : 16'sd0;
-            default: w2a8_add_operand = 16'sd0;
+            2'b01:   w2a8_add_operand = a12;
+            2'b11:   w2a8_add_operand = ~a12; // +1 fused into carry-in of single 12-bit adder!
+            2'b10:   w2a8_add_operand = is_w2 ? (a12 <<< 1) : 12'sd0;
+            default: w2a8_add_operand = 12'sd0;
         endcase
     endfunction
 
     /* verilator lint_off UNUSEDSIGNAL */
-    function automatic logic signed [7:0] relu_q8(input logic signed [15:0] acc, input logic relu_en);
-        if (relu_en && acc[15]) relu_q8 = 8'sd0;
+    function automatic logic signed [7:0] relu_q8(input logic signed [11:0] acc, input logic relu_en);
+        if (relu_en && acc[11]) relu_q8 = 8'sd0;
         else                    relu_q8 = acc[10:3];
     endfunction
     /* verilator lint_on UNUSEDSIGNAL */
@@ -90,9 +90,7 @@ module sicore_zeromul_norm_block (
     function automatic logic signed [7:0] sat_add8(input logic signed [7:0] a, input logic signed [7:0] b);
         logic signed [8:0] s;
         s = {a[7], a} + {b[7], b};
-        if (s > 9'sd127)       sat_add8 = 8'sd127;
-        else if (s < -9'sd128) sat_add8 = -8'sd128;
-        else                   sat_add8 = s[7:0];
+        sat_add8 = (s[8] ^ s[7]) ? (s[8] ? -8'sd128 : 8'sd127) : s[7:0];
     endfunction
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -109,7 +107,7 @@ module sicore_zeromul_norm_block (
                 for (int c = 0; c < 4; c = c + 1) begin
                     w_reg[r][c]     <= 2'b00;
                     act_pipe[r][c]  <= 8'sd0;
-                    psum_pipe[r][c] <= 16'sd0;
+                    psum_pipe[r][c] <= 12'sd0;
                 end
         end else begin
             // Stage 0A -> 0B
@@ -127,14 +125,14 @@ module sicore_zeromul_norm_block (
             for (int r = 0; r < 4; r = r + 1) begin
                 for (int c = 0; c < 4; c = c + 1) begin
                     logic signed [7:0]  ain;
-                    logic signed [15:0] pin, op_b;
+                    logic signed [11:0] pin, op_b;
                     logic               sub_cin;
                     ain     = (c == 0) ? xn_r[r*8 +: 8] : act_pipe[r][c-1];
-                    pin     = (r == 0) ? 16'sd0         : psum_pipe[r-1][c];
+                    pin     = (r == 0) ? 12'sd0         : psum_pipe[r-1][c];
                     op_b    = w2a8_add_operand(w_reg[r][c], w2_mode, expert_mask_q[c], ain);
                     sub_cin = expert_mask_q[c] && (w_reg[r][c] == 2'b11);
                     act_pipe[r][c]  <= ain;
-                    psum_pipe[r][c] <= pin + op_b + {15'd0, sub_cin};
+                    psum_pipe[r][c] <= pin + op_b + {11'd0, sub_cin};
                 end
             end
             for (int c = 0; c < 4; c = c + 1) begin
