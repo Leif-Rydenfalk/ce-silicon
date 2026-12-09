@@ -36,12 +36,12 @@ module tb_sicore_audio_codec_tile;
         if (energy_q !== 8'd80 || zcr_q !== 2'd1 || !voice_active_q)
             $fatal(1, "VAD fail: e=%0d zcr=%0d act=%0b", energy_q, zcr_q, voice_active_q);
 
-        // Cycle 2: RVQ Search4 -> code_id=1, dist_min=4, res=[0, 0, 0, -4]
-        tick(); #1;
+        // Cycle 2: RVQ Stage 1 latches (d_q, sr_q); Cycle 3: Stage 2 latches code_id=1, dist_min=4, res=[0, 0, 0, -4]
+        tick(); tick(); #1;
         if (code_id_q !== 2'd1 || dist_min_q !== 10'd4 || res3_q !== -8'sd4)
             $fatal(1, "RVQ fail: id=%0d dist=%0d res3=%0d", code_id_q, dist_min_q, res3_q);
 
-        $display("PASS: SiCore-AudioCodecTile (WHT4=[%0d,%0d,%0d,%0d] | RVQ id=%0d dist=%0d res3=%0d | VAD e=%0d zcr=%0d PASS)!",
+        $display("PASS: SiCore-AudioCodecTile v2 (WHT4=[%0d,%0d,%0d,%0d] | RVQ id=%0d dist=%0d res3=%0d | VAD e=%0d zcr=%0d PASS)!",
                  f0_q, f1_q, f2_q, f3_q, code_id_q, dist_min_q, res3_q, energy_q, zcr_q);
         $finish;
     end

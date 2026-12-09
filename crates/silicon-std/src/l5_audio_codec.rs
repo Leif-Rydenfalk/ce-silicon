@@ -313,7 +313,8 @@ silicon_module! {
             let cb_in = [inp.cb_v0, inp.cb_v1, inp.cb_v2, inp.cb_v3];
 
             let mut cb = [[Bus::<8>::constant(0); 4]; 4];
-            let mut dists = [Bus::<10>::constant(0); 4];
+            let mut d_q = [Bus::<10>::constant(0); 4];
+            let mut sr_q = [[Bus::<8>::constant(0); 4]; 4];
 
             let zext10 = |v: Bus<8>| {
                 Bus::new([
@@ -322,10 +323,13 @@ silicon_module! {
                 ])
             };
 
+            // Stage 1: Compute L1 distances + precomputed saturated residuals, then pipeline-register!
             for k in 0..4 {
                 let we_k = and2(b, inp.cb_we, dec.0[k]);
                 for i in 0..4 {
                     cb[k][i] = RegWe::<8>::wire(b, inp.clk, inp.rst_n, we_k, cb_in[i]).q;
+                    let sr = sat_sub8(b, f[i], cb[k][i]);
+                    sr_q[k][i] = RegWe::<8>::wire(b, inp.clk, inp.rst_n, inp.en, sr).q;
                 }
                 let ad0 = abs_diff_i8(b, f[0], cb[k][0]);
                 let ad1 = abs_diff_i8(b, f[1], cb[k][1]);
@@ -333,27 +337,27 @@ silicon_module! {
                 let ad3 = abs_diff_i8(b, f[3], cb[k][3]);
                 let s01 = RippleAdder::<10>::wire(b, zext10(ad0), zext10(ad1), Signal::GND).sum;
                 let s23 = RippleAdder::<10>::wire(b, zext10(ad2), zext10(ad3), Signal::GND).sum;
-                dists[k] = RippleAdder::<10>::wire(b, s01, s23, Signal::GND).sum;
+                let dist_k = RippleAdder::<10>::wire(b, s01, s23, Signal::GND).sum;
+                d_q[k] = RegWe::<10>::wire(b, inp.clk, inp.rst_n, inp.en, dist_k).q;
             }
 
-            // 2-level unsigned argmin tournament
-            let le01 = ule10(b, dists[0], dists[1]);
-            let d01 = mux2_bus(b, le01, dists[1], dists[0]);
+            // Stage 2: 2-level unsigned argmin tournament on registered d_q + 4:1 select on sr_q!
+            let le01 = ule10(b, d_q[0], d_q[1]);
+            let d01 = mux2_bus(b, le01, d_q[1], d_q[0]);
             let id01 = mux2_bus(b, le01, Bus::<2>::constant(1), Bus::<2>::constant(0));
 
-            let le23 = ule10(b, dists[2], dists[3]);
-            let d23 = mux2_bus(b, le23, dists[3], dists[2]);
+            let le23 = ule10(b, d_q[2], d_q[3]);
+            let d23 = mux2_bus(b, le23, d_q[3], d_q[2]);
             let id23 = mux2_bus(b, le23, Bus::<2>::constant(3), Bus::<2>::constant(2));
 
             let le_all = ule10(b, d01, d23);
             let dist_min = mux2_bus(b, le_all, d23, d01);
             let best_id = mux2_bus(b, le_all, id23, id01);
 
-            // Compute exact saturating INT8 residual vector for RVQ stage cascading
+            // Select precomputed saturating INT8 residual vector (0 subtractors after argmin!)
             let mut res = [Bus::<8>::constant(0); 4];
             for i in 0..4 {
-                let best_c = mux4_bus(b, best_id, [cb[0][i], cb[1][i], cb[2][i], cb[3][i]]);
-                res[i] = sat_sub8(b, f[i], best_c);
+                res[i] = mux4_bus(b, best_id, [sr_q[0][i], sr_q[1][i], sr_q[2][i], sr_q[3][i]]);
             }
 
             let code_id_q = RegWe::<2>::wire(b, inp.clk, inp.rst_n, inp.en, best_id).q;
@@ -570,6 +574,8 @@ mod tests {
             for i in 0..4 {
                 sim.set_bus(fv[i], query[i] as u8 as u64);
             }
+            // 2-stage pipelined RVQ: tick 1 latches Stage-1 (d_q, sr_q); tick 2 latches Stage-2 outputs
+            tick(&mut sim);
             tick(&mut sim);
             let (eid, edist, eres) = ref_rvq_search4(query, cb);
             assert_eq!(sim.get_bus(rvq.code_id_q) as u8, eid);
