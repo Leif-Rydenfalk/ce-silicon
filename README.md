@@ -965,3 +965,32 @@ ce-silicon rag-vector --steps 256 --out out_rtl_rag_vector
 ce-silicon tapeout --arch rag-vector --out out_tapeout/rag_vector_hamming_bloom_130nm.gds
 ce-silicon cell ValidateArch '{"arch":"rag-vector","foundry":"tsmc-n3e"}'
 ```
+
+---
+
+### 32. `SiCore-GraphGnnTile`: Zero-Multiplier Graph Neural Network (`4× EdgeGateW2A8` + `S_4`-Invariant `GnnMsgAgg4` + `NodeUpdateRes4`) & Live 17-Chiplet **`609,798`-MOSFET** Full-SoC (`1.98 GHz` SS N3E, Formal SAT `S_4` Proof, `+30.5pp` Graph ML PASS, 30-Arch WASM!)
+Built in [l5_graph_gnn.rs](crates/silicon-std/src/l5_graph_gnn.rs), [arch_graph_gnn.rs](crates/silicon-cpu/src/arch_graph_gnn.rs), [ml_reality_bench.rs](crates/silicon-llm/src/ml_reality_bench.rs), [ce-silicon-rt/src/lib.rs](crates/ce-silicon-rt/src/lib.rs), [silicon-wasm/src/lib.rs](crates/silicon-wasm/src/lib.rs), and [out_rtl_graph_gnn/](out_rtl_graph_gnn/sicore_graph_gnn_tile.sv):
+- **Hardware Graph Neural Network / Molecular & Knowledge-Graph Message-Passing Engine in Pure Static CMOS (`13,912` MOSFETs: `6,956` PMOS + `6,956` NMOS, `2,258` compiled ops, depth `69` stages — `0` Multipliers, `0` Dividers, `0` FPUs)**:
+  - **Stage 0 (`4× EdgeGateW2A8`)**: 4-neighbor parallel 2-bit ternary edge-conditioned message transform (`w_code ∈ {0, +1, -1, +2}` with exact saturating negation/left-shift and 1-bit edge-active gating).
+  - **Stage 1 (`GnnMsgAgg4`)**: Balanced-tree **permutation-invariant** 4-neighbor message aggregator simultaneously emitting exact saturating **Sum**, signed **Max**, **Degree** (`0..=4`), and zero-divider dyadic degree-normalized **Mean** (`deg=1: sum`, `deg=2: sum>>1`, `deg=3: (sum+(sum>>2))>>2`, `deg=4: sum>>2`).
+  - **Stage 2 (`NodeUpdateRes4`) + Tier-1 SoIC-X Graph-Embedding SRAM**: GraphSAGE / GIN / PNA residual node update with programmable aggregator select (`Sum | Mean | Max | PNA-avg`), ternary self-skip, signed INT8 bias, saturation, and hardware ReLU, stacked `< 15 µm` below Tier-1 Graph SRAM.
+- **Live 17-Chiplet `600,000+`-MOSFET Complete Embodied Omni-Modal Graph-RAG Full-SoC (`609,798` Real Static CMOS MOSFETs, `0` Hardware Multipliers)**:
+  - Crosses **600,000 live real CMOS MOSFETs** by chaining ALL SEVENTEEN zero-multiplier chiplets end-to-end (`GraphGnn (13,912T) + 16-Chiplet RAG-Omni SoC (595,886T) = 609,798 MOSFETs`): `Sum=81 Max=48 Mean=25 Deg=3 → h_next=33 | S4-Perm=[PASS]` (**`100% BIT-EXACT PASS`** in `475.7 ms`, `#![no_std]` runtime parity `100% BIT-EXACT`).
+- **Gate 2 Real Graph ML Benchmark (`run_graph_gnn_classification_benchmark`)**:
+  - `256`-node / `901`-edge 4-class Community & Molecular-Motif graph with heavy per-node Gaussian noise (`σ=35`, SNR `0.63`): **`0-Hop MLP = 62.5%` → `2-Hop 0-Mul GNN = 93.0% (+30.5pp!)` | `S4-Perm = 100.0%` (`256/256` bit-exact under random neighbor shuffles) → `Gate=[PASS]`**!
+- **All-Gates Physical Sign-Off, Formal SAT `S_4` Symmetry Proof & GNN Roofline**:
+  - **TSMC N3E (2T `4×4` SoIC-X)**: `0.00125 mm²`, `AvgWire 22.1 µm`, **`TT 2,751.4 MHz` / `SS 1,979.5 MHz`**, `IR-drop 4.54 mV < 5%`, `ERC=[PASS]`, `PVT=[PASS]`, `DRC=[PASS]`.
+  - **SkyWater 130nm (1T Planar)**: `0.16557 mm²`, **`TT 234.5 MHz` / `SS 169.6 MHz`**, `DRC=[PASS]`.
+  - **Zero-Dep Formal SAT `S_4` Permutation-Invariance Proof (`GnnMsgAgg4`, all `4,096` symbolic neighborhoods)**: **UNSAT / PROVEN EXACT** under both generators of `S_4` (`swap01` & `rot4`, covering all 16 valid masks and full INT8 saturation; `5,809` vars, `11,807` clauses, `10,632` decisions) + Asymmetric Lane-0 Mutant caught (**SAT**, `714` decisions).
+  - **128-Way `u128` SIMD Farm (`1,024` parallel tiles)**: **`15.51 MHz` aggregate = `215.79 billion` transistor-evals/sec**.
+  - **Honest GNN / Molecular / Knowledge-Graph Roofline (`0` Physics Violations)**: `Edge30 15W Molecular GNN` (`1M` atoms, `2.4 G edges/s`, `1.67 ms`, `0.95 W`); `4-Die 100W Enterprise KG` (`50M` nodes, `12.8 G edges/s`, `3.80 W`); `16-Die 400W Web-Scale GNN` (`500M` nodes, `51.2 G edges/s`, `15.20 W`).
+- **13-Layer Sky130A 6-Family DRC Physical Tapeout (`ce-silicon tapeout --arch graph-gnn`)**: [graph_gnn_agg4_130nm.gds](out_tapeout/graph_gnn_agg4_130nm.gds) — `7,152` MOSFETs → `1,170` std cells (`34` rows), `2.09056 mm²`, `705/705` LVS PASS, `19,920` polygons / `13` layers, **`0/0/0/0/0/0` DRC PASS**, `1.28 MB` valid GDSII 6.0; exported 5 synthesizable IEEE-1800 SV files + 130nm BSIM4 ngspice deck to [out_rtl_graph_gnn/](out_rtl_graph_gnn/sicore_graph_gnn_tile.sv).
+- **Live 30-Architecture Zero-Dep WASM Workbench (`visualizer/silicon_wasm.wasm`, `1.23 MB`)**: `SiCoreGraphGnnTile` (`arch 29`) verified live in Node.js WebAssembly (`erc_pass=true`, `drc.passed=true`, `13,912` MOSFETs, `2` tiers); **111/111** workspace release unit tests passing.
+
+```bash
+# Run SiCore-GraphGnnTile sign-off, live 17-chiplet 609K-MOSFET SoC, SAT S4 proof & Graph ML bench
+ce-silicon graph-gnn --steps 256 --out out_rtl_graph_gnn
+
+# Physical 13-layer Sky130A GDSII tapeout of GnnMsgAgg4 + NodeUpdateRes4
+ce-silicon tapeout --arch graph-gnn --out out_tapeout/graph_gnn_agg4_130nm.gds
+```

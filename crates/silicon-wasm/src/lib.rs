@@ -8,7 +8,7 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
     SiCoreEdge30,
-    SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRagVectorTile,
+    SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRagVectorTile,
     SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
@@ -51,6 +51,7 @@ enum ActiveChip {
     AudioCodec(SiCoreAudioCodecTile),
     RoboticsVla(SiCoreRoboticsVlaTile),
     RagVector(SiCoreRagVectorTile),
+    GraphGnn(SiCoreGraphGnnTile),
 }
 
 struct SignOffWasmApp {
@@ -122,7 +123,8 @@ impl SignOffWasmApp {
             25 => ActiveChip::SecurityTee(SiCoreSecurityTeeTile::build()),
             26 => ActiveChip::AudioCodec(SiCoreAudioCodecTile::build()),
             27 => ActiveChip::RoboticsVla(SiCoreRoboticsVlaTile::build()),
-            _ => ActiveChip::RagVector(SiCoreRagVectorTile::build()),
+            28 => ActiveChip::RagVector(SiCoreRagVectorTile::build()),
+            _ => ActiveChip::GraphGnn(SiCoreGraphGnnTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -155,6 +157,7 @@ impl SignOffWasmApp {
             ActiveChip::AudioCodec(a) => (&a.circuit, a.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::RoboticsVla(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::RagVector(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::GraphGnn(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -237,6 +240,7 @@ impl SignOffWasmApp {
             ActiveChip::AudioCodec(a) => &a.circuit,
             ActiveChip::RoboticsVla(r) => &r.circuit,
             ActiveChip::RagVector(g) => &g.circuit,
+            ActiveChip::GraphGnn(g) => &g.circuit,
         }
     }
 
@@ -621,6 +625,24 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(rg.clk);
                 }
+                ActiveChip::GraphGnn(gg) => {
+                    self.sim.set_input(gg.en, true);
+                    for i in 0..4 {
+                        let hv = s.wrapping_mul((i as u8) * 19 + 11) ^ 0x35;
+                        self.sim.set_bus(gg.h_nbr[i], hv as u64);
+                        self.sim.set_bus(gg.w_edge[i], ((s.wrapping_add(i as u8)) & 3) as u64);
+                    }
+                    self.sim.set_bus(gg.edge_valid, (0x0B ^ (s & 5)) as u64);
+                    self.sim.set_bus(gg.h_self, s as u64);
+                    self.sim.set_bus(gg.w_self, ((s >> 2) & 3) as u64);
+                    self.sim.set_bus(gg.agg_mode, ((s >> 4) & 3) as u64);
+                    self.sim.set_bus(gg.bias, (s.wrapping_mul(3) & 0x1F) as u64);
+                    self.sim.set_input(gg.relu_en, (s & 1) != 0);
+                    self.sim.set_input(gg.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(gg.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(gg.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -668,7 +690,8 @@ impl SignOffWasmApp {
             25 => 32.0, // SiCore-SecurityTeeTile Constant-Time Speck-32 ARX + ARX-MAC + 4-Tenant FW
             26 => 40.0, // SiCore-AudioCodecTile 0-Mul WHT-4 + RVQ Search4 + VAD/ZCR
             27 => 32.0, // SiCore-RoboticsVlaTile 0-Mul VLA Flow-Denoise + 1kHz PD + ISO Safety Guard
-            _ => 64.0,  // SiCore-RagVectorTile 0-Mul Binary Hamming + Top-2 Rerank + 3-Hash Bloom32
+            28 => 64.0, // SiCore-RagVectorTile 0-Mul Binary Hamming + Top-2 Rerank + 3-Hash Bloom32
+            _ => 48.0,  // SiCore-GraphGnnTile 0-Mul EdgeGate + S4-Invariant Agg4 + NodeUpdateRes4
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1186,6 +1209,21 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             }
             sim.set_input(rg.sig_we, false);
             sim.set_input(rg.en, true);
+            sim.settle();
+        }
+        ActiveChip::GraphGnn(gg) => {
+            sim.set_input(gg.clk, false);
+            sim.set_input(gg.rst_n, false);
+            sim.set_input(gg.en, false);
+            sim.set_input(gg.sram_we, false);
+            sim.settle();
+            sim.clock_tick(gg.clk);
+            sim.set_input(gg.rst_n, true);
+            sim.set_input(gg.en, true);
+            sim.set_bus(gg.edge_valid, 0b1011);
+            sim.set_bus(gg.w_self, 1);
+            sim.set_bus(gg.agg_mode, 1);
+            sim.set_input(gg.relu_en, true);
             sim.settle();
         }
     }

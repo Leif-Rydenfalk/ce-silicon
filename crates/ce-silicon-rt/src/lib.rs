@@ -1140,6 +1140,74 @@ pub const fn bloom32_probe_hw(bits: u32, doc_id: u16) -> bool {
     ((bits >> h0) & 1) != 0 && ((bits >> h1) & 1) != 0 && ((bits >> h2) & 1) != 0
 }
 
+/// Hardware `EdgeGateW2A8` (`SiCore-GraphGnnTile`, 0-multiplier ternary edge transform!).
+#[inline(always)]
+pub const fn edge_gate_w2a8_hw(h: i8, w_code: u8, active: bool) -> i8 {
+    if !active {
+        return 0;
+    }
+    let v = h as i16;
+    let r = match w_code & 3 {
+        0 => 0,
+        1 => v,
+        2 => -v,
+        _ => v << 1,
+    };
+    if r > 127 { 127 } else if r < -128 { -128 } else { r as i8 }
+}
+
+/// Hardware `GnnMsgAgg4` (`SiCore-GraphGnnTile`, S_4 permutation-invariant Sum/Max/Mean/Deg!).
+#[inline(always)]
+pub const fn gnn_agg4_hw(m: [i8; 4], valid_mask: u8) -> (i8, i8, i8, u8) {
+    let mut sum: i16 = 0;
+    let mut max_v: i8 = -128;
+    let mut deg: u8 = 0;
+    let mut i = 0;
+    while i < 4 {
+        if ((valid_mask >> i) & 1) != 0 {
+            sum += m[i] as i16;
+            if m[i] > max_v { max_v = m[i]; }
+            deg += 1;
+        }
+        i += 1;
+    }
+    let sum_sat = if sum > 127 { 127 } else if sum < -128 { -128 } else { sum as i8 };
+    let max_out = if deg == 0 { 0 } else { max_v };
+    let mean10: i16 = match deg {
+        0 => 0,
+        1 => sum,
+        2 => sum >> 1,
+        3 => (sum + (sum >> 2)) >> 2,
+        _ => sum >> 2,
+    };
+    let mean_out = if mean10 > 127 { 127 } else if mean10 < -128 { -128 } else { mean10 as i8 };
+    (sum_sat, max_out, mean_out, deg)
+}
+
+/// Hardware `NodeUpdateRes4` (`SiCore-GraphGnnTile`, GraphSAGE / GIN / PNA residual update!).
+#[inline(always)]
+pub const fn node_update_res4_hw(
+    h_self: i8,
+    w_self: u8,
+    agg_sum: i8,
+    agg_max: i8,
+    agg_mean: i8,
+    agg_mode: u8,
+    bias: i8,
+    relu_en: bool,
+) -> i8 {
+    let self_t = edge_gate_w2a8_hw(h_self, w_self, true) as i16;
+    let agg_t: i16 = match agg_mode & 3 {
+        0 => agg_sum as i16,
+        1 => agg_mean as i16,
+        2 => agg_max as i16,
+        _ => ((agg_sum as i16) + (agg_max as i16)) >> 1,
+    };
+    let total = self_t + agg_t + (bias as i16);
+    let clamped = if total > 127 { 127 } else if total < -128 { -128 } else { total as i8 };
+    if relu_en && clamped < 0 { 0 } else { clamped }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,5 +1362,16 @@ mod tests {
         let bm = bloom32_insert_hw(0, 0x1234);
         assert!(bloom32_probe_hw(bm, 0x1234));
         assert!(!bloom32_probe_hw(0, 0x1234));
+
+        // Verify SiCore-GraphGnnTile runtime parity (EdgeGateW2A8 -> GnnMsgAgg4 -> NodeUpdateRes4)
+        let gm = [
+            edge_gate_w2a8_hw(24, 3, true),
+            edge_gate_w2a8_hw(-18, 2, true),
+            edge_gate_w2a8_hw(99, 1, false),
+            edge_gate_w2a8_hw(15, 1, true),
+        ];
+        assert_eq!(gm, [48, 18, 0, 15]);
+        assert_eq!(gnn_agg4_hw(gm, 0b1011), (81, 48, 25, 3));
+        assert_eq!(node_update_res4_hw(12, 1, 81, 48, 25, 1, -4, true), 33);
     }
 }
