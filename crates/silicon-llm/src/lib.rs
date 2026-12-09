@@ -17,9 +17,10 @@ pub mod real_scale_bench;
 pub use ml_reality_bench::{
     run_audio_codec_speech_benchmark, run_confidential_ai_tee_benchmark,
     run_ef21_ternary_grad_compress_benchmark, run_hybrid_ssm_mamba_tinyshakespeare_benchmark,
-    run_ml_reality_benchmark, run_vision_patch_multimodal_benchmark,
-    run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo, AudioCodecMlReport,
-    ConfidentialAiTeeMlReport, Ef21GradCompressMlReport, HardwareTrainMode, MlRealityResult,
+    run_ml_reality_benchmark, run_robotics_vla_control_benchmark,
+    run_vision_patch_multimodal_benchmark, run_zeromul_specdecode_benchmark,
+    run_zeromul_tokengen_demo, AudioCodecMlReport, ConfidentialAiTeeMlReport,
+    Ef21GradCompressMlReport, HardwareTrainMode, MlRealityResult, RoboticsVlaControlReport,
     SpecDecodeMlReport, SsmMambaMlReport, VisionPatchMlReport,
 };
 pub use real_scale_bench::{run_real_100m_streaming_benchmark, RealHostStreamingRow};

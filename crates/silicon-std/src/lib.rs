@@ -17,6 +17,7 @@ pub mod l5_noc;
 pub mod l5_norm;
 pub mod l5_pagemmu;
 pub mod l5_resilient;
+pub mod l5_robotics_vla;
 pub mod l5_rope_qk;
 pub mod l5_scalable;
 pub mod l5_security_tee;
@@ -48,6 +49,7 @@ pub mod prelude {
     pub use crate::l5_norm::*;
     pub use crate::l5_pagemmu::*;
     pub use crate::l5_resilient::*;
+    pub use crate::l5_robotics_vla::*;
     pub use crate::l5_rope_qk::*;
     pub use crate::l5_scalable::*;
     pub use crate::l5_security_tee::*;

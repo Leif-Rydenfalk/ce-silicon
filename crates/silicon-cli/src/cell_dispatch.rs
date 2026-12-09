@@ -12,7 +12,7 @@ use silicon_cpu::{
     emit_cluster_optic_sv_package,
     emit_edge30_sv_package, emit_gfx3d_sv_package, emit_hyper_cim_sv_package,
     emit_kvcompress_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
-    emit_pagemmu_sv_package, emit_rope_qk_sv_package, emit_security_tee_sv_package,
+    emit_pagemmu_sv_package, emit_robotics_vla_sv_package, emit_rope_qk_sv_package, emit_security_tee_sv_package,
     emit_simgrid_sv_package, emit_soc_ctrl_sv_package, emit_sparse_pod_tile_sv_package,
     emit_sparse_router_sv_package, emit_specdecode_sv_package, emit_ssm_mamba_sv_package,
     emit_tokengen_sv_package, emit_transformer_tile_sv_package, emit_vision_patch_sv_package,
@@ -21,13 +21,15 @@ use silicon_cpu::{
     prove_arbiter4_mutex_and_work_conserving_formal, prove_edge30_dual_mode_mul_formal,
     prove_ef21_residual_conservation_formal, prove_grad_outer_csd8_formal,
     prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal, prove_qk_csd_mul4x8_formal,
-    prove_rope2d_antipodal_symmetry_formal, prove_shift_decay_ssm_formal,
+    prove_rope2d_antipodal_symmetry_formal, prove_safety_torque_guard_formal,
+    prove_shift_decay_ssm_formal,
     prove_spec_prefix_commit4_formal, prove_speck_arx_bijection_formal,
     prove_temp_jitter_argmax_formal, prove_tile_barrier_deadlock_free_formal,
     prove_wht4_perfect_reconstruction_formal, prove_zero_skip_pack4_formal,
     run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore,
     SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreEdge30, SiCoreHyperCim, SiCoreKvCompressTile,
-    SiCoreMaster16Train, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreResilientAi, SiCoreRoPEQKTile,
+    SiCoreMaster16Train, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreResilientAi,
+    SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSparseRouter, SiCoreSpecDecodeTile,
     SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile,
     SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
@@ -392,6 +394,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 40.0, ArithmeticClass::Ternary158Bit, false)
         }
+        "robotics-vla" | "vla" | "robotics" | "sicore-vla" => {
+            let c = SiCoreRoboticsVlaTile::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 32.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -582,6 +589,13 @@ fn cell_validate_arch(payload: &str) {
             fp.equiv_clauses,
             fp.equiv_decisions as usize,
         )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "robotics-vla" | "vla" | "robotics" | "sicore-vla") {
+        let fp = prove_safety_torque_guard_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
+        )
     } else {
         (true, 0, 0)
     };
@@ -717,6 +731,7 @@ fn cell_export_rtl(payload: &str) {
         "vision-patch" | "vision" | "vit" | "sicore-vision" => emit_vision_patch_sv_package(),
         "security-tee" | "tee" | "speck" | "sicore-tee" => emit_security_tee_sv_package(),
         "audio-codec" | "audio" | "speech" | "sicore-audio" => emit_audio_codec_sv_package(),
+        "robotics-vla" | "vla" | "robotics" | "sicore-vla" => emit_robotics_vla_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -780,6 +795,29 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "robotics-vla" | "vla" | "robotics" => {
+            let mut b = CircuitBuilder::new("ROBOTICS_VLA_SAFETY_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let init_ld = b.input("init_load");
+            let en = b.input("step_en");
+            let dt = b.input_bus::<2>("dt_sh");
+            let ai: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("ai{i}")));
+            let vi: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("vi{i}")));
+            let mt = b.input_bus::<7>("max_torque");
+            let estop_n = b.input("estop_n");
+            let fl = FlowActionDenoise4::wire(
+                &mut b, clk, rst_n, init_ld, en, dt, ai[0], ai[1], ai[2], ai[3], vi[0], vi[1], vi[2], vi[3],
+            );
+            let sg = SafetyTorqueGuard4::wire(&mut b, fl.a0_q, fl.a1_q, fl.a2_q, fl.a3_q, mt, estop_n);
+            b.output_bus("tau0", sg.tau0);
+            b.output_bus("tau1", sg.tau1);
+            b.output_bus("tau2", sg.tau2);
+            b.output_bus("tau3", sg.tau3);
+            b.output_bus("imask", sg.intervened_mask);
+            b.output("any_intv", sg.any_intervened);
+            b.build()
+        }
         "audio-codec" | "audio" | "speech" => {
             let mut b = CircuitBuilder::new("AUDIO_CODEC_WHT4_VAD_130NM");
             let clk = b.input("clk");

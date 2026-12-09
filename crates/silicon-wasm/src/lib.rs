@@ -8,7 +8,8 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
     SiCoreEdge30,
-    SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoPEQKTile,
+    SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoboticsVlaTile,
+    SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
     SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
@@ -48,6 +49,7 @@ enum ActiveChip {
     VisionPatch(SiCoreVisionPatchTile),
     SecurityTee(SiCoreSecurityTeeTile),
     AudioCodec(SiCoreAudioCodecTile),
+    RoboticsVla(SiCoreRoboticsVlaTile),
 }
 
 struct SignOffWasmApp {
@@ -117,7 +119,8 @@ impl SignOffWasmApp {
             23 => ActiveChip::ClusterOptic(SiCoreClusterOpticTile::build()),
             24 => ActiveChip::VisionPatch(SiCoreVisionPatchTile::build()),
             25 => ActiveChip::SecurityTee(SiCoreSecurityTeeTile::build()),
-            _ => ActiveChip::AudioCodec(SiCoreAudioCodecTile::build()),
+            26 => ActiveChip::AudioCodec(SiCoreAudioCodecTile::build()),
+            _ => ActiveChip::RoboticsVla(SiCoreRoboticsVlaTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -148,6 +151,7 @@ impl SignOffWasmApp {
             ActiveChip::VisionPatch(v) => (&v.circuit, v.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::SecurityTee(s) => (&s.circuit, s.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::AudioCodec(a) => (&a.circuit, a.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::RoboticsVla(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -228,6 +232,7 @@ impl SignOffWasmApp {
             ActiveChip::VisionPatch(v) => &v.circuit,
             ActiveChip::SecurityTee(s) => &s.circuit,
             ActiveChip::AudioCodec(a) => &a.circuit,
+            ActiveChip::RoboticsVla(r) => &r.circuit,
         }
     }
 
@@ -585,6 +590,22 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(ac.clk);
                 }
+                ActiveChip::RoboticsVla(rv) => {
+                    for j in 0..4 {
+                        self.sim.set_bus(rv.v_in[j], s.wrapping_add((j as u8) * 19) as u64);
+                        self.sim.set_bus(rv.meas[j], s.wrapping_mul((j as u8) + 2) as u64);
+                    }
+                    self.sim.set_input(rv.step_en, true);
+                    self.sim.set_bus(rv.dt_sh, 1);
+                    self.sim.set_bus(rv.kp_sh, 1);
+                    self.sim.set_bus(rv.kd_sh, 1);
+                    self.sim.set_bus(rv.max_torque, 50);
+                    self.sim.set_input(rv.estop_n, true);
+                    self.sim.set_input(rv.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(rv.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(rv.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -630,7 +651,8 @@ impl SignOffWasmApp {
             23 => 32.0, // SiCore-ClusterOpticTile EF21 8x Grad Compressor + RedScat4 + 4-VC Credit Flow
             24 => 40.0, // SiCore-VisionPatchTile 0-Mul 2x2 PatchConv + 2D-RoPE + SpatialPool2x2
             25 => 32.0, // SiCore-SecurityTeeTile Constant-Time Speck-32 ARX + ARX-MAC + 4-Tenant FW
-            _ => 40.0,  // SiCore-AudioCodecTile 0-Mul WHT-4 + RVQ Search4 + VAD/ZCR
+            26 => 40.0, // SiCore-AudioCodecTile 0-Mul WHT-4 + RVQ Search4 + VAD/ZCR
+            _ => 32.0,  // SiCore-RoboticsVlaTile 0-Mul VLA Flow-Denoise + 1kHz PD + ISO Safety Guard
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1108,6 +1130,25 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             }
             sim.set_input(ac.cb_we, false);
             sim.set_input(ac.en, true);
+            sim.settle();
+        }
+        ActiveChip::RoboticsVla(rv) => {
+            sim.set_input(rv.clk, false);
+            sim.set_input(rv.rst_n, false);
+            sim.set_input(rv.init_load, false);
+            sim.set_input(rv.step_en, false);
+            sim.set_input(rv.estop_n, true);
+            sim.set_input(rv.sram_we, false);
+            sim.settle();
+            sim.clock_tick(rv.clk);
+            sim.set_input(rv.rst_n, true);
+            sim.set_input(rv.init_load, true);
+            for j in 0..4 {
+                sim.set_bus(rv.a_init[j], [20i8, -30, 50, -60][j] as u8 as u64);
+            }
+            sim.clock_tick(rv.clk);
+            sim.set_input(rv.init_load, false);
+            sim.set_input(rv.step_en, true);
             sim.settle();
         }
     }

@@ -1054,6 +1054,41 @@ pub const fn vad_energy_gate4_hw(x: [i8; 4], vad_thresh: u8) -> (u8, u8, bool) {
     (e, zcr, e >= vad_thresh)
 }
 
+#[inline(always)]
+const fn sat_add8_rt(a: i8, c: i8) -> i8 {
+    let s = (a as i16) + (c as i16);
+    if s > 127 { 127 } else if s < -128 { -128 } else { s as i8 }
+}
+
+/// Hardware `FlowActionDenoise4` step (`SiCore-RoboticsVlaTile`, 0-multiplier dyadic Euler!).
+#[inline(always)]
+pub const fn flow_denoise_step4_hw(a_prev: [i8; 4], v_in: [i8; 4], dt_sh: u8) -> [i8; 4] {
+    let sh = dt_sh & 3;
+    [
+        sat_add8_rt(a_prev[0], v_in[0] >> sh),
+        sat_add8_rt(a_prev[1], v_in[1] >> sh),
+        sat_add8_rt(a_prev[2], v_in[2] >> sh),
+        sat_add8_rt(a_prev[3], v_in[3] >> sh),
+    ]
+}
+
+/// Hardware `PdServoCtrl4` joint calculation (`SiCore-RoboticsVlaTile`, 0-multiplier shift PD!).
+#[inline(always)]
+pub const fn pd_servo_joint_hw(target: i8, meas: i8, prev_meas: i8, kp_sh: u8, kd_sh: u8) -> i8 {
+    let err = (target as i16) - (meas as i16);
+    let vel = (meas as i16) - (prev_meas as i16);
+    let u = (err << (kp_sh & 3)) - (vel >> (kd_sh & 3));
+    if u > 127 { 127 } else if u < -128 { -128 } else { u as i8 }
+}
+
+/// Hardware `SafetyTorqueGuard4` lane (`SiCore-RoboticsVlaTile`, ISO-10218 ceiling + E-stop!).
+#[inline(always)]
+pub const fn safety_torque_guard_hw(u_in: i8, max_torque: u8, estop_n: bool) -> (i8, bool) {
+    let lim = (max_torque & 0x7F) as i8;
+    let neg_lim = -lim;
+    if !estop_n { (0, true) } else if u_in > lim { (lim, true) } else if u_in < neg_lim { (neg_lim, true) } else { (u_in, false) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,5 +1223,12 @@ mod tests {
         let cb = [[80, 0, 0, 0], [0, 80, 0, 0], [0, 0, 80, 0], [-60, 40, -20, 10]];
         assert_eq!(rvq_search4_hw(f, cb), (1, 4, [0, 0, 0, -4]));
         assert_eq!(vad_energy_gate4_hw([76, 84, -76, -84], 40), (80, 1, true));
+
+        // Verify SiCore-RoboticsVlaTile runtime parity (FlowDenoise4 -> PD Servo -> ISO Safety Guard)
+        assert_eq!(flow_denoise_step4_hw([20, -30, 50, -60], [40, -20, 60, -80], 1), [40, -40, 80, -100]);
+        assert_eq!(pd_servo_joint_hw(50, 0, 0, 1, 1), 100);
+        assert_eq!(safety_torque_guard_hw(100, 50, true), (50, true));
+        assert_eq!(safety_torque_guard_hw(-120, 50, true), (-50, true));
+        assert_eq!(safety_torque_guard_hw(40, 50, false), (0, true));
     }
 }
