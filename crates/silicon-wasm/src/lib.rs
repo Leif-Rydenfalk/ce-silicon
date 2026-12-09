@@ -7,7 +7,7 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreEdge30, SiCoreKvCompressTile,
-    SiCoreMemPhyTile, SiCoreRoPEQKTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile,
+    SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoPEQKTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
     SiCoreZeroMulTrainTile, WavePipeChip,
 };
@@ -40,6 +40,7 @@ enum ActiveChip {
     KvCompress(SiCoreKvCompressTile),
     SoCCtrl(SiCoreSoCCtrlTile),
     MemPhy(SiCoreMemPhyTile),
+    PageMmu(SiCorePageMmuTile),
 }
 
 struct SignOffWasmApp {
@@ -103,7 +104,8 @@ impl SignOffWasmApp {
             17 => ActiveChip::SpecDecode(SiCoreSpecDecodeTile::build()),
             18 => ActiveChip::KvCompress(SiCoreKvCompressTile::build()),
             19 => ActiveChip::SoCCtrl(SiCoreSoCCtrlTile::build()),
-            _ => ActiveChip::MemPhy(SiCoreMemPhyTile::build()),
+            20 => ActiveChip::MemPhy(SiCoreMemPhyTile::build()),
+            _ => ActiveChip::PageMmu(SiCorePageMmuTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -128,6 +130,7 @@ impl SignOffWasmApp {
             ActiveChip::KvCompress(k) => (&k.circuit, k.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::SoCCtrl(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::MemPhy(m) => (&m.circuit, m.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::PageMmu(p) => (&p.circuit, p.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -202,6 +205,7 @@ impl SignOffWasmApp {
             ActiveChip::KvCompress(k) => &k.circuit,
             ActiveChip::SoCCtrl(c) => &c.circuit,
             ActiveChip::MemPhy(m) => &m.circuit,
+            ActiveChip::PageMmu(p) => &p.circuit,
         }
     }
 
@@ -460,6 +464,25 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(mp.clk);
                 }
+                ActiveChip::PageMmu(pm) => {
+                    self.sim.set_bus(pm.x_in[0], s as u64);
+                    self.sim.set_bus(pm.x_in[1], if (s & 1) != 0 { 0 } else { s.wrapping_add(11) as u64 });
+                    self.sim.set_bus(pm.x_in[2], s.wrapping_mul(3) as u64);
+                    self.sim.set_bus(pm.x_in[3], if (s & 2) != 0 { 0 } else { s.wrapping_add(23) as u64 });
+                    self.sim.set_input(pm.cam_insert_en, (s & 7) == 0);
+                    self.sim.set_bus(pm.cam_insert_slot, ((s >> 3) & 3) as u64);
+                    self.sim.set_bus(pm.cam_insert_hash, s as u64);
+                    self.sim.set_bus(pm.cam_insert_page, (s & 63) as u64);
+                    self.sim.set_bus(pm.cam_lookup_hash, s as u64);
+                    self.sim.set_input(pm.admit_en, (s & 3) == 0);
+                    self.sim.set_input(pm.admit_is_prefill, (s & 4) != 0);
+                    self.sim.set_bus(pm.admit_len, 3);
+                    self.sim.set_input(pm.step_done, (s & 1) != 0);
+                    self.sim.set_input(pm.pt_we, (s & 3) == 0);
+                    self.sim.set_bus(pm.pt_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(pm.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -499,7 +522,8 @@ impl SignOffWasmApp {
             17 => 48.0, // SiCore-SpecDecodeTile K=4 Speculative Decode + Paged KV Rollback
             18 => 32.0, // SiCore-KvCompressTile 4-Bit Shift-Scale KV Quant + H2O Sink Evict
             19 => 16.0, // SiCore-SoCCtrlTile Autonomous CmdFIFO + 2D DMA + Fault-Tolerant Barrier + TMR
-            _ => 24.0,  // SiCore-MemPhyTile SEC-DED ECC + UCIe CRC-8 + 4-Bank HBM/LPDDR Row Scheduler
+            20 => 24.0, // SiCore-MemPhyTile SEC-DED ECC + UCIe CRC-8 + 4-Bank HBM/LPDDR Row Scheduler
+            _ => 32.0,  // SiCore-PageMmuTile Radix Prefix CAM + Zero-Skip Compactor + Cont-Batch Sched
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -876,6 +900,18 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.settle();
             sim.clock_tick(mp.clk);
             sim.set_input(mp.rst_n, true);
+            sim.settle();
+        }
+        ActiveChip::PageMmu(pm) => {
+            sim.set_input(pm.clk, false);
+            sim.set_input(pm.rst_n, false);
+            sim.set_input(pm.cam_insert_en, false);
+            sim.set_input(pm.admit_en, false);
+            sim.set_input(pm.step_done, false);
+            sim.set_input(pm.pt_we, false);
+            sim.settle();
+            sim.clock_tick(pm.clk);
+            sim.set_input(pm.rst_n, true);
             sim.settle();
         }
     }

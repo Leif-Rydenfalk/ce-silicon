@@ -769,6 +769,50 @@ pub const fn crc8_flit16_hw(flit16: u16) -> u8 {
     crc
 }
 
+/// Hardware `ZeroSkipPack4` (`SiCore-PageMmuTile`):
+/// 1-cycle 4-lane INT8 sparse activation compactor matching static CMOS `ZeroSkipPack4` bit-for-bit!
+/// Returns `(nz_mask, nz_count, compacted[4], src_idx[4])`.
+#[inline(always)]
+pub const fn zero_skip_pack4_hw(x: [u8; 4]) -> (u8, u8, [u8; 4], [u8; 4]) {
+    let nz0 = x[0] != 0;
+    let nz1 = x[1] != 0;
+    let nz2 = x[2] != 0;
+    let nz3 = x[3] != 0;
+    let mask = (nz0 as u8) | ((nz1 as u8) << 1) | ((nz2 as u8) << 2) | ((nz3 as u8) << 3);
+    let mut out = [0u8; 4];
+    let mut idx = [0u8; 4];
+    let mut w = 0usize;
+    let mut i = 0usize;
+    while i < 4 {
+        if x[i] != 0 {
+            out[w] = x[i];
+            idx[w] = i as u8;
+            w += 1;
+        }
+        i += 1;
+    }
+    (mask, w as u8, out, idx)
+}
+
+/// Hardware `RadixPrefixCam4` (`SiCore-PageMmuTile`):
+/// 4-entry 1-cycle associative RadixAttention prefix-cache lookup (`(hit, slot, phys_page)`).
+#[inline(always)]
+pub const fn radix_prefix_cam4_hw(
+    valid_mask: u8,
+    hashes: [u8; 4],
+    pages: [u8; 4],
+    lookup_hash: u8,
+) -> (bool, u8, u8) {
+    let mut s = 0usize;
+    while s < 4 {
+        if ((valid_mask >> s) & 1) != 0 && hashes[s] == lookup_hash {
+            return (true, s as u8, pages[s] & 0x3F);
+        }
+        s += 1;
+    }
+    (false, 0, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,5 +913,12 @@ mod tests {
         assert_eq!(crc8_flit16_hw(0x0001), 0x07);
         assert_eq!(crc8_flit16_hw(0x0002), 0x0E);
         assert_eq!(crc8_flit16_hw(0xA55A) ^ crc8_flit16_hw(0x0040), crc8_flit16_hw(0xA51A));
+
+        let (zm, zc, zy, zi) = zero_skip_pack4_hw([0x60, 0x00, 0xB0, 0x30]);
+        assert_eq!((zm, zc, zy, zi), (0b1101, 3, [0x60, 0xB0, 0x30, 0x00], [0, 2, 3, 0]));
+        assert_eq!(
+            radix_prefix_cam4_hw(0b0010, [0, 0xA7, 0, 0], [0, 0x2A, 0, 0], 0xA7),
+            (true, 1, 0x2A)
+        );
     }
 }

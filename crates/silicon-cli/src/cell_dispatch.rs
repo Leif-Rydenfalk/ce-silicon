@@ -10,19 +10,20 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     emit_attn_core_sv_package, emit_brain3d_sv_package, emit_edge30_sv_package,
     emit_gfx3d_sv_package, emit_hyper_cim_sv_package, emit_kvcompress_sv_package,
-    emit_master16_train_sv_package, emit_memphy_sv_package, emit_rope_qk_sv_package,
-    emit_simgrid_sv_package, emit_soc_ctrl_sv_package, emit_sparse_pod_tile_sv_package,
-    emit_sparse_router_sv_package, emit_specdecode_sv_package, emit_tokengen_sv_package,
-    emit_transformer_tile_sv_package, emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package,
-    emit_zeromul_train_sv_package, prove_abs9_from_i8_formal,
+    emit_master16_train_sv_package, emit_memphy_sv_package, emit_pagemmu_sv_package,
+    emit_rope_qk_sv_package, emit_simgrid_sv_package, emit_soc_ctrl_sv_package,
+    emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package, emit_specdecode_sv_package,
+    emit_tokengen_sv_package, emit_transformer_tile_sv_package, emit_zeromul_fabric_sv_package,
+    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_edge30_dual_mode_mul_formal,
     prove_grad_outer_csd8_formal, prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
     prove_qk_csd_mul4x8_formal, prove_spec_prefix_commit4_formal, prove_temp_jitter_argmax_formal,
-    prove_tile_barrier_deadlock_free_formal, run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64,
-    SiCoreAi32, SiCoreAttnCore, SiCoreEdge30, SiCoreHyperCim, SiCoreKvCompressTile,
-    SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSoCCtrlTile,
-    SiCoreSparseRouter, SiCoreSpecDecodeTile, SiCoreTokenGenTile, SiCoreTransformerTile,
-    SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
+    prove_tile_barrier_deadlock_free_formal, prove_zero_skip_pack4_formal,
+    run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore, SiCoreEdge30,
+    SiCoreHyperCim, SiCoreKvCompressTile, SiCoreMaster16Train, SiCoreMemPhyTile, SiCorePageMmuTile,
+    SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSoCCtrlTile, SiCoreSparseRouter,
+    SiCoreSpecDecodeTile, SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulFabric4,
+    SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
 };
 use silicon_llm::{run_ml_reality_benchmark, HardwareTrainMode};
 use silicon_std::prelude::*;
@@ -354,6 +355,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 24.0, ArithmeticClass::Ternary158Bit, false)
         }
+        "pagemmu" | "page-mmu" | "radix-cam" | "sicore-pagemmu" => {
+            let c = SiCorePageMmuTile::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 32.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -502,6 +508,13 @@ fn cell_validate_arch(payload: &str) {
             fp.equiv_clauses,
             fp.equiv_decisions as usize,
         )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "pagemmu" | "page-mmu" | "radix-cam" | "sicore-pagemmu") {
+        let fp = prove_zero_skip_pack4_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
+        )
     } else {
         (true, 0, 0)
     };
@@ -631,6 +644,7 @@ fn cell_export_rtl(payload: &str) {
         "kvcompress" | "kv-compress" | "sicore-kvcompress" => emit_kvcompress_sv_package(),
         "soc-ctrl" | "socctrl" | "full-soc" | "sicore-socctrl" => emit_soc_ctrl_sv_package(),
         "memphy" | "mem-phy" | "mem-ecc" | "sicore-memphy" => emit_memphy_sv_package(),
+        "pagemmu" | "page-mmu" | "radix-cam" | "sicore-pagemmu" => emit_pagemmu_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -694,6 +708,28 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "page-mmu" | "pagemmu" | "zeroskip-cam" => {
+            let mut b = CircuitBuilder::new("PAGEMMU_ZEROSKIP_CAM_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let x: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("x{i}")));
+            let ins_en = b.input("ins_en");
+            let ins_slot = b.input_bus::<2>("ins_slot");
+            let ins_hash = b.input_bus::<8>("ins_hash");
+            let ins_page = b.input_bus::<6>("ins_page");
+            let lkp_hash = b.input_bus::<8>("lkp_hash");
+            let pack = ZeroSkipPack4::wire(&mut b, x[0], x[1], x[2], x[3]);
+            let cam = RadixPrefixCam4::wire(&mut b, clk, rst_n, ins_en, ins_slot, ins_hash, ins_page, lkp_hash);
+            b.output_bus("nz_mask", pack.nz_mask);
+            b.output_bus("nz_count", pack.nz_count);
+            b.output_bus("y0", pack.y0);
+            b.output_bus("y1", pack.y1);
+            b.output_bus("y2", pack.y2);
+            b.output_bus("y3", pack.y3);
+            b.output("cam_hit", cam.cam_hit);
+            b.output_bus("hit_page", cam.hit_phys_page);
+            b.build()
+        }
         "mem-ecc" | "memphy" | "secded-crc8" => {
             let mut b = CircuitBuilder::new("MEMPHY_SECDED_CRC8_130NM");
             let data = b.input_bus::<8>("data");
