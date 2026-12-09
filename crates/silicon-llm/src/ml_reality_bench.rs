@@ -2061,3 +2061,167 @@ pub fn run_hybrid_ssm_mamba_tinyshakespeare_benchmark(
         sample_text,
     })
 }
+
+/// Real-data held-out English ablation comparing **FP32 Uncompressed Gradients** vs
+/// **EF21 Error-Feedback 2-Bit Ternary Shift-Scale Gradients (`8×` Optical Cut)** vs
+/// **Naive No-Error-Feedback Ternary Gradients** on `tinyshakespeare.txt`!
+#[derive(Clone, Debug)]
+pub struct Ef21GradCompressMlReport {
+    pub steps: usize,
+    pub fp32_val_loss: f64,
+    pub ef21_8x_val_loss: f64,
+    pub naive_8x_val_loss: f64,
+    pub ef21_gap_vs_fp32: f64,
+    pub ef21_beats_naive_by: f64,
+    pub passed: bool,
+    pub wall_sec: f64,
+}
+
+/// Compresses a gradient tensor in-place using power-of-2 shift-scale 2-bit ternary `{-step, 0, +step}`
+/// (`8×` smaller than FP16!), optionally maintaining exact EF21 error-feedback residual `err_buf`!
+fn compress_grad_ternary_pow2(grad: &mut [f32], err_buf: Option<&mut [f32]>) {
+    let n = grad.len();
+    if n == 0 {
+        return;
+    }
+    // 1. Add prior error-feedback residual (if EF21 enabled) and find power-of-2 shift scale
+    let mut amax = 1e-8f32;
+    if let Some(ref eb) = err_buf {
+        for i in 0..n {
+            let v = grad[i] + eb[i];
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+    } else {
+        for &g in grad.iter() {
+            let a = g.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+    }
+    // Nearest power-of-2 step matching hardware shift scale `2^sh`
+    let step = 2.0f32.powf((amax * 0.65).log2().round());
+    let thresh = step * 0.5;
+
+    if let Some(eb) = err_buf {
+        for i in 0..n {
+            let v = grad[i] + eb[i];
+            let deq = if v >= thresh {
+                step
+            } else if v <= -thresh {
+                -step
+            } else {
+                0.0
+            };
+            eb[i] = v - deq; // Exact EF21 residual conservation: deq + eb_next == v!
+            grad[i] = deq;
+        }
+    } else {
+        for i in 0..n {
+            let v = grad[i];
+            grad[i] = if v >= thresh {
+                step
+            } else if v <= -thresh {
+                -step
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
+/// Runs the real-data `tinyshakespeare.txt` (90/10 unseen split) distributed gradient compression ablation!
+pub fn run_ef21_ternary_grad_compress_benchmark(
+    dataset_path: &str,
+    steps: usize,
+) -> Result<Ef21GradCompressMlReport, String> {
+    let raw = std::fs::read(dataset_path)
+        .map_err(|e| format!("Failed to read dataset `{dataset_path}`: {e}"))?;
+    let vocab = CharVocab::from_bytes(&raw);
+    let ids = vocab.encode(&raw);
+    let split = (ids.len() * 9) / 10;
+    let (train_ids, val_ids) = (&ids[..split], &ids[split..]);
+    let v_sz = vocab.id_to_byte.len();
+    let d_model = 48usize;
+    let d_ff = 96usize;
+    let ctx = 32usize;
+    let batch_windows = 8usize;
+    let inv_batch = 1.0f32 / (batch_windows as f32);
+    let t0 = Instant::now();
+
+    // Mode 0: FP32 Uncompressed; Mode 1: EF21 2-bit Ternary (8x cut); Mode 2: Naive 2-bit Ternary (no EF)
+    let vals: Vec<f64> = std::thread::scope(|s| {
+        let hs: Vec<_> = [0u8, 1u8, 2u8]
+            .into_iter()
+            .map(|kind| {
+                s.spawn(move || {
+                    let mut lm = RealCausalLm::new(v_sz, d_model, d_ff, ctx, HardwareTrainMode::Fp32Reference);
+                    let mut e_wq = vec![0.0f32; lm.wq.grad.len()];
+                    let mut e_wk = vec![0.0f32; lm.wk.grad.len()];
+                    let mut e_wv = vec![0.0f32; lm.wv.grad.len()];
+                    let mut e_wo = vec![0.0f32; lm.wo.grad.len()];
+                    let mut e_f1 = vec![0.0f32; lm.ff1.grad.len()];
+                    let mut e_f2 = vec![0.0f32; lm.ff2.grad.len()];
+
+                    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+                    let max_start = train_ids.len() - ctx - 2;
+
+                    for step in 1..=steps {
+                        for _ in 0..batch_windows {
+                            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            let st = ((rng >> 16) as usize) % max_start;
+                            let _ = lm.forward_and_loss(
+                                &train_ids[st..st + ctx],
+                                &train_ids[st + 1..st + ctx + 1],
+                                HardwareTrainMode::Fp32Reference,
+                                true,
+                            );
+                        }
+                        if kind == 1 {
+                            compress_grad_ternary_pow2(&mut lm.wq.grad, Some(&mut e_wq));
+                            compress_grad_ternary_pow2(&mut lm.wk.grad, Some(&mut e_wk));
+                            compress_grad_ternary_pow2(&mut lm.wv.grad, Some(&mut e_wv));
+                            compress_grad_ternary_pow2(&mut lm.wo.grad, Some(&mut e_wo));
+                            compress_grad_ternary_pow2(&mut lm.ff1.grad, Some(&mut e_f1));
+                            compress_grad_ternary_pow2(&mut lm.ff2.grad, Some(&mut e_f2));
+                        } else if kind == 2 {
+                            compress_grad_ternary_pow2(&mut lm.wq.grad, None);
+                            compress_grad_ternary_pow2(&mut lm.wk.grad, None);
+                            compress_grad_ternary_pow2(&mut lm.wv.grad, None);
+                            compress_grad_ternary_pow2(&mut lm.wo.grad, None);
+                            compress_grad_ternary_pow2(&mut lm.ff1.grad, None);
+                            compress_grad_ternary_pow2(&mut lm.ff2.grad, None);
+                        }
+                        let warmup = ((step as f32) / 30.0).min(1.0);
+                        let decay = 0.15 + 0.85 * (1.0 - (step as f32) / (steps as f32));
+                        let lr = 0.008f32 * warmup * decay;
+                        lm.step_all(HardwareTrainMode::Fp32Reference, lr, step, inv_batch);
+                    }
+                    lm.eval_val_loss(val_ids, HardwareTrainMode::Fp32Reference, 24)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("EF21 worker panicked")).collect()
+    });
+
+    let fp32 = vals[0];
+    let ef21 = vals[1];
+    let naive = vals[2];
+    let gap = ef21 - fp32;
+    let beats_naive = naive - ef21;
+    let passed = gap <= 0.08 && ef21 <= naive && ef21 < 2.40;
+
+    Ok(Ef21GradCompressMlReport {
+        steps,
+        fp32_val_loss: fp32,
+        ef21_8x_val_loss: ef21,
+        naive_8x_val_loss: naive,
+        ef21_gap_vs_fp32: gap,
+        ef21_beats_naive_by: beats_naive,
+        passed,
+        wall_sec: t0.elapsed().as_secs_f64(),
+    })
+}

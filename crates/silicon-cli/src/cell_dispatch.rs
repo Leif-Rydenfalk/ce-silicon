@@ -8,23 +8,25 @@
 
 use silicon_core::prelude::*;
 use silicon_cpu::{
-    emit_attn_core_sv_package, emit_brain3d_sv_package, emit_edge30_sv_package,
-    emit_gfx3d_sv_package, emit_hyper_cim_sv_package, emit_kvcompress_sv_package,
-    emit_master16_train_sv_package, emit_memphy_sv_package, emit_pagemmu_sv_package,
-    emit_rope_qk_sv_package, emit_simgrid_sv_package, emit_soc_ctrl_sv_package,
-    emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package, emit_specdecode_sv_package,
-    emit_ssm_mamba_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
-    emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package,
-    prove_abs9_from_i8_formal, prove_arbiter4_mutex_and_work_conserving_formal,
-    prove_edge30_dual_mode_mul_formal, prove_grad_outer_csd8_formal, prove_h2o_sink_evict4_formal,
-    prove_hamming13x8_secded_formal, prove_qk_csd_mul4x8_formal, prove_shift_decay_ssm_formal,
-    prove_spec_prefix_commit4_formal, prove_temp_jitter_argmax_formal,
-    prove_tile_barrier_deadlock_free_formal, prove_zero_skip_pack4_formal,
-    run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore, SiCoreEdge30,
-    SiCoreHyperCim, SiCoreKvCompressTile, SiCoreMaster16Train, SiCoreMemPhyTile, SiCorePageMmuTile,
-    SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSoCCtrlTile, SiCoreSparseRouter,
-    SiCoreSpecDecodeTile, SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile,
-    SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
+    emit_attn_core_sv_package, emit_brain3d_sv_package, emit_cluster_optic_sv_package,
+    emit_edge30_sv_package, emit_gfx3d_sv_package, emit_hyper_cim_sv_package,
+    emit_kvcompress_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
+    emit_pagemmu_sv_package, emit_rope_qk_sv_package, emit_simgrid_sv_package,
+    emit_soc_ctrl_sv_package, emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package,
+    emit_specdecode_sv_package, emit_ssm_mamba_sv_package, emit_tokengen_sv_package,
+    emit_transformer_tile_sv_package, emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package,
+    emit_zeromul_train_sv_package, prove_abs9_from_i8_formal,
+    prove_arbiter4_mutex_and_work_conserving_formal, prove_edge30_dual_mode_mul_formal,
+    prove_ef21_residual_conservation_formal, prove_grad_outer_csd8_formal,
+    prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal, prove_qk_csd_mul4x8_formal,
+    prove_shift_decay_ssm_formal, prove_spec_prefix_commit4_formal,
+    prove_temp_jitter_argmax_formal, prove_tile_barrier_deadlock_free_formal,
+    prove_zero_skip_pack4_formal, run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32,
+    SiCoreAttnCore, SiCoreClusterOpticTile, SiCoreEdge30, SiCoreHyperCim, SiCoreKvCompressTile,
+    SiCoreMaster16Train, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreResilientAi, SiCoreRoPEQKTile,
+    SiCoreSoCCtrlTile, SiCoreSparseRouter, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
+    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
+    SiCoreZeroMulTrainTile,
 };
 use silicon_llm::{run_ml_reality_benchmark, HardwareTrainMode};
 use silicon_std::prelude::*;
@@ -366,6 +368,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 48.0, ArithmeticClass::Ternary158Bit, false)
         }
+        "cluster-optic" | "optic" | "ef21" | "sicore-optic" => {
+            let c = SiCoreClusterOpticTile::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 32.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -528,6 +535,13 @@ fn cell_validate_arch(payload: &str) {
             fp.equiv_clauses,
             fp.equiv_decisions as usize,
         )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "cluster-optic" | "optic" | "ef21" | "sicore-optic") {
+        let fp = prove_ef21_residual_conservation_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
+        )
     } else {
         (true, 0, 0)
     };
@@ -659,6 +673,7 @@ fn cell_export_rtl(payload: &str) {
         "memphy" | "mem-phy" | "mem-ecc" | "sicore-memphy" => emit_memphy_sv_package(),
         "pagemmu" | "page-mmu" | "radix-cam" | "sicore-pagemmu" => emit_pagemmu_sv_package(),
         "ssm-mamba" | "mamba" | "ssm" | "sicore-ssm" => emit_ssm_mamba_sv_package(),
+        "cluster-optic" | "optic" | "ef21" | "sicore-optic" => emit_cluster_optic_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -722,6 +737,27 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "optic-ef21" | "cluster-optic" | "ef21" => {
+            let mut b = CircuitBuilder::new("CLUSTER_OPTIC_EF21_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("step_en");
+            let g0 = b.input_bus::<8>("g0");
+            let sh = b.input_bus::<2>("sh_sel");
+            let init_ld = b.input("init_load");
+            let tx_s = b.input("tx_send");
+            let tx_vc = b.input_bus::<2>("tx_vc");
+            let rx_r = b.input("rx_ret");
+            let rx_vc = b.input_bus::<2>("rx_vc");
+            let ef = Ef21TernaryQuantLane::wire(&mut b, clk, rst_n, en, g0, sh);
+            let cf = CreditFlowCtrl4::wire(&mut b, clk, rst_n, init_ld, tx_s, tx_vc, rx_r, rx_vc);
+            b.output_bus("q_code", ef.q_code);
+            b.output_bus("deq_val", ef.deq_val);
+            b.output_bus("err_q", ef.err_q);
+            b.output_bus("vc_can_send", cf.vc_can_send);
+            b.output("backpressure", cf.backpressure_any);
+            b.build()
+        }
         "ssm-mamba" | "mamba" | "ssm" => {
             let mut b = CircuitBuilder::new("SSM_SHIFT_DECAY_CONV1D_130NM");
             let clk = b.input("clk");

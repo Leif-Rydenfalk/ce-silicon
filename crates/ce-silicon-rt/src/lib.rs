@@ -867,6 +867,40 @@ pub const fn hybrid_blend8_hw(ssm: i8, attn: i8, alpha_sel: u8) -> i8 {
     if out > 127 { 127 } else if out < -128 { -128 } else { out as i8 }
 }
 
+/// Hardware `Ef21TernaryQuantLane` (`SiCore-ClusterOpticTile`, 0 multipliers!):
+/// Exact residual-conserving EF21 2-bit ternary shift-scale gradient compressor (`deq + err_next == v_sat`).
+#[inline(always)]
+pub const fn ef21_ternary_step_hw(g_in: i8, err_prev: i8, sh_sel: u8) -> (i8, u8, i8, i8) {
+    let sum = (g_in as i16) + (err_prev as i16);
+    let v = if sum > 127 { 127 } else if sum < -128 { -128 } else { sum as i8 };
+    let sh = (sh_sel & 3) + 2;
+    let step = (1i16 << sh) as i8;
+    let thresh = (1i16 << (sh - 1)) as i8;
+    let (q, deq) = if v >= thresh {
+        (0b01u8, step)
+    } else if v <= -thresh {
+        (0b11u8, -step)
+    } else {
+        (0b00u8, 0i8)
+    };
+    (v, q, deq, ((v as i16) - (deq as i16)) as i8)
+}
+
+/// Hardware `CollectiveRedScat4` (`SiCore-ClusterOpticTile`, 0 multipliers!).
+#[inline(always)]
+pub const fn collective_redscat4_hw(local: [i8; 4], q_rem: [u8; 4], sh_sel: u8) -> [i8; 4] {
+    let step = 1i16 << ((sh_sel & 3) + 2);
+    let mut out = [0i8; 4];
+    let mut i = 0;
+    while i < 4 {
+        let r = match q_rem[i] & 3 { 1 => step, 3 => -step, _ => 0 };
+        let s = (local[i] as i16) + r;
+        out[i] = if s > 127 { 127 } else if s < -128 { -128 } else { s as i8 };
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1011,9 @@ mod tests {
         assert_eq!(depthwise_conv1d4_hw([96, 0, 0, 0], [2, 1, 3, 1]), 48);
         assert_eq!(shift_decay_ssm_step_hw(0, 48, 3, 2, 2), (96, 12));
         assert_eq!(hybrid_blend8_hw(12, 68, 2), 40);
+        let (v, q, d, en) = ef21_ternary_step_hw(10, 0, 2);
+        assert_eq!((v, q, d, en), (10, 1, 16, -6));
+        assert_eq!((d as i16) + (en as i16), v as i16);
+        assert_eq!(collective_redscat4_hw([50, -40, 120, -120], [1, 3, 1, 3], 2), [66, -56, 127, -128]);
     }
 }
