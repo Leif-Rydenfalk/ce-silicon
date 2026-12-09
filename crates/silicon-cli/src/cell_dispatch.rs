@@ -12,7 +12,7 @@ use silicon_cpu::{
     emit_cluster_optic_sv_package,
     emit_edge30_sv_package, emit_gfx3d_sv_package, emit_hyper_cim_sv_package,
     emit_kvcompress_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
-    emit_pagemmu_sv_package, emit_robotics_vla_sv_package, emit_rope_qk_sv_package, emit_security_tee_sv_package,
+    emit_pagemmu_sv_package, emit_rag_vector_sv_package, emit_robotics_vla_sv_package, emit_rope_qk_sv_package, emit_security_tee_sv_package,
     emit_simgrid_sv_package, emit_soc_ctrl_sv_package, emit_sparse_pod_tile_sv_package,
     emit_sparse_router_sv_package, emit_specdecode_sv_package, emit_ssm_mamba_sv_package,
     emit_tokengen_sv_package, emit_transformer_tile_sv_package, emit_vision_patch_sv_package,
@@ -20,7 +20,8 @@ use silicon_cpu::{
     emit_zeromul_train_sv_package, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_edge30_dual_mode_mul_formal,
     prove_ef21_residual_conservation_formal, prove_grad_outer_csd8_formal,
-    prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal, prove_qk_csd_mul4x8_formal,
+    prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
+    prove_hamming16_metric_space_formal, prove_qk_csd_mul4x8_formal,
     prove_rope2d_antipodal_symmetry_formal, prove_safety_torque_guard_formal,
     prove_shift_decay_ssm_formal,
     prove_spec_prefix_commit4_formal, prove_speck_arx_bijection_formal,
@@ -28,8 +29,8 @@ use silicon_cpu::{
     prove_wht4_perfect_reconstruction_formal, prove_zero_skip_pack4_formal,
     run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore,
     SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreEdge30, SiCoreHyperCim, SiCoreKvCompressTile,
-    SiCoreMaster16Train, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreResilientAi,
-    SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
+    SiCoreMaster16Train, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRagVectorTile,
+    SiCoreResilientAi, SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSparseRouter, SiCoreSpecDecodeTile,
     SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile,
     SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
@@ -399,6 +400,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 32.0, ArithmeticClass::Ternary158Bit, false)
         }
+        "rag-vector" | "rag" | "vector" | "sicore-rag" => {
+            let c = SiCoreRagVectorTile::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 64.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -596,6 +602,13 @@ fn cell_validate_arch(payload: &str) {
             fp.equiv_clauses,
             fp.equiv_decisions as usize,
         )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "rag-vector" | "rag" | "vector" | "sicore-rag") {
+        let fp = prove_hamming16_metric_space_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
+        )
     } else {
         (true, 0, 0)
     };
@@ -732,6 +745,7 @@ fn cell_export_rtl(payload: &str) {
         "security-tee" | "tee" | "speck" | "sicore-tee" => emit_security_tee_sv_package(),
         "audio-codec" | "audio" | "speech" | "sicore-audio" => emit_audio_codec_sv_package(),
         "robotics-vla" | "vla" | "robotics" | "sicore-vla" => emit_robotics_vla_sv_package(),
+        "rag-vector" | "rag" | "vector" | "sicore-rag" => emit_rag_vector_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -795,6 +809,28 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "rag-vector" | "rag" | "vector" => {
+            let mut b = CircuitBuilder::new("RAG_VECTOR_HAMMING_BLOOM_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let d0 = b.input_bus::<5>("d0");
+            let d1 = b.input_bus::<5>("d1");
+            let d2 = b.input_bus::<5>("d2");
+            let d3 = b.input_bus::<5>("d3");
+            let clr = b.input("bloom_clear");
+            let ins = b.input("bloom_ins");
+            let doc = b.input_bus::<16>("doc_id");
+            let t2 = Top2MinRerank4::wire(&mut b, clk, rst_n, en, d0, d1, d2, d3);
+            let bf = BloomFilterProbe32::wire(&mut b, clk, rst_n, clr, ins, doc);
+            b.output_bus("best1_id", t2.best1_id_q);
+            b.output_bus("best1_d", t2.best1_d_q);
+            b.output_bus("best2_id", t2.best2_id_q);
+            b.output_bus("best2_d", t2.best2_d_q);
+            b.output("bloom_hit", bf.bloom_hit);
+            b.output_bus("bloom_lo8", bf.bitset_lo8);
+            b.build()
+        }
         "robotics-vla" | "vla" | "robotics" => {
             let mut b = CircuitBuilder::new("ROBOTICS_VLA_SAFETY_130NM");
             let clk = b.input("clk");

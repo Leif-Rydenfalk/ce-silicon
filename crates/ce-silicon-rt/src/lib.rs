@@ -1089,6 +1089,57 @@ pub const fn safety_torque_guard_hw(u_in: i8, max_torque: u8, estop_n: bool) -> 
     if !estop_n { (0, true) } else if u_in > lim { (lim, true) } else if u_in < neg_lim { (neg_lim, true) } else { (u_in, false) }
 }
 
+/// Hardware `BinHammingMatch4` 16-bit Hamming distance (`SiCore-RagVectorTile`, 0 multipliers!).
+#[inline(always)]
+pub const fn hamming16_hw(q: u16, c: u16) -> u8 {
+    (q ^ c).count_ones() as u8
+}
+
+/// Hardware `Top2MinRerank4` 1-cycle Top-2 selector (`SiCore-RagVectorTile`).
+#[inline(always)]
+pub const fn top2_min4_hw(d: [u8; 4]) -> (u8, u8, u8, u8) {
+    let (w01_i, w01_d, l01_i, l01_d) = if d[0] <= d[1] { (0, d[0], 1, d[1]) } else { (1, d[1], 0, d[0]) };
+    let (w23_i, w23_d, l23_i, l23_d) = if d[2] <= d[3] { (2, d[2], 3, d[3]) } else { (3, d[3], 2, d[2]) };
+    if w01_d <= w23_d {
+        let (b2i, b2d) = if l01_d <= w23_d { (l01_i, l01_d) } else { (w23_i, w23_d) };
+        (w01_i, w01_d, b2i, b2d)
+    } else {
+        let (b2i, b2d) = if w01_d <= l23_d { (w01_i, w01_d) } else { (l23_i, l23_d) };
+        (w23_i, w23_d, b2i, b2d)
+    }
+}
+
+/// Hardware `BloomFilterProbe32` 3-hash insert & probe (`SiCore-RagVectorTile`).
+#[inline(always)]
+pub const fn bloom32_insert_hw(bits: u32, doc_id: u16) -> u32 {
+    let mut h0 = 0u8;
+    let mut h1 = 0u8;
+    let mut h2 = 0u8;
+    let mut i = 0u32;
+    while i < 5 {
+        h0 |= ((((doc_id >> i) ^ (doc_id >> (i + 5)) ^ (doc_id >> (i + 10))) & 1) as u8) << i;
+        h1 |= ((((doc_id >> ((i + 3) & 15)) ^ (doc_id >> ((i + 8) & 15)) ^ (doc_id >> ((i + 13) & 15))) & 1) as u8) << i;
+        h2 |= ((((doc_id >> ((i + 1) & 15)) ^ (doc_id >> ((i + 6) & 15)) ^ (doc_id >> ((i + 11) & 15))) & 1) as u8) << i;
+        i += 1;
+    }
+    bits | (1u32 << h0) | (1u32 << h1) | (1u32 << h2)
+}
+
+#[inline(always)]
+pub const fn bloom32_probe_hw(bits: u32, doc_id: u16) -> bool {
+    let mut h0 = 0u8;
+    let mut h1 = 0u8;
+    let mut h2 = 0u8;
+    let mut i = 0u32;
+    while i < 5 {
+        h0 |= ((((doc_id >> i) ^ (doc_id >> (i + 5)) ^ (doc_id >> (i + 10))) & 1) as u8) << i;
+        h1 |= ((((doc_id >> ((i + 3) & 15)) ^ (doc_id >> ((i + 8) & 15)) ^ (doc_id >> ((i + 13) & 15))) & 1) as u8) << i;
+        h2 |= ((((doc_id >> ((i + 1) & 15)) ^ (doc_id >> ((i + 6) & 15)) ^ (doc_id >> ((i + 11) & 15))) & 1) as u8) << i;
+        i += 1;
+    }
+    ((bits >> h0) & 1) != 0 && ((bits >> h1) & 1) != 0 && ((bits >> h2) & 1) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1230,5 +1281,18 @@ mod tests {
         assert_eq!(safety_torque_guard_hw(100, 50, true), (50, true));
         assert_eq!(safety_torque_guard_hw(-120, 50, true), (-50, true));
         assert_eq!(safety_torque_guard_hw(40, 50, false), (0, true));
+
+        // Verify SiCore-RagVectorTile runtime parity (Hamming16 + Top2Rerank + Bloom32)
+        let ds = [
+            hamming16_hw(0xA5A5, 0xFFFF),
+            hamming16_hw(0xA5A5, 0xA5A5),
+            hamming16_hw(0xA5A5, 0xA5A4),
+            hamming16_hw(0xA5A5, 0x0000),
+        ];
+        assert_eq!(ds, [8, 0, 1, 8]);
+        assert_eq!(top2_min4_hw(ds), (1, 0, 2, 1));
+        let bm = bloom32_insert_hw(0, 0x1234);
+        assert!(bloom32_probe_hw(bm, 0x1234));
+        assert!(!bloom32_probe_hw(0, 0x1234));
     }
 }

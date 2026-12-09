@@ -8,8 +8,8 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
     SiCoreEdge30,
-    SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoboticsVlaTile,
-    SiCoreRoPEQKTile,
+    SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRagVectorTile,
+    SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
     SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
@@ -50,6 +50,7 @@ enum ActiveChip {
     SecurityTee(SiCoreSecurityTeeTile),
     AudioCodec(SiCoreAudioCodecTile),
     RoboticsVla(SiCoreRoboticsVlaTile),
+    RagVector(SiCoreRagVectorTile),
 }
 
 struct SignOffWasmApp {
@@ -120,7 +121,8 @@ impl SignOffWasmApp {
             24 => ActiveChip::VisionPatch(SiCoreVisionPatchTile::build()),
             25 => ActiveChip::SecurityTee(SiCoreSecurityTeeTile::build()),
             26 => ActiveChip::AudioCodec(SiCoreAudioCodecTile::build()),
-            _ => ActiveChip::RoboticsVla(SiCoreRoboticsVlaTile::build()),
+            27 => ActiveChip::RoboticsVla(SiCoreRoboticsVlaTile::build()),
+            _ => ActiveChip::RagVector(SiCoreRagVectorTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -152,6 +154,7 @@ impl SignOffWasmApp {
             ActiveChip::SecurityTee(s) => (&s.circuit, s.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::AudioCodec(a) => (&a.circuit, a.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::RoboticsVla(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::RagVector(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -233,6 +236,7 @@ impl SignOffWasmApp {
             ActiveChip::SecurityTee(s) => &s.circuit,
             ActiveChip::AudioCodec(a) => &a.circuit,
             ActiveChip::RoboticsVla(r) => &r.circuit,
+            ActiveChip::RagVector(g) => &g.circuit,
         }
     }
 
@@ -606,6 +610,17 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(rv.clk);
                 }
+                ActiveChip::RagVector(rg) => {
+                    let s16 = ((s as u16) << 8) | (s.wrapping_mul(53) as u16);
+                    self.sim.set_input(rg.en, true);
+                    self.sim.set_bus(rg.q_bits, s16 as u64);
+                    self.sim.set_input(rg.bloom_ins, (s & 7) == 0);
+                    self.sim.set_bus(rg.doc_id, s16 as u64);
+                    self.sim.set_input(rg.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(rg.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(rg.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -652,7 +667,8 @@ impl SignOffWasmApp {
             24 => 40.0, // SiCore-VisionPatchTile 0-Mul 2x2 PatchConv + 2D-RoPE + SpatialPool2x2
             25 => 32.0, // SiCore-SecurityTeeTile Constant-Time Speck-32 ARX + ARX-MAC + 4-Tenant FW
             26 => 40.0, // SiCore-AudioCodecTile 0-Mul WHT-4 + RVQ Search4 + VAD/ZCR
-            _ => 32.0,  // SiCore-RoboticsVlaTile 0-Mul VLA Flow-Denoise + 1kHz PD + ISO Safety Guard
+            27 => 32.0, // SiCore-RoboticsVlaTile 0-Mul VLA Flow-Denoise + 1kHz PD + ISO Safety Guard
+            _ => 64.0,  // SiCore-RagVectorTile 0-Mul Binary Hamming + Top-2 Rerank + 3-Hash Bloom32
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1149,6 +1165,27 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.clock_tick(rv.clk);
             sim.set_input(rv.init_load, false);
             sim.set_input(rv.step_en, true);
+            sim.settle();
+        }
+        ActiveChip::RagVector(rg) => {
+            sim.set_input(rg.clk, false);
+            sim.set_input(rg.rst_n, false);
+            sim.set_input(rg.en, false);
+            sim.set_input(rg.sig_we, false);
+            sim.set_input(rg.bloom_clear, false);
+            sim.set_input(rg.bloom_ins, false);
+            sim.set_input(rg.sram_we, false);
+            sim.settle();
+            sim.clock_tick(rg.clk);
+            sim.set_input(rg.rst_n, true);
+            sim.set_input(rg.sig_we, true);
+            for (k, &sig) in [0xFFFFu16, 0xA5A5, 0xA5A4, 0x0000].iter().enumerate() {
+                sim.set_bus(rg.sig_addr, k as u64);
+                sim.set_bus(rg.sig_in, sig as u64);
+                sim.clock_tick(rg.clk);
+            }
+            sim.set_input(rg.sig_we, false);
+            sim.set_input(rg.en, true);
             sim.settle();
         }
     }
