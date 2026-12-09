@@ -16,6 +16,7 @@ use silicon_cpu::{
     SiCoreSparseRouter,
 };
 use silicon_llm::{run_ml_reality_benchmark, HardwareTrainMode};
+use silicon_std::prelude::*;
 use std::collections::BTreeMap;
 
 /// Minimal zero-dependency JSON string field extractor (e.g., `{"arch":"edge30"}`).
@@ -256,9 +257,10 @@ pub fn cmd_cell(args: &[String]) {
         "ValidateArch" => cell_validate_arch(payload),
         "CompareShotout" | "CompareShootout" => cell_compare_shotout(),
         "ExportRtl" => cell_export_rtl(payload),
+        "TapeoutGds" => cell_tapeout_gds(payload),
         other => {
             println!(
-                "{{\"ok\":false,\"capability\":\"silicon.validator\",\"error\":\"Unknown op `{}` (expected ValidateArch, CompareShotout, ExportRtl)\"}}",
+                "{{\"ok\":false,\"capability\":\"silicon.validator\",\"error\":\"Unknown op `{}` (expected ValidateArch, CompareShotout, ExportRtl, TapeoutGds)\"}}",
                 json_escape(other)
             );
             std::process::exit(1);
@@ -547,6 +549,160 @@ fn cell_export_rtl(payload: &str) {
         sv_files.len(),
         total_bytes,
         files_json
+    );
+}
+
+fn cell_tapeout_gds(payload: &str) {
+    let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
+    let out_file = json_get_str(payload, "out");
+    let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "edge30-pe" | "edge30" => {
+            let mut b = CircuitBuilder::new("EDGE30_MOE_PE_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let load_w = b.input("load_w");
+            let w2_mode = b.input("w2_mode");
+            let expert_en = b.input("expert_en");
+            let pe_dead = b.input("pe_dead");
+            let w_in = b.input_bus::<2>("w_in");
+            let act_in = b.input_bus::<8>("act_in");
+            let psum_in = b.input_bus::<16>("psum_in");
+            let out = Edge30MoePe::wire(
+                &mut b, clk, rst_n, load_w, w2_mode, expert_en, pe_dead, w_in, act_in, psum_in,
+            );
+            b.output_bus("act_out", out.act_out);
+            b.output_bus("psum_out", out.psum_out);
+            b.output_bus("weight_q", out.weight_q);
+            b.build()
+        }
+        "master16-pe" | "master16" => {
+            let mut b = CircuitBuilder::new("MASTER16_TRAIN_PE_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let load_w = b.input("load_w");
+            let bwd_mode = b.input("bwd_mode");
+            let update_en = b.input("update_en");
+            let pe_dead = b.input("pe_dead");
+            let w_master_in = b.input_bus::<16>("w_master_in");
+            let grad_delta = b.input_bus::<8>("grad_delta");
+            let act_in = b.input_bus::<8>("act_in");
+            let dy_in = b.input_bus::<8>("dy_in");
+            let psum_in = b.input_bus::<16>("psum_in");
+            let out = Master16TrainCimPe::wire(
+                &mut b,
+                clk,
+                rst_n,
+                load_w,
+                bwd_mode,
+                update_en,
+                pe_dead,
+                w_master_in,
+                grad_delta,
+                act_in,
+                dy_in,
+                psum_in,
+            );
+            b.output_bus("act_out", out.act_out);
+            b.output_bus("dy_out", out.dy_out);
+            b.output_bus("psum_out", out.psum_out);
+            b.output_bus("master_w_q", out.master_w_q);
+            b.output_bus("w_trit_q", out.w_trit_q);
+            b.build()
+        }
+        "pk-router" | "router2d" => {
+            let mut b = CircuitBuilder::new("PK_ROUTER_2D16_130NM");
+            let sa0 = b.input_bus::<8>("sa0");
+            let sa1 = b.input_bus::<8>("sa1");
+            let sa2 = b.input_bus::<8>("sa2");
+            let sa3 = b.input_bus::<8>("sa3");
+            let sb0 = b.input_bus::<8>("sb0");
+            let sb1 = b.input_bus::<8>("sb1");
+            let sb2 = b.input_bus::<8>("sb2");
+            let sb3 = b.input_bus::<8>("sb3");
+            let out = ProductKeyRouter2D16::wire(&mut b, sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
+            b.output_bus("exp1_id", out.exp1_id);
+            b.output_bus("exp2_id", out.exp2_id);
+            b.output_bus("exp1_score", out.exp1_score);
+            b.output_bus("exp2_score", out.exp2_score);
+            b.build()
+        }
+        "w4a8-pe" | "pe" => {
+            let mut b = CircuitBuilder::new("W4A8_MAC_PE_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let load_w = b.input("load_w");
+            let w_in = b.input_bus::<4>("w_in");
+            let act_in = b.input_bus::<8>("act_in");
+            let psum_in = b.input_bus::<16>("psum_in");
+            let out = SystolicPeW4A8::wire(&mut b, clk, rst_n, load_w, w_in, act_in, psum_in);
+            b.output_bus("act_out", out.act_out);
+            b.output_bus("psum_out", out.psum_out);
+            b.build()
+        }
+        other => {
+            println!(
+                "{{\"ok\":false,\"capability\":\"silicon.validator\",\"op\":\"TapeoutGds\",\"error\":\"Unknown tapeout arch `{}` (expected edge30-pe, master16-pe, pk-router, w4a8-pe)\"}}",
+                json_escape(other)
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let layout = run_130nm_physical_tapeout(&circuit);
+    let r = &layout.report;
+    let saved_path = if let Some(ref p) = out_file {
+        if let Some(parent) = std::path::Path::new(p).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Err(e) = std::fs::write(p, &layout.gds_bytes) {
+            println!(
+                "{{\"ok\":false,\"capability\":\"silicon.validator\",\"op\":\"TapeoutGds\",\"error\":\"{}\"}}",
+                json_escape(&e.to_string())
+            );
+            std::process::exit(1);
+        }
+        p.as_str()
+    } else {
+        ""
+    };
+
+    println!(
+        "{{\"ok\":true,\"capability\":\"silicon.validator\",\"op\":\"TapeoutGds\",\
+         \"arch\":\"{}\",\"cell_name\":\"{}\",\"transistors\":{},\"placed_cells\":{},\"num_rows\":{},\
+         \"die_w_um\":{:.2},\"die_h_um\":{:.2},\"die_area_mm2\":{:.5},\"routed_nets\":{},\
+         \"total_wire_len_mm\":{:.3},\"total_polygons\":{},\"gds_layers\":{},\
+         \"drc_passed\":{},\"drc_width\":{},\"drc_spacing\":{},\"drc_short\":{},\
+         \"drc_enclosure\":{},\"drc_area\":{},\"drc_offgrid5nm\":{},\
+         \"lvs_passed\":{},\"lvs_extracted_nets\":{},\"lvs_schematic_nets\":{},\
+         \"gds_bytes\":{},\"gds_binary_valid\":{},\"saved_path\":\"{}\",\"shuttle_fit\":\"{}\"}}",
+        json_escape(&arch),
+        json_escape(&r.cell_name),
+        circuit.transistor_count(),
+        r.placed_cells,
+        r.num_rows,
+        r.die_w_um,
+        r.die_h_um,
+        r.die_area_mm2,
+        r.routed_nets,
+        r.total_wire_len_mm,
+        r.total_polygons,
+        r.layer_poly_counts.len(),
+        r.drc_passed,
+        r.drc_width_violations,
+        r.drc_spacing_violations,
+        r.drc_short_violations,
+        r.drc_enclosure_violations,
+        r.drc_area_violations,
+        r.drc_offgrid_violations,
+        r.lvs_passed,
+        r.lvs_extracted_nets,
+        r.lvs_schematic_nets,
+        r.gds_bytes_len,
+        r.gds_binary_valid,
+        json_escape(saved_path),
+        json_escape(&r.shuttle_fit_note)
     );
 }
 

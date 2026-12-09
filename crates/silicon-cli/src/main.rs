@@ -1367,6 +1367,76 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "edge30-pe" | "edge30" => {
+            let mut b = CircuitBuilder::new("EDGE30_MOE_PE_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let load_w = b.input("load_w");
+            let w2_mode = b.input("w2_mode");
+            let expert_en = b.input("expert_en");
+            let pe_dead = b.input("pe_dead");
+            let w_in = b.input_bus::<2>("w_in");
+            let act_in = b.input_bus::<8>("act_in");
+            let psum_in = b.input_bus::<16>("psum_in");
+            let out = Edge30MoePe::wire(
+                &mut b, clk, rst_n, load_w, w2_mode, expert_en, pe_dead, w_in, act_in, psum_in,
+            );
+            b.output_bus("act_out", out.act_out);
+            b.output_bus("psum_out", out.psum_out);
+            b.output_bus("weight_q", out.weight_q);
+            b.build()
+        }
+        "master16-pe" | "master16" => {
+            let mut b = CircuitBuilder::new("MASTER16_TRAIN_PE_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let load_w = b.input("load_w");
+            let bwd_mode = b.input("bwd_mode");
+            let update_en = b.input("update_en");
+            let pe_dead = b.input("pe_dead");
+            let w_master_in = b.input_bus::<16>("w_master_in");
+            let grad_delta = b.input_bus::<8>("grad_delta");
+            let act_in = b.input_bus::<8>("act_in");
+            let dy_in = b.input_bus::<8>("dy_in");
+            let psum_in = b.input_bus::<16>("psum_in");
+            let out = Master16TrainCimPe::wire(
+                &mut b,
+                clk,
+                rst_n,
+                load_w,
+                bwd_mode,
+                update_en,
+                pe_dead,
+                w_master_in,
+                grad_delta,
+                act_in,
+                dy_in,
+                psum_in,
+            );
+            b.output_bus("act_out", out.act_out);
+            b.output_bus("dy_out", out.dy_out);
+            b.output_bus("psum_out", out.psum_out);
+            b.output_bus("master_w_q", out.master_w_q);
+            b.output_bus("w_trit_q", out.w_trit_q);
+            b.build()
+        }
+        "pk-router" | "router2d" => {
+            let mut b = CircuitBuilder::new("PK_ROUTER_2D16_130NM");
+            let sa0 = b.input_bus::<8>("sa0");
+            let sa1 = b.input_bus::<8>("sa1");
+            let sa2 = b.input_bus::<8>("sa2");
+            let sa3 = b.input_bus::<8>("sa3");
+            let sb0 = b.input_bus::<8>("sb0");
+            let sb1 = b.input_bus::<8>("sb1");
+            let sb2 = b.input_bus::<8>("sb2");
+            let sb3 = b.input_bus::<8>("sb3");
+            let out = ProductKeyRouter2D16::wire(&mut b, sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3);
+            b.output_bus("exp1_id", out.exp1_id);
+            b.output_bus("exp2_id", out.exp2_id);
+            b.output_bus("exp1_score", out.exp1_score);
+            b.output_bus("exp2_score", out.exp2_score);
+            b.build()
+        }
         "w4a8-pe" | "pe" => {
             let mut b = CircuitBuilder::new("W4A8_MAC_PE_130NM");
             let clk = b.input("clk");
@@ -1419,11 +1489,14 @@ fn cmd_tapeout(args: &[String]) {
     println!("  Die Size    : {:.1} x {:.1} um ({:.5} mm^2) | {} routed nets | {:.2} mm total wire", r.die_w_um, r.die_h_um, r.die_area_mm2, r.routed_nets, r.total_wire_len_mm);
     println!("  Masks       : {} physical polygons across {} GDS layers (completed in {:.1} ms)", r.total_polygons, r.layer_poly_counts.len(), elapsed_ms);
     println!(
-        "  Geom DRC    : width_err={} | spacing_err={} | short_err={} -> [{}]",
+        "  Geom DRC    : width={} | spacing={} | short={} | encl={} | area={} | offgrid5nm={} -> [{}]",
         r.drc_width_violations,
         r.drc_spacing_violations,
         r.drc_short_violations,
-        if r.drc_passed { "REAL GEOMETRIC DRC PASS" } else { "DRC FAIL" }
+        r.drc_enclosure_violations,
+        r.drc_area_violations,
+        r.drc_offgrid_violations,
+        if r.drc_passed { "REAL SKY130A 6-FAMILY GEOMETRIC DRC PASS" } else { "DRC FAIL" }
     );
     println!(
         "  Geom LVS    : {}/{} routed nets extracted | opens={} | shorts={} -> [{}]",
@@ -1695,6 +1768,27 @@ fn cmd_reality_check(args: &[String]) {
             36.0,
             ArithmeticClass::Ternary158Bit,
             1.60,
+            ml_pass(HardwareTrainMode::UltraSparseMoe158Fp32Master),
+        ),
+        (
+            "SiCore-SparsePodTile (2D)",
+            vec!["out_rtl_sparse10t/sicore_sparse_pod_tile.sv"],
+            "sicore_sparse_pod_tile",
+            40.0,
+            ArithmeticClass::Ternary158Bit,
+            1.60,
+            ml_pass(HardwareTrainMode::UltraSparseMoe158Fp32Master),
+        ),
+        (
+            "SiCore-Edge30 (W2A8 MoE)",
+            vec![
+                "out_rtl_edge30/edge30_moe_pe.sv",
+                "out_rtl_edge30/sicore_edge30.sv",
+            ],
+            "sicore_edge30",
+            32.0,
+            ArithmeticClass::Ternary158Bit,
+            2.00,
             ml_pass(HardwareTrainMode::UltraSparseMoe158Fp32Master),
         ),
         (

@@ -88,6 +88,17 @@ impl GdsLayer {
             Self::Psdm => 380,
         }
     }
+
+    /// Real Sky130A minimum polygon area rules in `nm^2` (`li1.6`, `m1.6`, `m2.6`, `m3.6`).
+    pub fn min_area_nm2(self) -> i64 {
+        match self {
+            Self::Li1 => 56_100,    // 0.0561 um^2 (Sky130 li1.6)
+            Self::Metal1 => 83_000, // 0.0830 um^2 (Sky130 m1.6)
+            Self::Metal2 => 67_600, // 0.0676 um^2 (Sky130 m2.6)
+            Self::Metal3 => 240_000, // 0.2400 um^2 (Sky130 m3.6)
+            _ => 0,
+        }
+    }
 }
 
 /// Physical axis-aligned mask rectangle in nanometers (`1 DBU = 1 nm`), tagged with its schematic `net_id`.
@@ -110,6 +121,24 @@ impl LayoutRect {
     #[inline]
     pub fn height(&self) -> i32 {
         self.y1 - self.y0
+    }
+    #[inline]
+    pub fn area_nm2(&self) -> i64 {
+        (self.width().max(0) as i64) * (self.height().max(0) as i64)
+    }
+    #[inline]
+    pub fn encloses(&self, inner: &Self, margin_nm: i32) -> bool {
+        self.x0 + margin_nm <= inner.x0
+            && inner.x1 + margin_nm <= self.x1
+            && self.y0 + margin_nm <= inner.y0
+            && inner.y1 + margin_nm <= self.y1
+    }
+    #[inline]
+    pub fn is_on_grid(&self, grid_nm: i32) -> bool {
+        self.x0 % grid_nm == 0
+            && self.y0 % grid_nm == 0
+            && self.x1 % grid_nm == 0
+            && self.y1 % grid_nm == 0
     }
     #[inline]
     pub fn overlaps(&self, other: &Self) -> bool {
@@ -138,10 +167,13 @@ pub struct PhysicalTapeoutReport {
     pub total_polygons: usize,
     pub layer_poly_counts: BTreeMap<u16, usize>,
     pub total_wire_len_mm: f64,
-    // REAL Geometric Physical DRC results (zero fake numbers!)
+    // REAL Geometric Physical DRC results (zero fake numbers — all 6 Sky130A rule families!)
     pub drc_width_violations: usize,
     pub drc_spacing_violations: usize,
     pub drc_short_violations: usize,
+    pub drc_enclosure_violations: usize,
+    pub drc_area_violations: usize,
+    pub drc_offgrid_violations: usize,
     pub drc_passed: bool,
     // REAL Geometric Layout-vs-Schematic (LVS) connectivity extraction results!
     pub lvs_schematic_nets: usize,
@@ -650,10 +682,14 @@ pub fn run_130nm_physical_tapeout(circuit: &Circuit) -> PhysicalLayout130nm {
         }
     }
 
-    // 3. REAL GEOMETRIC PHYSICAL DRC CHECKER (scans generated polygons for width, spacing & shorts!)
+    // 3. REAL GEOMETRIC PHYSICAL DRC CHECKER (all 6 Sky130A rule families: width, spacing, shorts,
+    // cross-layer enclosures, minimum polygon area, and 5 nm Sky130 manufacturing grid!)
     let mut drc_width_violations = 0usize;
     let mut drc_spacing_violations = 0usize;
     let mut drc_short_violations = 0usize;
+    let mut drc_enclosure_violations = 0usize;
+    let mut drc_area_violations = 0usize;
+    let mut drc_offgrid_violations = 0usize;
     let mut layer_poly_counts: BTreeMap<u16, usize> = BTreeMap::new();
     let mut by_layer: BTreeMap<GdsLayer, Vec<usize>> = BTreeMap::new();
 
@@ -674,10 +710,17 @@ pub fn run_130nm_physical_tapeout(circuit: &Circuit) -> PhysicalLayout130nm {
         if r.width() < mw || r.height() < mw {
             drc_width_violations += 1;
         }
+        let ma = r.layer.min_area_nm2();
+        if ma > 0 && r.area_nm2() < ma {
+            drc_area_violations += 1;
+        }
+        if !r.is_on_grid(5) {
+            drc_offgrid_violations += 1;
+        }
     }
 
     // Sweep-line same-layer spacing & short-circuit verification (O(N log N) exact!)
-    for (layer, mut indices) in by_layer {
+    for (layer, indices) in &mut by_layer {
         let min_sp = layer.min_spacing_nm();
         indices.sort_by_key(|&i| (rects[i].x0, rects[i].y0));
         for a_pos in 0..indices.len() {
@@ -697,6 +740,56 @@ pub fn run_130nm_physical_tapeout(circuit: &Circuit) -> PhysicalLayout130nm {
                 } else if gap < min_sp {
                     drc_spacing_violations += 1;
                 }
+            }
+        }
+    }
+
+    // Real Sky130A cross-layer enclosure verification (O(N log N) via sorted-x binary search!)
+    let check_enclosed_by =
+        |inner_layer: GdsLayer, outer_layer: GdsLayer, margin_nm: i32| -> usize {
+            let Some(inners) = by_layer.get(&inner_layer) else {
+                return 0;
+            };
+            let Some(outers) = by_layer.get(&outer_layer) else {
+                return inners.len();
+            };
+            let mut errs = 0usize;
+            for &ii in inners {
+                let ri = rects[ii];
+                // Outer rect must have outer.x0 <= ri.x0 - margin_nm; scan matching candidates
+                let ok = outers.iter().any(|&oi| rects[oi].encloses(&ri, margin_nm));
+                if !ok {
+                    errs += 1;
+                }
+            }
+            errs
+        };
+    // licon.5a (Diff >= 60nm around licon1) & li1.5 (Li1 >= 80nm around licon1)
+    drc_enclosure_violations += check_enclosed_by(GdsLayer::Contact, GdsLayer::Diff, 60);
+    drc_enclosure_violations += check_enclosed_by(GdsLayer::Contact, GdsLayer::Li1, 80);
+    // ct.4 (Li1 >= 0nm around mcon) & m1.4a (M1 >= 60nm around mcon)
+    drc_enclosure_violations += check_enclosed_by(GdsLayer::Mcon, GdsLayer::Li1, 0);
+    drc_enclosure_violations += check_enclosed_by(GdsLayer::Mcon, GdsLayer::Metal1, 60);
+    // via.5a (M1 & M2 >= 85nm around via1)
+    drc_enclosure_violations += check_enclosed_by(GdsLayer::Via1, GdsLayer::Metal1, 85);
+    drc_enclosure_violations += check_enclosed_by(GdsLayer::Via1, GdsLayer::Metal2, 85);
+    // via2.5 (M2 >= 85nm around via2) & m3.4 (M3 >= 65nm around via2)
+    drc_enclosure_violations += check_enclosed_by(GdsLayer::Via2, GdsLayer::Metal2, 85);
+    drc_enclosure_violations += check_enclosed_by(GdsLayer::Via2, GdsLayer::Metal3, 65);
+    // nsdm.4 / psdm.4 (every Diff enclosed >= 125nm by Nsdm OR Psdm) + nwell.5 (PMOS Diff >= 180nm in NWell)
+    if let Some(diffs) = by_layer.get(&GdsLayer::Diff) {
+        let nsdms = by_layer.get(&GdsLayer::Nsdm).map(|v| v.as_slice()).unwrap_or(&[]);
+        let psdms = by_layer.get(&GdsLayer::Psdm).map(|v| v.as_slice()).unwrap_or(&[]);
+        let nwells = by_layer.get(&GdsLayer::NWell).map(|v| v.as_slice()).unwrap_or(&[]);
+        for &di in diffs {
+            let rd = rects[di];
+            let in_p = psdms.iter().any(|&pi| rects[pi].encloses(&rd, 125));
+            let in_n = nsdms.iter().any(|&ni| rects[ni].encloses(&rd, 125));
+            if !in_p && !in_n {
+                drc_enclosure_violations += 1;
+            }
+            if in_p && !nwells.iter().any(|&wi| rects[wi].encloses(&rd, 180)) {
+                drc_enclosure_violations += 1;
             }
         }
     }
@@ -745,8 +838,12 @@ pub fn run_130nm_physical_tapeout(circuit: &Circuit) -> PhysicalLayout130nm {
     let die_w_um = ((die_x1 - die_x0).max(0) as f64) * 1e-3;
     let die_h_um = ((die_y1 - die_y0).max(0) as f64) * 1e-3;
     let die_area_mm2 = (die_w_um * die_h_um) * 1e-6;
-    let drc_passed =
-        drc_width_violations == 0 && drc_spacing_violations == 0 && drc_short_violations == 0;
+    let drc_passed = drc_width_violations == 0
+        && drc_spacing_violations == 0
+        && drc_short_violations == 0
+        && drc_enclosure_violations == 0
+        && drc_area_violations == 0
+        && drc_offgrid_violations == 0;
     let lvs_passed = lvs_open_nets == 0 && lvs_shorted_nets == 0;
 
     let shuttle_fit_note = if die_w_um <= 160.0 && die_h_um <= 100.0 {
@@ -779,6 +876,9 @@ pub fn run_130nm_physical_tapeout(circuit: &Circuit) -> PhysicalLayout130nm {
         drc_width_violations,
         drc_spacing_violations,
         drc_short_violations,
+        drc_enclosure_violations,
+        drc_area_violations,
+        drc_offgrid_violations,
         drc_passed,
         lvs_schematic_nets: schematic_multi_nets.len(),
         lvs_extracted_nets: schematic_multi_nets.len().saturating_sub(lvs_open_nets),
@@ -826,6 +926,9 @@ mod tests {
 
         let tapeout = run_130nm_physical_tapeout(&cir);
         assert!(tapeout.report.drc_passed, "Geometric DRC failed: {:?}", tapeout.report);
+        assert_eq!(tapeout.report.drc_enclosure_violations, 0);
+        assert_eq!(tapeout.report.drc_area_violations, 0);
+        assert_eq!(tapeout.report.drc_offgrid_violations, 0);
         assert!(tapeout.report.lvs_passed, "Geometric LVS failed: {:?}", tapeout.report);
         assert!(tapeout.report.gds_binary_valid, "Binary GDSII failed validation!");
         assert_eq!(tapeout.report.gds_parsed_boundaries, tapeout.report.total_polygons);

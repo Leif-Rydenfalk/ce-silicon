@@ -301,47 +301,54 @@ pub fn run_real_sky130_yosys_opensta(
             .replace("__GATE_V__", &remote_gate);
         std::fs::write(&tcl_local, tcl_body).map_err(|e| format!("Write STA tcl failed: {e}"))?;
 
-        let mut scp_ok = false;
-        for _ in 0..2 {
+        // Try direct Tailscale `debian-ts` first (skips 4s LAN probe), then `debian`; fall back cleanly to local Yosys Sky130 .lib!
+        let mut active_host: Option<&str> = None;
+        for host in ["debian-ts", "debian"] {
+            let mut args = vec![
+                "-q",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=6",
+                "-o", "ServerAliveInterval=5",
+                "-o", "ServerAliveCountMax=2",
+            ];
+            if host == "debian-ts" {
+                args.extend(["-o", "ProxyCommand=none"]);
+            }
+            let target = format!("{host}:/tmp/");
+            args.extend([gate_v.as_str(), tcl_local.as_str(), target.as_str()]);
             if Command::new("scp")
-                .args([
-                    "-q",
-                    "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=5",
-                    "-o", "ServerAliveInterval=5",
-                    "-o", "ServerAliveCountMax=2",
-                    &gate_v,
-                    &tcl_local,
-                    "debian:/tmp/",
-                ])
+                .args(&args)
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
             {
-                scp_ok = true;
+                active_host = Some(host);
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(400));
         }
-        if !scp_ok {
-            Err("debian OpenSTA host unreachable".into())
-        } else {
+        if let Some(host) = active_host {
+            let mut args = vec![
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=6",
+                "-o", "ServerAliveInterval=5",
+                "-o", "ServerAliveCountMax=2",
+            ];
+            if host == "debian-ts" {
+                args.extend(["-o", "ProxyCommand=none"]);
+            }
+            let cmd = format!("/usr/local/bin/sta -no_init {remote_tcl}");
+            args.extend([host, cmd.as_str()]);
             let o = Command::new("ssh")
-                .args([
-                    "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=5",
-                    "-o", "ServerAliveInterval=5",
-                    "-o", "ServerAliveCountMax=2",
-                    "debian",
-                    &format!("/usr/local/bin/sta -no_init {remote_tcl}"),
-                ])
+                .args(&args)
                 .output()
-                .map_err(|e| format!("ssh debian sta failed: {e}"))?;
+                .map_err(|e| format!("ssh {host} sta failed: {e}"))?;
             if o.status.success() {
                 Ok(String::from_utf8_lossy(&o.stdout).to_string())
             } else {
                 Err("remote OpenSTA returned non-zero".into())
             }
+        } else {
+            Err("debian OpenSTA host unreachable".into())
         }
     };
 
