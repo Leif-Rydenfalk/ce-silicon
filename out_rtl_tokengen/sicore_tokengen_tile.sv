@@ -31,34 +31,69 @@ module sicore_tokengen_tile (
     logic signed [7:0] hn_c [0:3];
     logic signed [7:0] hn_r [0:3];
 
+    function automatic logic [9:0] csel_add10(input logic [9:0] a, input logic [9:0] b);
+        logic [3:0] b0, b1_0, b1_1, b2_0, b2_1;
+        logic       c3, c6;
+        b0   = {1'b0, a[2:0]} + {1'b0, b[2:0]};
+        c3   = b0[3];
+        b1_0 = {1'b0, a[5:3]} + {1'b0, b[5:3]};
+        b1_1 = {1'b0, a[5:3]} + {1'b0, b[5:3]} + 4'd1;
+        c6   = b1_0[3] | (c3 & b1_1[3]);
+        b2_0 = a[9:6] + b[9:6];
+        b2_1 = a[9:6] + b[9:6] + 4'd1;
+        csel_add10 = {(c6 ? b2_1 : b2_0), (c3 ? b1_1[2:0] : b1_0[2:0]), b0[2:0]};
+    endfunction
+
+    // Exact 10-bit theorem: |base| <= 256 (10-bit), |qtr| <= 64 (7-bit), |refv| <= 256 (10-bit)!
     function automatic logic signed [7:0] l1_lane_oh(
         input logic signed [7:0] xv,
         input logic [9:0]        msb_oh,
         input logic [8:0]        q_oh
     );
-        logic signed [15:0] x16;
-        logic signed [15:0] s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
-        logic signed [15:0] base, qtr, refv;
-        logic               ovf;
-        x16 = {xv[7], xv, 7'b0000000};
-        s0  = x16;         s1  = x16 >>> 1;  s2  = x16 >>> 2;  s3  = x16 >>> 3;
-        s4  = x16 >>> 4;   s5  = x16 >>> 5;  s6  = x16 >>> 6;  s7  = x16 >>> 7;
-        s8  = x16 >>> 8;   s9  = x16 >>> 9;  s10 = x16 >>> 10; s11 = x16 >>> 11;
+        logic [9:0] s0, s1, s2, s3, s4, s5, s6, s7, s8, s9;
+        logic [6:0] q3, q4, q5, q6, q7, q8, q9, q10, q11;
+        logic [9:0] base, qtr10, refv;
+        logic [6:0] qtr7;
+        logic [5:0] d_lo;
+        logic [4:0] d_h0, d_h1;
+        logic       ovf;
+        s0  = {xv[2:0], 7'b0000000};
+        s1  = {xv[3:0], 6'b000000};
+        s2  = {xv[4:0], 5'b00000};
+        s3  = {xv[5:0], 4'b0000};
+        s4  = {xv[6:0], 3'b000};
+        s5  = {xv[7:0], 2'b00};
+        s6  = {xv[7], xv[7:0], 1'b0};
+        s7  = {{2{xv[7]}}, xv[7:0]};
+        s8  = {{3{xv[7]}}, xv[7:1]};
+        s9  = {{4{xv[7]}}, xv[7:2]};
 
-        base = $signed(
-            ({16{msb_oh[0]}} & s0) | ({16{msb_oh[1]}} & s1) | ({16{msb_oh[2]}} & s2) |
-            ({16{msb_oh[3]}} & s3) | ({16{msb_oh[4]}} & s4) | ({16{msb_oh[5]}} & s5) |
-            ({16{msb_oh[6]}} & s6) | ({16{msb_oh[7]}} & s7) | ({16{msb_oh[8]}} & s8) |
-            ({16{msb_oh[9]}} & s9)
-        );
-        qtr = $signed(
-            ({16{q_oh[0]}} & s3)  | ({16{q_oh[1]}} & s4)  | ({16{q_oh[2]}} & s5)  |
-            ({16{q_oh[3]}} & s6)  | ({16{q_oh[4]}} & s7)  | ({16{q_oh[5]}} & s8)  |
-            ({16{q_oh[6]}} & s9)  | ({16{q_oh[7]}} & s10) | ({16{q_oh[8]}} & s11)
-        );
-        refv = base - qtr;
-        ovf  = ~(&refv[15:7]) & (|refv[15:7]);
-        l1_lane_oh = ovf ? (refv[15] ? -8'sd128 : 8'sd127) : refv[7:0];
+        q3  = {xv[2:0], 4'b0000};
+        q4  = {xv[3:0], 3'b000};
+        q5  = {xv[4:0], 2'b00};
+        q6  = {xv[5:0], 1'b0};
+        q7  = xv[6:0];
+        q8  = xv[7:1];
+        q9  = {xv[7], xv[7:2]};
+        q10 = {{2{xv[7]}}, xv[7:3]};
+        q11 = {{3{xv[7]}}, xv[7:4]};
+
+        base = ({10{msb_oh[0]}} & s0) | ({10{msb_oh[1]}} & s1) | ({10{msb_oh[2]}} & s2) |
+               ({10{msb_oh[3]}} & s3) | ({10{msb_oh[4]}} & s4) | ({10{msb_oh[5]}} & s5) |
+               ({10{msb_oh[6]}} & s6) | ({10{msb_oh[7]}} & s7) | ({10{msb_oh[8]}} & s8) |
+               ({10{msb_oh[9]}} & s9);
+        qtr7 = ({7{q_oh[0]}} & q3)  | ({7{q_oh[1]}} & q4)  | ({7{q_oh[2]}} & q5)  |
+               ({7{q_oh[3]}} & q6)  | ({7{q_oh[4]}} & q7)  | ({7{q_oh[5]}} & q8)  |
+               ({7{q_oh[6]}} & q9)  | ({7{q_oh[7]}} & q10) | ({7{q_oh[8]}} & q11);
+        qtr10 = {{3{qtr7[6]}}, qtr7};
+
+        d_lo = {1'b0, base[4:0]} + {1'b0, ~qtr10[4:0]} + 6'd1;
+        d_h0 = base[9:5] + ~qtr10[9:5];
+        d_h1 = base[9:5] + ~qtr10[9:5] + 5'd1;
+        refv = {(d_lo[5] ? d_h1 : d_h0), d_lo[4:0]};
+
+        ovf  = ~(&refv[9:7]) & (|refv[9:7]);
+        l1_lane_oh = ovf ? (refv[9] ? -8'sd128 : 8'sd127) : $signed(refv[7:0]);
     endfunction
 
     // Stage 0A: Bit-0 carry-free abs + 3:2 CSA L1-sum + shared 1-hot MSB/half decoder
@@ -84,7 +119,7 @@ module sicore_tokengen_tile (
         cs2_c = {((cs1_s[8:0] & cs1_c[8:0]) | (cs1_c[8:0] & {1'b0, p3}) | (cs1_s[8:0] & {1'b0, p3})), 1'b0};
         cs3_s = cs2_s ^ cs2_c ^ {6'b0, c_lo, 1'b0};
         cs3_c = {((cs2_s[8:0] & cs2_c[8:0]) | (cs2_c[8:0] & {5'b0, c_lo, 1'b0}) | (cs2_s[8:0] & {5'b0, c_lo, 1'b0})), 1'b0};
-        l1_sum = cs3_s + cs3_c;
+        l1_sum = csel_add10(cs3_s, cs3_c);
 
         oh_c[9] = l1_sum[9];
         oh_c[8] = ~l1_sum[9] & l1_sum[8];
