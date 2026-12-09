@@ -312,26 +312,36 @@ pub fn wire_rope2d_axial_comb(
     let yd9 = Bus::new([
         yd.0[0], yd.0[1], yd.0[2], yd.0[3], yd.0[4], yd.0[5], yd.0[6], yd.0[7], yd.0[7],
     ]);
+    let inv_xd9 = Bus::new(std::array::from_fn(|i| inv(b, xd9.0[i])));
     let inv_yd9 = Bus::new(std::array::from_fn(|i| inv(b, yd9.0[i])));
+    // Parallel -xs, -ys, -xd (runs in parallel with dx/dy, eliminating 2 serial neg8 chains!)
+    let nxs = neg8(b, xs);
+    let nys = neg8(b, ys);
+    let inv_xs = Bus::new(std::array::from_fn(|i| inv(b, xs.0[i])));
+    let nxd = RippleAdder::<8>::wire(b, xs_shr2, inv_xs, Signal::VDD).sum;
+    let nxd9 = Bus::new([
+        nxd.0[0], nxd.0[1], nxd.0[2], nxd.0[3], nxd.0[4], nxd.0[5], nxd.0[6], nxd.0[7], nxd.0[7],
+    ]);
+
     let dx9 = RippleAdder::<9>::wire(b, xd9, inv_yd9, Signal::VDD).sum;
+    let ndx9 = RippleAdder::<9>::wire(b, yd9, inv_xd9, Signal::VDD).sum;
     let dy9 = RippleAdder::<9>::wire(b, xd9, yd9, Signal::GND).sum;
+    let ndy9 = RippleAdder::<9>::wire(b, nxd9, inv_yd9, Signal::VDD).sum;
     let dx = sat_sym8_from_9(b, dx9);
+    let ndx = sat_sym8_from_9(b, ndx9);
     let dy = sat_sym8_from_9(b, dy9);
+    let ndy = sat_sym8_from_9(b, ndy9);
 
     // Stage A: oct[0] selects 0° vs 45°
     let u = mux2_bus(b, oct.0[0], xs, dx);
+    let nu = mux2_bus(b, oct.0[0], nxs, ndx);
     let v = mux2_bus(b, oct.0[0], ys, dy);
+    let nv = mux2_bus(b, oct.0[0], nys, ndy);
 
-    // Stage B: oct[1] applies exact +90° quarter-turn (-v, u)
-    let neg_v = neg8(b, v);
-    let p = mux2_bus(b, oct.0[1], u, neg_v);
-    let q = mux2_bus(b, oct.0[1], v, u);
-
-    // Stage C: oct[2] applies exact +180° antipodal inversion (-p, -q)
-    let neg_p = neg8(b, p);
-    let neg_q = neg8(b, q);
-    let rx = mux2_bus(b, oct.0[2], p, neg_p);
-    let ry = mux2_bus(b, oct.0[2], q, neg_q);
+    // Stages B+C fused into a single 4:1 octant mux (0 extra carry chains!)
+    let oct_hi = Bus::new([oct.0[1], oct.0[2]]);
+    let rx = mux4_bus(b, oct_hi, [u, nv, nu, v]);
+    let ry = mux4_bus(b, oct_hi, [v, u, nv, nu]);
 
     (rx, ry)
 }

@@ -1,4 +1,4 @@
-// Auto-generated self-checking testbench for SiCore-VisionPatchTile (Verilator & Icarus Verilog)
+// Auto-generated self-checking testbench for SiCore-VisionPatchTile v2 (Verilator & Icarus Verilog)
 module tb_sicore_vision_patch_tile;
     logic              clk = 0, rst_n = 0, en = 0;
     logic signed [7:0] p00 = 8'sd80, p01 = -8'sd40, p10 = 8'sd60, p11 = -8'sd20;
@@ -34,12 +34,14 @@ module tb_sicore_vision_patch_tile;
         if (rope0_rx !== 8'sd66 || rope0_ry !== 8'sd28 || rope1_rx !== -8'sd12 || rope1_ry !== 8'sd60)
             $fatal(1, "Rope2D fail: r0=(%0d,%0d) r1=(%0d,%0d)", rope0_rx, rope0_ry, rope1_rx, rope1_ry);
 
-        // Cycle 2: latch SpatialPool2x2 on [66, 28, -12, 60] -> max=66, avg=35, sal=41, keep=1
+        // Cycle 2: latch Stage-1 2D-RoPE pipeline registers (rope0_q=(66,28), rope1_q=(-12,60))
+        tick(); #1;
+        // Cycle 3: latch Stage-2 SpatialPool2x2 on [66, 28, -12, 60] -> max=66, avg=35, sal=41, keep=1
         tick(); #1;
         if (pool_max_q !== 8'sd66 || pool_avg_q !== 8'sd35 || pool_sal_q !== 8'd41 || !pool_keep_q)
             $fatal(1, "SpatialPool2x2 fail: max=%0d avg=%0d sal=%0d keep=%0b", pool_max_q, pool_avg_q, pool_sal_q, pool_keep_q);
 
-        $display("PASS: SiCore-VisionPatchTile (PatchConv=[%0d,%0d] | 2D-RoPE=[%0d,%0d] | Pool max=%0d avg=%0d sal=%0d keep=%0b PASS)!",
+        $display("PASS: SiCore-VisionPatchTile v2 (PatchConv=[%0d,%0d] | 2D-RoPE=[%0d,%0d] | Pool max=%0d avg=%0d sal=%0d keep=%0b PASS)!",
                  tok0_q, tok1_q, rope0_rx, rope0_ry, pool_max_q, pool_avg_q, pool_sal_q, pool_keep_q);
         $finish;
     end
