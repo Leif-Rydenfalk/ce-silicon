@@ -7,7 +7,8 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreEdge30, SiCoreRoPEQKTile,
-    SiCoreTransformerTile, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
+    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
+    WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
@@ -32,6 +33,7 @@ enum ActiveChip {
     RopeQkTile(SiCoreRoPEQKTile),
     ZeroMulNorm(SiCoreZeroMulNormBlock),
     ZeroMulTrain(SiCoreZeroMulTrainTile),
+    TokenGen(SiCoreTokenGenTile),
 }
 
 struct SignOffWasmApp {
@@ -89,7 +91,8 @@ impl SignOffWasmApp {
             11 => ActiveChip::TransformerTile(SiCoreTransformerTile::build()),
             12 => ActiveChip::RopeQkTile(SiCoreRoPEQKTile::build()),
             13 => ActiveChip::ZeroMulNorm(SiCoreZeroMulNormBlock::build()),
-            _ => ActiveChip::ZeroMulTrain(SiCoreZeroMulTrainTile::build()),
+            14 => ActiveChip::ZeroMulTrain(SiCoreZeroMulTrainTile::build()),
+            _ => ActiveChip::TokenGen(SiCoreTokenGenTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -108,6 +111,7 @@ impl SignOffWasmApp {
             ActiveChip::RopeQkTile(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::ZeroMulNorm(z) => (&z.circuit, z.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::ZeroMulTrain(z) => (&z.circuit, z.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::TokenGen(t) => (&t.circuit, t.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -176,6 +180,7 @@ impl SignOffWasmApp {
             ActiveChip::RopeQkTile(r) => &r.circuit,
             ActiveChip::ZeroMulNorm(z) => &z.circuit,
             ActiveChip::ZeroMulTrain(z) => &z.circuit,
+            ActiveChip::TokenGen(t) => &t.circuit,
         }
     }
 
@@ -339,6 +344,17 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(z.clk);
                 }
+                ActiveChip::TokenGen(t) => {
+                    for i in 0..4 {
+                        self.sim.set_bus(t.h_in[i], s.wrapping_add((i as u8) * 23) as u64);
+                    }
+                    self.sim.set_bus(t.temp_sel, (s & 3) as u64);
+                    self.sim.set_input(t.step_tok, (s & 3) == 0);
+                    self.sim.set_input(t.kv_we, (s & 3) == 0);
+                    self.sim.set_bus(t.kv_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(t.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -372,7 +388,8 @@ impl SignOffWasmApp {
             11 => 56.0, // SiCore-TransformerTile Full Transformer Layer
             12 => 48.0, // SiCore-RoPEQKTile CORDIC RoPE + CSD Q*K^T + FlashAttn
             13 => 40.0, // SiCore-ZeroMulNormBlock L1ShiftNorm4 + MoE W2A8
-            _ => 48.0,  // SiCore-ZeroMulTrainTile 0-Mul On-Chip Self-Training
+            14 => 48.0, // SiCore-ZeroMulTrainTile 0-Mul On-Chip Self-Training
+            _ => 40.0,  // SiCore-TokenGenTile 0-Mul LM-Head + Sampler + AutoRegFSM
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -656,6 +673,25 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
                 sim.clock_tick(z.clk);
             }
             sim.set_input(z.load_w, false);
+            sim.settle();
+        }
+        ActiveChip::TokenGen(t) => {
+            sim.set_input(t.clk, false);
+            sim.set_input(t.rst_n, false);
+            sim.set_input(t.w2_mode, true);
+            sim.set_bus(t.eos_id, 3);
+            sim.settle();
+            sim.clock_tick(t.clk);
+            sim.set_input(t.rst_n, true);
+            sim.set_input(t.load_w, true);
+            for r in 0..4 {
+                sim.set_bus(t.w_row_sel, r as u64);
+                for c in 0..4 {
+                    sim.set_bus(t.w_in_col[c], if (r + c) % 2 == 0 { 1 } else { 2 });
+                }
+                sim.clock_tick(t.clk);
+            }
+            sim.set_input(t.load_w, false);
             sim.settle();
         }
     }

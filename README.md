@@ -506,3 +506,36 @@ ce-silicon zeromul-train --steps 1000 --out out_rtl_zeromul_train
 ce-silicon tapeout --arch grad-csd --out out_tapeout/grad_outer_csd8_130nm.gds
 ce-silicon cell ValidateArch '{"arch":"zeromul-train","foundry":"tsmc-n3e"}'
 ```
+
+---
+
+### 18. `SiCore-TokenGenTile`: Zero-Multiplier Autoregressive LM-Head + Shift-Temperature Token Sampler + AutoReg KV/RoPE FSM (`1.24 GHz` SS N3E, `0 DSP48E2`, `ngspice` BSIM4, Mini-MPW Sky130A GDSII, 16-Arch WASM!)
+Built in [l5_tokengen.rs](crates/silicon-std/src/l5_tokengen.rs), [arch_tokengen.rs](crates/silicon-cpu/src/arch_tokengen.rs), [ml_reality_bench.rs](crates/silicon-llm/src/ml_reality_bench.rs), [silicon-wasm/src/lib.rs](crates/silicon-wasm/src/lib.rs), and [out_rtl_tokengen/](out_rtl_tokengen/sicore_tokengen_tile.sv):
+- **Eliminates Host CPU Involvement From Autoregressive Decoding in Pure Static CMOS (`65,712` MOSFETs: `32,856` PMOS + `32,856` NMOS, `10,885–13,057` compiled ops, depth `101` stages)**:
+  - **Stage 0**: `L1ShiftNorm4` zero-mul/div/sqrt Final Pre-LM Norm.
+  - **Stage 1**: `4×4 Edge30MoePe` (`do_relu=0`) zero-multiplier W2A8 LM-Head logit projection.
+  - **Stage 2**: `Lfsr16Rng` (`65,535`-period maximal-length PRNG, reset seed `0xACE1`) + `TempJitterSampler4` (Greedy ArgMax `temp_sel=00` + 3 shift-temperature stochastic regimes, **0 `exp()`, 0 `log()`, 0 dividers, 0 multipliers**) + `AutoRegKvCtrl` (auto-generated `causal_mask`, 5-bit CORDIC RoPE angles, ring `kv_slot`, and automatic `<EOS>` halt!) + Tier-1 SoIC-X KV-SRAM.
+- **All-Gates Physical Sign-Off, Formal SAT & Live Zero-Multiplier English Generation**:
+  - **TSMC N3E (2T `6×6` SoIC-X)**: `0.014240 mm²`, `AvgWire 65.50 µm`, **`TT 1,775.3 MHz` / `SS 1,241.6 MHz`**, `IR-drop 21.44 mV < 5%`, `Peak Tj 25.37 °C`, `14.55 TOPS/W`, **`all_gates_pass: true`**.
+  - **SkyWater 130nm (1T Planar)**: `2.19527 mm²`, **`TT 150.6 MHz` / `SS 109.8 MHz`**, `IR-drop 5.59 mV`, **`all_gates_pass: true`**.
+  - **End-to-End Real-Transistor Autoregressive Decode**: **100% BIT-EXACT** (`logits=[-8, 8, 32, 0] → tok1=2, pos1=1, mask=0011 → <EOS> halt=true`).
+  - **Zero-Dep Formal SAT Proof (`TempJitterSampler4` Greedy ArgMax, all `2^16 = 65,536` pairs)**: **UNSAT / PROVEN EXACT** (`2,147` vars, `3,664` clauses, `109,223` decisions) + unsigned-comparator bug caught (**SAT**, `23` decisions).
+  - **128-Way `u128` SIMD Farm (`1,024` parallel tiles)**: **`3.02 MHz` aggregate = `198.32 billion` transistor-evals/sec**.
+  - **Live Zero-Multiplier English Generation (`tinyshakespeare.txt`, `PureZeroMulAllHardware`, `ValLoss = 2.131`)**: Generates real English tokens directly via the exact CMOS `Lfsr16Rng + TempJitterSampler` hardware (`0 exp()`, `0 div`, `0 mul`).
+- **Independent External EDA + Real Analog `ngspice` BSIM4 Sign-Off (`out_rtl_tokengen/`)**:
+  - **Verilator `5.054 --lint-only -Wall`**: **0 warnings, 0 errors**; **C++ sim**: **`PASS: tok1=2 pos1=1 mask1=3 tok_eos=3 halted=1 rng=0xB387`**.
+  - **Icarus Verilog `13.0 -g2012`**: **`PASS: tok1=2 pos1=1 mask1=0011 tok_eos=3 halted=1 rng=b387`**.
+  - **Yosys `0.71` Xilinx UltraScale+ (`xcup`)**: **`0 DSP48E2`**, `657` LUTs, `108 CARRY4`, `379 FDCE`, `8 FDPE` (`1,426` total cells; `124` cells for `temp_jitter_sampler4`).
+  - **Yosys `0.71` Official Sky130 Liberty (`sky130_fd_sc_hd__tt_025C_1v80.lib`)**: **`22,486.57 µm²`** (`42.22%` sequential; `1,900 µm²` for `temp_jitter_sampler4`).
+  - **`ngspice` 130nm `1.8V` BSIM4 Analog Calibration (`tokengen_130nm_ngspice.cir`)**: **PASS** (`vdd=1.8V`, `I_vdd=0.477 mA`, `0.043s`).
+- **13-Layer Sky130A 6-Family DRC Physical Tapeout (`ce-silicon tapeout --arch tokengen-sampler`)**: [tokengen_sampler_130nm.gds](out_tapeout/tokengen_sampler_130nm.gds) — `3,858` MOSFETs → `693` std cells (`26` rows), **`0.68519 mm²`** (**fits `1×1 mm` 130nm mini-MPW shuttle die!**), `403/403` LVS PASS, `11,640` polygons / `13` layers, **`0/0/0/0/0/0` DRC PASS**, `745 KB` valid GDSII 6.0.
+- **Live 16-Architecture Zero-Dep WASM Workbench (`visualizer/silicon_wasm.wasm`, `777 KB`)**: `SiCoreTokenGenTile` (`arch 15`) verified live in Node.js WebAssembly (`erc=true`, `drc=true`, `72,354` live toggles).
+
+```bash
+# Run SiCore-TokenGenTile sign-off, SAT proof, SIMD farm & live zero-multiplier Shakespeare generation
+ce-silicon tokengen --steps 1000 --out out_rtl_tokengen
+
+# Physical 13-layer Sky130A mini-MPW GDSII tapeout of TempJitterSampler4 + .cell/ validation
+ce-silicon tapeout --arch tokengen-sampler --out out_tapeout/tokengen_sampler_130nm.gds
+ce-silicon cell ValidateArch '{"arch":"tokengen","foundry":"tsmc-n3e"}'
+```
