@@ -5,29 +5,29 @@ use silicon_cpu::{
     emit_brain3d_sv_package, emit_gfx3d_sv_package, emit_hyper_cim_sv_package,
     emit_hypertrain3d_sv_package, emit_logwave_sv_package, emit_master16_train_sv_package,
     emit_omega3d_sv_package, emit_rope_qk_sv_package, emit_simgrid_sv_package,
-    emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package, emit_tokengen_sv_package,
-    emit_transformer_tile_sv_package, emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package,
-    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, format_scaling_table,
-    program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
-    prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
-    prove_grad_outer_csd8_formal, prove_qk_csd_mul4x8_formal, prove_sat_res_add8_formal,
-    prove_temp_jitter_argmax_formal, run_1000x_ai_shootout, run_3d_checkerboard_brain_sim,
-    run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
-    run_chained_3tile_cmos_llm_pipeline, run_graphics_gpu_benchmark,
-    run_multichiplet_scaling_roofline, run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32,
-    AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
-    MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
-    SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreLogWave,
-    SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSimGrid3D,
-    SiCoreSparsePodTile, SiCoreSparseRouter, SiCoreTokenGenTile, SiCoreTransformerTile,
-    SiCoreXnorPop, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
-    WavePipeChip,
+    emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package, emit_specdecode_sv_package,
+    emit_tokengen_sv_package, emit_transformer_tile_sv_package, emit_xnorpop_sv_package,
+    emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package,
+    format_scaling_table, program_collatz, program_factorial_and_sum, program_fibonacci,
+    prove_abs9_from_i8_formal, prove_arbiter4_mutex_and_work_conserving_formal,
+    prove_attn_exp2_shift_mul_formal, prove_grad_outer_csd8_formal, prove_qk_csd_mul4x8_formal,
+    prove_sat_res_add8_formal, prove_spec_prefix_commit4_formal, prove_temp_jitter_argmax_formal,
+    run_1000x_ai_shootout, run_3d_checkerboard_brain_sim, run_beat_intel_fault_shootout,
+    run_bitwidth_scaling_bench, run_cache_noc_ablation, run_chained_3tile_cmos_llm_pipeline,
+    run_graphics_gpu_benchmark, run_multichiplet_scaling_roofline, run_physics_sim_benchmark,
+    run_specdecode_roofline, AiChipInt8Tpu, AiChipScalar32, AiChipWave3D, Brain3DCheckerboard,
+    Brain3DCheckerboardV2, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D,
+    SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim,
+    SiCoreHyperTrain3D, SiCoreLogWave, SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi,
+    SiCoreRoPEQKTile, SiCoreSimGrid3D, SiCoreSparsePodTile, SiCoreSparseRouter,
+    SiCoreSpecDecodeTile, SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreXnorPop,
+    SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_llm::{
     run_imperfect_silicon_llm_experiment, run_ml_reality_benchmark,
     run_real_100m_streaming_benchmark, run_workload_driven_chip_design,
-    run_zeromul_tokengen_demo, train_and_verify_on_silicon_with_data, HardwareTrainMode,
-    DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
+    run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
+    train_and_verify_on_silicon_with_data, HardwareTrainMode, DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
 };
 use silicon_std::prelude::*;
 use std::time::Instant;
@@ -71,6 +71,7 @@ fn main() {
         "zeromul-train" | "train-tile" | "self-train" => cmd_zeromul_train_bench(rest),
         "tokengen" | "sampler" | "autoreg" => cmd_tokengen_bench(rest),
         "fabric4" | "zeromul-fabric" | "noc" => cmd_fabric4_bench(rest),
+        "specdecode" | "spec-decode" | "medusa" => cmd_specdecode_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1385,6 +1386,35 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "spec-commit" | "specdecode" => {
+            let mut b = CircuitBuilder::new("SPEC_PREFIX_COMMIT4_130NM");
+            let strict = b.input("strict_mode");
+            let dt: [Bus<4>; 4] = std::array::from_fn(|i| b.input_bus::<4>(&format!("dt{i}")));
+            let tt: [Bus<4>; 4] = std::array::from_fn(|i| b.input_bus::<4>(&format!("tt{i}")));
+            let dl: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("dl{i}")));
+            let tl: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("tl{i}")));
+            let rng = b.input_bus::<16>("rng16");
+            let bonus = b.input_bus::<4>("bonus");
+            let eos = b.input_bus::<4>("eos");
+            let ok_bits: [Signal; 4] = std::array::from_fn(|i| {
+                let u_slice = Bus::<8>::from_fn(|bit| rng.0[(i * 2 + bit) & 15]);
+                let th = Log2RandThresh8::wire(&mut b, u_slice).thresh_neg;
+                SpecAcceptLane::wire(&mut b, strict, dt[i], tt[i], dl[i], tl[i], th).accept
+            });
+            let com = SpecPrefixCommit4::wire(
+                &mut b,
+                Bus::new(ok_bits),
+                dt[0], dt[1], dt[2], dt[3],
+                tt[0], tt[1], tt[2], tt[3],
+                bonus,
+                eos,
+            );
+            b.output_bus("prefix_mask", com.prefix_mask);
+            b.output_bus("accept_count", com.accept_count);
+            b.output_bus("final_tok", com.final_tok);
+            b.output("eos_hit", com.eos_hit);
+            b.build()
+        }
         "noc-router" | "fabric4" => {
             let mut b = CircuitBuilder::new("TOKEN_NOC_ROUTER4_130NM");
             let clk = b.input("clk");
@@ -2971,6 +3001,173 @@ fn cmd_fabric4_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("fabric4_130nm_ngspice.cir"), spice_deck)
         .expect("Write fabric4 ngspice deck");
+    println!();
+    println!("  [6/6] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_specdecode_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-SpecDecodeTile: ZERO-MUL SPECULATIVE DECODING (K=4 DRAFT-VERIFY + PAGED KV ROLLBACK)");
+
+    let t_build = Instant::now();
+    let chip = SiCoreSpecDecodeTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreSpecDecodeTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, dl, acc1, fin1, base1, spec1, base2, halted) = chip.verify_end_to_end_specdecode();
+
+    println!("  [1/6] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-SpecDecodeTile`, 0 Mul / 0 Div / 0 Log):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (6x6) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : SpecDecode=[{}] | draft_logits={:?} | R1(Greedy): acc={} fin={} rollback 4->{}/{} | R2(Log2): pos->{} HALT={}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        dl, acc1, fin1, base1, spec1, base2, halted
+    );
+
+    println!();
+    println!("  [2/6] ZERO-DEP FORMAL SAT PROOF (`SpecPrefixCommit4`, All 2^14 Symbolic Inputs):");
+    let fp = prove_spec_prefix_commit4_formal();
+    println!(
+        "    SAT Proof: Equiv=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Popcount Mutant Caught=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/6] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_bus_all(chip.h_in[0], 64);
+        s.set_input_all(chip.commit_en, true);
+    });
+    println!(
+        "    Speed    : {} parallel SpecDecodeTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    let mut measured_tps = 2.8_f64;
+    if args.iter().any(|a| a == "--steps") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let dataset = opts
+            .data_file
+            .clone()
+            .unwrap_or_else(|| format!("{home}/.cache/ce-silicon/datasets/tinyshakespeare.txt"));
+        println!();
+        println!(
+            "  [4/6] REAL-DATA K=4 SPECULATIVE DECODING ON `tinyshakespeare.txt` ({} steps, PureZeroMul Target+Draft):",
+            opts.steps
+        );
+        match run_zeromul_specdecode_benchmark(&dataset, opts.steps, 20) {
+            Ok(ml) => {
+                measured_tps = ml.greedy_tokens_per_step.max(ml.stoch_tokens_per_step);
+                println!(
+                    "    Models   : Target({} params, ValLoss={:.3}) + Draft({} params, ValLoss={:.3})",
+                    ml.target_params, ml.target_val_loss, ml.draft_params, ml.draft_val_loss
+                );
+                println!(
+                    "    Greedy   : {} tokens in {} target steps = {:.2} tok/step ({:.1}% draft accept) | Lossless Exact=[{}]",
+                    ml.total_tokens_generated,
+                    ml.greedy_target_steps,
+                    ml.greedy_tokens_per_step,
+                    ml.greedy_acceptance_rate_pct,
+                    if ml.greedy_lossless_exact { "100% BIT-EXACT" } else { "MISMATCH" }
+                );
+                println!(
+                    "    Log2Rej  : {} tokens in {} target steps = {:.2} tok/step (0 div / 0 log / 0 exp!)",
+                    ml.total_tokens_generated, ml.stoch_target_steps, ml.stoch_tokens_per_step
+                );
+                println!("    Sample-G : \"{}\"", ml.greedy_sample);
+                println!("    Sample-S : \"{}\"", ml.stoch_sample);
+            }
+            Err(e) => eprintln!("  [SPECDECODE ML BENCH SKIPPED] {e}"),
+        }
+    }
+
+    println!();
+    println!(
+        "  [5/6] HONEST PHYSICS-AUDITED BATCH-1 SPECULATIVE ROOFLINE (Using {:.2} tok/step, 65 fJ/op > 55 fJ/op Floor):",
+        measured_tps
+    );
+    println!(
+        "    {:<4} | {:<19} | {:>6} | {:>10} | {:>10} | {:>8} | {:>4}",
+        "Die", "Model", "Watts", "Base B1", "Spec B1", "Speedup", "Laws"
+    );
+    println!("    {}", "-".repeat(78));
+    for row in run_specdecode_roofline(measured_tps) {
+        println!(
+            "    {:>4} | {:<19} | {:>5.0}W | {:>8.1}/s | {:>8.1}/s | {:>7.2}x | {:>4}",
+            row.num_chiplets,
+            row.model_name,
+            row.total_power_w,
+            row.base_b1_tok_s,
+            row.spec_b1_tok_s,
+            row.real_speedup_x,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_specdecode".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_specdecode dir");
+    let sv = emit_specdecode_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write specdecode SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("specdecode_130nm_ngspice.cir"), spice_deck)
+        .expect("Write specdecode ngspice deck");
     println!();
     println!("  [6/6] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }

@@ -15,7 +15,8 @@
 pub mod ml_reality_bench;
 pub mod real_scale_bench;
 pub use ml_reality_bench::{
-    run_ml_reality_benchmark, run_zeromul_tokengen_demo, HardwareTrainMode, MlRealityResult,
+    run_ml_reality_benchmark, run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
+    HardwareTrainMode, MlRealityResult, SpecDecodeMlReport,
 };
 pub use real_scale_bench::{run_real_100m_streaming_benchmark, RealHostStreamingRow};
 

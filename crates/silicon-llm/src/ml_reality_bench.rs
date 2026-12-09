@@ -1164,6 +1164,249 @@ pub fn run_zeromul_tokengen_demo(
     Ok((val_loss, fp32_samp, hw_greedy, hw_jitter))
 }
 
+/// Real-data `tinyshakespeare.txt` K=4 Hardware Speculative Decoding benchmark report!
+#[derive(Clone, Debug)]
+pub struct SpecDecodeMlReport {
+    pub target_val_loss: f64,
+    pub draft_val_loss: f64,
+    pub target_params: usize,
+    pub draft_params: usize,
+    pub total_tokens_generated: usize,
+    pub greedy_target_steps: usize,
+    pub greedy_acceptance_rate_pct: f64,
+    pub greedy_tokens_per_step: f64,
+    pub greedy_lossless_exact: bool,
+    pub stoch_target_steps: usize,
+    pub stoch_tokens_per_step: f64,
+    pub greedy_sample: String,
+    pub stoch_sample: String,
+}
+
+/// Train a real 100% Zero-Multiplier Target (`d=32`) + Tiny Draft (`d=16`) Transformer pair on
+/// `tinyshakespeare.txt` and run **REAL `K=4` Hardware Speculative Decoding** using our exact CMOS
+/// `Log2RandThresh8 + SpecAcceptLane + SpecPrefixCommit4` math, proving **100% lossless greedy
+/// equivalence** and measuring real `tokens_per_target_step`!
+pub fn run_zeromul_specdecode_benchmark(
+    dataset_path: &str,
+    steps: usize,
+    gen_tokens: usize,
+) -> Result<SpecDecodeMlReport, String> {
+    let raw = std::fs::read(dataset_path)
+        .map_err(|e| format!("Failed to read `{dataset_path}`: {e}"))?;
+    let vocab = CharVocab::from_bytes(&raw);
+    let ids = vocab.encode(&raw);
+    let split = (ids.len() * 9) / 10;
+    let train_ids = &ids[..split];
+    let val_ids = &ids[split..];
+
+    let mode = HardwareTrainMode::PureZeroMulAllHardware;
+    let v_len = vocab.id_to_byte.len();
+    let mut target = RealCausalLm::new(v_len, 32, 96, 32, mode);
+    let mut draft = RealCausalLm::new(v_len, 16, 48, 32, mode);
+
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let max_start = train_ids.len() - 32 - 2;
+    let inv_batch = 1.0f32 / 8.0;
+
+    for step in 1..=steps {
+        for _ in 0..8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let start = ((rng >> 16) as usize) % max_start;
+            let x = &train_ids[start..start + 32];
+            let y = &train_ids[start + 1..start + 33];
+            let _ = target.forward_and_loss(x, y, mode, true);
+            let _ = draft.forward_and_loss(x, y, mode, true);
+        }
+        let warmup = ((step as f32) / 30.0).min(1.0);
+        let decay = 0.15 + 0.85 * (1.0 - (step as f32) / (steps as f32));
+        let lr = 0.008 * warmup * decay;
+        target.step_all(mode, lr, step, inv_batch);
+        draft.step_all(mode, lr * 1.1, step, inv_batch);
+    }
+
+    let target_val_loss = target.eval_val_loss(val_ids, mode, 32);
+    let draft_val_loss = draft.eval_val_loss(val_ids, mode, 32);
+
+    let argmax_row = |row: &[f32]| -> (usize, i8) {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        let mut max_abs = 1e-6f32;
+        for (i, &v) in row.iter().enumerate() {
+            max_abs = max_abs.max(v.abs());
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        let q8 = ((best_v / (max_abs / 120.0)).round().clamp(-128.0, 127.0)) as i8;
+        (best_i, q8)
+    };
+
+    let prompt = "ROMEO:\n";
+    let prompt_ids = vocab.encode(prompt.as_bytes());
+
+    // 1) Baseline standalone Target greedy decode (ground truth for 100% lossless proof!)
+    let mut base_ids = prompt_ids.clone();
+    while base_ids.len() < prompt_ids.len() + gen_tokens {
+        let st = base_ids.len().saturating_sub(target.ctx);
+        let w = &base_ids[st..];
+        let dummy = vec![0usize; w.len()];
+        let (_, logits) = target.forward_and_loss(w, &dummy, mode, false);
+        let last = &logits[(w.len() - 1) * v_len..w.len() * v_len];
+        let (tok, _) = argmax_row(last);
+        base_ids.push(tok);
+    }
+
+    // 2) Real K=4 Speculative Decode in Greedy Mode (`strict_mode = 1`)
+    let mut spec_ids = prompt_ids.clone();
+    let mut greedy_steps = 0usize;
+    let mut greedy_accepted_drafts = 0usize;
+    let mut greedy_proposed_drafts = 0usize;
+    while spec_ids.len() < prompt_ids.len() + gen_tokens {
+        let mut draft_seq = spec_ids.clone();
+        let mut d_toks = [0usize; 4];
+        for k in 0..4 {
+            let st = draft_seq.len().saturating_sub(draft.ctx);
+            let w = &draft_seq[st..];
+            let dummy = vec![0usize; w.len()];
+            let (_, dl) = draft.forward_and_loss(w, &dummy, mode, false);
+            let last = &dl[(w.len() - 1) * v_len..w.len() * v_len];
+            let (dt, _) = argmax_row(last);
+            d_toks[k] = dt;
+            draft_seq.push(dt);
+        }
+
+        // Single parallel Target forward pass verifying ALL 4 draft slots + bonus slot!
+        let st = draft_seq.len().saturating_sub(target.ctx);
+        let w = &draft_seq[st..];
+        let dummy = vec![0usize; w.len()];
+        let (_, tl) = target.forward_and_loss(w, &dummy, mode, false);
+        greedy_steps += 1;
+        greedy_proposed_drafts += 4;
+
+        // Positions in `w` predicting d_toks[0..3] and bonus are `w.len() - 5 + k` (k=0..4)!
+        let base_idx = w.len() - 5;
+        let mut t_toks = [0usize; 4];
+        let mut ok_mask = 0u8;
+        for k in 0..4 {
+            let row = &tl[(base_idx + k) * v_len..(base_idx + k + 1) * v_len];
+            let (tt, _) = argmax_row(row);
+            t_toks[k] = tt;
+            if d_toks[k] == tt {
+                ok_mask |= 1u8 << k;
+            }
+        }
+        let bonus_row = &tl[(base_idx + 4) * v_len..(base_idx + 5) * v_len];
+        let (bonus_tok, _) = argmax_row(bonus_row);
+
+        // Exact CMOS `SpecPrefixCommit4` contiguous prefix logic!
+        let (_, acc_cnt, first_rej, all_acc, _, _) = silicon_cpu::ref_spec_prefix_commit4(
+            ok_mask,
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            0,
+            15,
+        );
+        let acc = acc_cnt as usize;
+        greedy_accepted_drafts += acc;
+        for k in 0..acc {
+            if spec_ids.len() < prompt_ids.len() + gen_tokens {
+                spec_ids.push(d_toks[k]);
+            }
+        }
+        let final_tok = if all_acc { bonus_tok } else { t_toks[first_rej as usize] };
+        if spec_ids.len() < prompt_ids.len() + gen_tokens {
+            spec_ids.push(final_tok);
+        }
+    }
+
+    let greedy_lossless_exact = spec_ids == base_ids;
+    let greedy_acc_pct = 100.0 * (greedy_accepted_drafts as f64) / (greedy_proposed_drafts.max(1) as f64);
+    let greedy_tps = (gen_tokens as f64) / (greedy_steps.max(1) as f64);
+
+    // 3) Real K=4 Speculative Decode in Log2-Rejection Stochastic Mode (`strict_mode = 0`, 0 div / 0 log / 0 exp!)
+    let mut st_ids = prompt_ids.clone();
+    let mut stoch_steps = 0usize;
+    let mut lfsr: u16 = 0xACE1;
+    while st_ids.len() < prompt_ids.len() + gen_tokens {
+        let mut draft_seq = st_ids.clone();
+        let mut d_toks = [0usize; 4];
+        let mut d_q8 = [0i8; 4];
+        for k in 0..4 {
+            let st = draft_seq.len().saturating_sub(draft.ctx);
+            let w = &draft_seq[st..];
+            let dummy = vec![0usize; w.len()];
+            let (_, dl) = draft.forward_and_loss(w, &dummy, mode, false);
+            let last = &dl[(w.len() - 1) * v_len..w.len() * v_len];
+            let (dt, dq) = argmax_row(last);
+            d_toks[k] = dt;
+            d_q8[k] = dq;
+            draft_seq.push(dt);
+        }
+
+        let st = draft_seq.len().saturating_sub(target.ctx);
+        let w = &draft_seq[st..];
+        let dummy = vec![0usize; w.len()];
+        let (_, tl) = target.forward_and_loss(w, &dummy, mode, false);
+        stoch_steps += 1;
+
+        let base_idx = w.len() - 5;
+        let mut t_toks = [0usize; 4];
+        let mut ok_mask = 0u8;
+        lfsr = silicon_cpu::ref_lfsr16_step(lfsr);
+        for k in 0..4 {
+            let row = &tl[(base_idx + k) * v_len..(base_idx + k + 1) * v_len];
+            let (tt, _) = argmax_row(row);
+            t_toks[k] = tt;
+            // Quantize target's logit at `d_toks[k]` into Q4.3 INT8 log-prob space
+            let max_abs = row.iter().fold(1e-6f32, |m, &v| m.max(v.abs()));
+            let t_q8_for_draft =
+                ((row[d_toks[k]] / (max_abs / 120.0)).round().clamp(-128.0, 127.0)) as i8;
+            let u_slice = ((lfsr.rotate_right((k * 2) as u32)) & 0xFF) as u8;
+            let th_neg = silicon_cpu::ref_log2_rand_thresh8(u_slice);
+            if silicon_cpu::ref_spec_accept_lane(false, 0, 0, d_q8[k], t_q8_for_draft, th_neg) {
+                ok_mask |= 1u8 << k;
+            }
+        }
+        let bonus_row = &tl[(base_idx + 4) * v_len..(base_idx + 5) * v_len];
+        let (bonus_tok, _) = argmax_row(bonus_row);
+
+        let (_, acc_cnt, first_rej, all_acc, _, _) = silicon_cpu::ref_spec_prefix_commit4(
+            ok_mask,
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            0,
+            15,
+        );
+        let acc = acc_cnt as usize;
+        for k in 0..acc {
+            if st_ids.len() < prompt_ids.len() + gen_tokens {
+                st_ids.push(d_toks[k]);
+            }
+        }
+        let final_tok = if all_acc { bonus_tok } else { t_toks[first_rej as usize] };
+        if st_ids.len() < prompt_ids.len() + gen_tokens {
+            st_ids.push(final_tok);
+        }
+    }
+
+    Ok(SpecDecodeMlReport {
+        target_val_loss,
+        draft_val_loss,
+        target_params: target.param_count(),
+        draft_params: draft.param_count(),
+        total_tokens_generated: gen_tokens,
+        greedy_target_steps: greedy_steps,
+        greedy_acceptance_rate_pct: greedy_acc_pct,
+        greedy_tokens_per_step: greedy_tps,
+        greedy_lossless_exact,
+        stoch_target_steps: stoch_steps,
+        stoch_tokens_per_step: (gen_tokens as f64) / (stoch_steps.max(1) as f64),
+        greedy_sample: vocab.decode(&spec_ids).replace('\n', "\\n"),
+        stoch_sample: vocab.decode(&st_ids).replace('\n', "\\n"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

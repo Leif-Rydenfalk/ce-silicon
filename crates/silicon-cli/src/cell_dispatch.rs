@@ -11,14 +11,16 @@ use silicon_cpu::{
     emit_attn_core_sv_package, emit_brain3d_sv_package, emit_edge30_sv_package,
     emit_gfx3d_sv_package, emit_hyper_cim_sv_package, emit_master16_train_sv_package,
     emit_rope_qk_sv_package, emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package,
-    emit_sparse_router_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
-    emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package,
-    prove_abs9_from_i8_formal, prove_arbiter4_mutex_and_work_conserving_formal,
-    prove_edge30_dual_mode_mul_formal, prove_grad_outer_csd8_formal, prove_qk_csd_mul4x8_formal,
+    emit_sparse_router_sv_package, emit_specdecode_sv_package, emit_tokengen_sv_package,
+    emit_transformer_tile_sv_package, emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package,
+    emit_zeromul_train_sv_package, prove_abs9_from_i8_formal,
+    prove_arbiter4_mutex_and_work_conserving_formal, prove_edge30_dual_mode_mul_formal,
+    prove_grad_outer_csd8_formal, prove_qk_csd_mul4x8_formal, prove_spec_prefix_commit4_formal,
     prove_temp_jitter_argmax_formal, run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64,
     SiCoreAi32, SiCoreAttnCore, SiCoreEdge30, SiCoreHyperCim, SiCoreMaster16Train,
-    SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSparseRouter, SiCoreTokenGenTile,
-    SiCoreTransformerTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
+    SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSparseRouter, SiCoreSpecDecodeTile,
+    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
+    SiCoreZeroMulTrainTile,
 };
 use silicon_llm::{run_ml_reality_benchmark, HardwareTrainMode};
 use silicon_std::prelude::*;
@@ -330,6 +332,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 64.0, ArithmeticClass::Ternary158Bit, false)
         }
+        "specdecode" | "spec-decode" | "sicore-specdecode" => {
+            let c = SiCoreSpecDecodeTile::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 48.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -445,6 +452,13 @@ fn cell_validate_arch(payload: &str) {
         )
     } else if matches!(arch.to_ascii_lowercase().as_str(), "fabric4" | "zeromul-fabric" | "sicore-fabric4") {
         let fp = prove_arbiter4_mutex_and_work_conserving_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
+        )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "specdecode" | "spec-decode" | "sicore-specdecode") {
+        let fp = prove_spec_prefix_commit4_formal();
         (
             fp.equiv_passed && fp.fault_caught,
             fp.equiv_clauses,
@@ -575,6 +589,7 @@ fn cell_export_rtl(payload: &str) {
         "zeromul-train" | "train-tile" => emit_zeromul_train_sv_package(),
         "tokengen" | "sicore-tokengen" | "sampler" => emit_tokengen_sv_package(),
         "fabric4" | "zeromul-fabric" | "sicore-fabric4" => emit_zeromul_fabric_sv_package(),
+        "specdecode" | "spec-decode" | "sicore-specdecode" => emit_specdecode_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -638,6 +653,35 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "spec-commit" | "specdecode" => {
+            let mut b = CircuitBuilder::new("SPEC_PREFIX_COMMIT4_130NM");
+            let strict = b.input("strict_mode");
+            let dt: [Bus<4>; 4] = std::array::from_fn(|i| b.input_bus::<4>(&format!("dt{i}")));
+            let tt: [Bus<4>; 4] = std::array::from_fn(|i| b.input_bus::<4>(&format!("tt{i}")));
+            let dl: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("dl{i}")));
+            let tl: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("tl{i}")));
+            let rng = b.input_bus::<16>("rng16");
+            let bonus = b.input_bus::<4>("bonus");
+            let eos = b.input_bus::<4>("eos");
+            let ok_bits: [Signal; 4] = std::array::from_fn(|i| {
+                let u_slice = Bus::<8>::from_fn(|bit| rng.0[(i * 2 + bit) & 15]);
+                let th = Log2RandThresh8::wire(&mut b, u_slice).thresh_neg;
+                SpecAcceptLane::wire(&mut b, strict, dt[i], tt[i], dl[i], tl[i], th).accept
+            });
+            let com = SpecPrefixCommit4::wire(
+                &mut b,
+                Bus::new(ok_bits),
+                dt[0], dt[1], dt[2], dt[3],
+                tt[0], tt[1], tt[2], tt[3],
+                bonus,
+                eos,
+            );
+            b.output_bus("prefix_mask", com.prefix_mask);
+            b.output_bus("accept_count", com.accept_count);
+            b.output_bus("final_tok", com.final_tok);
+            b.output("eos_hit", com.eos_hit);
+            b.build()
+        }
         "noc-router" | "fabric4" => {
             let mut b = CircuitBuilder::new("TOKEN_NOC_ROUTER4_130NM");
             let clk = b.input("clk");

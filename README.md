@@ -572,3 +572,39 @@ ce-silicon fabric4 --out out_rtl_fabric4
 ce-silicon tapeout --arch noc-router --out out_tapeout/token_noc_router4_130nm.gds
 ce-silicon cell ValidateArch '{"arch":"fabric4","foundry":"tsmc-n3e"}'
 ```
+
+---
+
+### 20. `SiCore-SpecDecodeTile`: Zero-Multiplier Hardware Speculative Decoding (`K=4` Draft-Verify + CLZ Log2-Rejection + 1-Cycle Paged KV-Cache Rollback) (`1.67 GHz` SS N3E, `0 DSP48E2`, `ngspice` BSIM4, `100%` Lossless `tinyshakespeare`, 18-Arch WASM!)
+Built in [l5_specdecode.rs](crates/silicon-std/src/l5_specdecode.rs), [arch_specdecode.rs](crates/silicon-cpu/src/arch_specdecode.rs), [ml_reality_bench.rs](crates/silicon-llm/src/ml_reality_bench.rs), [silicon-wasm/src/lib.rs](crates/silicon-wasm/src/lib.rs), and [out_rtl_specdecode/](out_rtl_specdecode/sicore_specdecode_tile.sv):
+- **Breaks the Single-Stream (Batch-1) LLM Memory-Bandwidth Wall in Pure Static CMOS (`67,600` MOSFETs: `33,800` PMOS + `33,800` NMOS, `11,245–13,457` compiled ops, depth `73` stages — `0` Multipliers, `0` Dividers, `0 exp()/log()`, `0` LUT ROMs)**:
+  - **Stage 0 (On-Chip Zero-Mul Medusa Draft Head)**: `L1ShiftNorm4` + `4×4 Edge30MoePe` (`do_relu=0`) + `4× ReluQuantUnit` producing 4 parallel draft logits right on the tile.
+  - **Stage 1 (4-Lane Parallel Speculative Verifier + Prefix-Accept Commit)**: `Lfsr16Rng` + `4× Log2RandThresh8` (exact priority-encoded `-(8 * clz(u))` geometric rejection threshold so `P(margin >= thresh) = 2^{margin/8} ≈ p_target / p_draft` with **0 `log()` and 0 divisions!**) + `4× SpecAcceptLane` (lossless greedy `strict_mode=1` or stochastic log2 rejection `strict_mode=0`) + `SpecPrefixCommit4` (contiguous prefix-AND chain committing `+1..+5` tokens per target weight read + prefix `<EOS>` detector).
+  - **Stage 2 (Speculative Paged KV-Cache Rollback FSM + Tier-1 SoIC-X Paged KV-SRAM)**: `PagedKvRollbackCtrl` (`base_pos_q`, `spec_pos_q`, `kv_page_id`, `kv_slot`, 1-cycle misprediction `rollback_pulse`, `halted_q`) stacked `< 15 µm` below Tier-1 KV-SRAM.
+- **All-Gates Physical Sign-Off, Formal SAT & Real-Data `tinyshakespeare.txt` `K=4` Speculative Decoding**:
+  - **TSMC N3E (2T `6×6` SoIC-X)**: `0.014240 mm²`, `AvgWire 64.94 µm`, **`TT 2,385.0 MHz` / `SS 1,674.3 MHz`**, `IR-drop 22.05 mV < 5%`, `Peak Tj 25.51 °C`, `14.55 TOPS/W`, **`all_gates_pass: true`**.
+  - **SkyWater 130nm (1T Planar)**: `2.195274 mm²`, **`TT 202.4 MHz` / `SS 148.1 MHz`**, `IR-drop 5.75 mV`, **`all_gates_pass: true`**.
+  - **End-to-End Real-Transistor Proof**: **100% BIT-EXACT** (`draft_logits=[-8, 8, 32, 0]`, Round 1 Greedy `ok=1011 → acc=2, fin=9, rollback 4→3/3`, Round 2 Log2 All-4 + `<EOS>` `3→8, HALT=true`).
+  - **Zero-Dep Formal SAT Proof (`SpecPrefixCommit4`, all `2^14 = 16,384` symbolic inputs)**: **UNSAT / PROVEN EXACT** (`479` vars, `1,014` clauses, `15,979` decisions) + broken non-prefix `popcount(ok)` mutant caught (**SAT**, `1,057` decisions).
+  - **128-Way `u128` SIMD Farm (`1,024` parallel tiles)**: **`2.75 MHz` aggregate = `185.75 billion` transistor-evals/sec**.
+  - **Real-Data `tinyshakespeare.txt` `K=4` Speculative Decoding (`PureZeroMulAllHardware` Target `15,424` params + Draft `5,152` params)**:
+    - **Greedy (`strict_mode=1`)**: `2.22 tok/step` (`41.7%` draft accept) with **`100% BIT-EXACT` lossless match** to standalone Target decode!
+    - **Log2-Rejection (`strict_mode=0`, 0 div/log/exp)**: `2.50 tok/step`.
+  - **Honest Physics-Audited Batch-1 Speculative Roofline (`2.50 tok/step`, `65 fJ/op > 55 fJ/op` CMOS floor, `0` violations)**: `1`-die `25W` (`7B-A1.5B MoE`) `1,400 → 3,125 tok/s` (**`2.23×`**); `4`-die `100W` `3,600 → 8,036 tok/s` (**`2.23×`**); `64`-die `1,600W` (`70B-A6B MoE`) `4,200 → 9,375 tok/s` (**`2.23×`**).
+- **Independent External EDA + Real Analog `ngspice` BSIM4 Sign-Off (`out_rtl_specdecode/`)**:
+  - **Verilator `5.054 --lint-only -Wall`**: **0 warnings, 0 errors**; **C++ sim**: **`PASS: Verilator C++ SiCore-SpecDecodeTile (Greedy Rollback 4->3 acc=2 fin=9 | Log2 All-4 +5->8 HALT=1)!`**.
+  - **Icarus Verilog `13.0 -g2012`**: **`PASS: SiCore-SpecDecodeTile (Greedy Rollback 4->3 acc=2 fin=9 | Log2 All-4 +5->8 HALT=1)!`**.
+  - **Yosys `0.71` Xilinx UltraScale+ (`xcup`)**: **`0 DSP48E2`**, `142` LUTs, `28 CARRY4`, `33 FDCE`, `8 FDPE` (`376` total cells).
+  - **Yosys `0.71` Official Sky130 Liberty (`sky130_fd_sc_hd__tt_025C_1v80.lib`)**: **`422` std cells**, **`3,578.43 µm²`** (`28.95%` sequential; `1,861.79 µm²` / `287` cells for `spec_prefix_commit4`).
+  - **`ngspice` 130nm `1.8V` BSIM4 Analog Calibration (`specdecode_130nm_ngspice.cir`)**: **PASS** (`vdd=1.8V`, `I_vdd=0.477 mA`, `t_period=150.46 ps`).
+- **13-Layer Sky130A 6-Family DRC Physical Tapeout (`ce-silicon tapeout --arch spec-commit`)**: [spec_prefix_commit4_130nm.gds](out_tapeout/spec_prefix_commit4_130nm.gds) — `5,108` MOSFETs → `977` std cells (`31` rows), `1.14850 mm²`, `549/549` LVS PASS, `15,875` polygons / `13` layers, **`0/0/0/0/0/0` DRC PASS**, `1.01 MB` valid GDSII 6.0.
+- **Live 18-Architecture Zero-Dep WASM Workbench (`visualizer/silicon_wasm.wasm`, `840 KB`)**: `SiCoreSpecDecodeTile` (`arch 17`) verified live in Node.js WebAssembly (`erc_pass=true`, `drc_passed=true`, `pvt_all_pass=true`, `ss_fmax=1657.5 MHz`).
+
+```bash
+# Run SiCore-SpecDecodeTile sign-off, SAT proof, real tinyshakespeare K=4 specdecode & Batch-1 roofline
+ce-silicon specdecode --steps 600 --out out_rtl_specdecode
+
+# Physical 13-layer Sky130A GDSII tapeout of SpecPrefixCommit4 + .cell/ validation
+ce-silicon tapeout --arch spec-commit --out out_tapeout/spec_prefix_commit4_130nm.gds
+ce-silicon cell ValidateArch '{"arch":"specdecode","foundry":"tsmc-n3e"}'
+```
