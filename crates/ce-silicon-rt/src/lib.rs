@@ -332,6 +332,49 @@ pub const fn sat_res_add8_hw(a: i8, b: i8) -> i8 {
     a.saturating_add(b)
 }
 
+/// Hardware `L1ShiftNorm4` (`ZNORM.L1SHFT`, `custom-2 0x5B, f3=7`):
+/// Zero-multiplier, zero-divider, zero-sqrt Pre-Normalizer bit-exact with static CMOS `L1ShiftNorm4`!
+/// Returns `(l1_sum, [y0, y1, y2, y3])`.
+#[inline(always)]
+pub const fn l1_shift_norm4_hw(x: [i8; 4]) -> (u16, [i8; 4]) {
+    let mut l1: u16 = 0;
+    let mut i = 0;
+    while i < 4 {
+        let xi = x[i] as i16;
+        l1 += if xi < 0 { (-xi) as u16 } else { xi as u16 };
+        i += 1;
+    }
+    if l1 == 0 {
+        return (0, [0, 0, 0, 0]);
+    }
+    let mut msb: u32 = 0;
+    let mut bit: u32 = 0;
+    while bit < 10 {
+        if ((l1 >> bit) & 1) != 0 {
+            msb = bit;
+        }
+        bit += 1;
+    }
+    let half_bit = msb >= 1 && (((l1 >> (msb - 1)) & 1) != 0);
+    let mut y = [0i8; 4];
+    let mut j = 0;
+    while j < 4 {
+        let x16 = (x[j] as i32) << 7;
+        let base = x16 >> msb;
+        let qtr = if half_bit { x16 >> (msb + 2) } else { 0 };
+        let refv = base - qtr;
+        y[j] = if refv > 127 {
+            127
+        } else if refv < -128 {
+            -128
+        } else {
+            refv as i8
+        };
+        j += 1;
+    }
+    (l1, y)
+}
+
 /// Hardware `CausalMax4 + AttnExp2ShiftMul + Pow2RecipNorm18 + SatResAdd8`
 /// (`ZATTN.EXP2` + `ZNORM.RECIP`, `custom-2 0x5B, f3=2..3`).
 /// Returns `(p_sum_q, attn_norm[4], h_attn[4])` bit-exact with `SiCore-RoPEQKTile` & `SiCore-TransformerTile`!

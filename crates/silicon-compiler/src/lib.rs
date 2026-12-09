@@ -44,6 +44,7 @@ pub const ZLLM_F3_NORM_RECIP: u32 = 3;  // Zero-divider Pow2RecipNorm18 + SatRes
 pub const ZLLM_F3_MOE_ROUTE: u32 = 4;   // On-chip Top-2/4 Sparse MoE expert bank router (Edge30MoeRouter)
 pub const ZLLM_F3_MOE_W2A8: u32 = 5;    // Zero-multiplier W2A8 {-1,0,+1,+2} / 1.58b systolic FFN + ReLUQ + Res
 pub const ZLLM_F3_KV_ACCESS: u32 = 6;   // Tier-1 SoIC-X stacked SRAM KV-cache read/write (< 15 um TSV!)
+pub const ZLLM_F3_L1_NORM: u32 = 7;     // Zero-mul/div/sqrt L1ShiftNorm4 Pre-Norm (replaces FP32 RMSNorm!)
 
 /// Target silicon architecture supported by `ce-silc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +57,7 @@ pub enum TargetArch {
     SiCoreAttnCore,
     SiCoreTransformerTile,
     SiCoreRoPEQKTile,
+    SiCoreZeroMulNormBlock,
 }
 
 /// Encode an R-type RISC-V instruction (used for `RV32I` ALU + `custom-0` Tensor ops!).
@@ -137,6 +139,8 @@ pub enum TensorOp {
         total_experts: usize,
         residual_skip: bool,
     },
+    /// Zero-Multiplier / Zero-Divider / Zero-Sqrt Hardware Pre-Norm (`L1ShiftNorm4`, replaces RMSNorm!).
+    L1ShiftPreNorm { d_model: usize },
 }
 
 /// Compiled `SiCore-AI32` artifact: real 32-bit `RV32I + custom-0` machine code + cycle breakdown!
@@ -448,6 +452,23 @@ impl SiliconCompiler {
                         *residual_skip as u8
                     ));
                 }
+                TensorOp::L1ShiftPreNorm { d_model } => {
+                    let chunks = d_model.div_ceil(ts) as u64;
+                    tensor_cycles += chunks + 1;
+                    scalar_cycles += 1;
+                    sram_bytes += (*d_model * 2) as u64;
+                    code.push(enc_r(
+                        OPCODE_CUSTOM2_ZEROMUL_LLM,
+                        15,
+                        ZLLM_F3_L1_NORM,
+                        2,
+                        0,
+                        (*d_model as u32) & 0x7F,
+                    ));
+                    asm.push(format!(
+                        "ZNORM.L1SHFT x15,x2,x0  # 0-mul/0-div/0-sqrt L1ShiftNorm(d={d_model}, {chunks} chunks)"
+                    ));
+                }
             }
         }
 
@@ -620,6 +641,9 @@ impl SiliconCompiler {
                         "    // Op {idx}: SparseMoeW2A8Ffn {name} (d={d_model}, ff={d_ff}, top-{active_experts}/{total_experts}, skip={residual_skip})"
                     );
                 }
+                TensorOp::L1ShiftPreNorm { d_model } => {
+                    let _ = writeln!(s, "    // Op {idx}: L1ShiftPreNorm(d={d_model}, 0-mul/0-div/0-sqrt)");
+                }
             }
         }
         let _ = writeln!(s, "    let n = out.len().min(a.len()).min(w.len());");
@@ -702,6 +726,7 @@ mod tests {
     fn test_compile_custom2_zeromul_transformer_layer() {
         let comp = SiliconCompiler::default();
         let ops = [
+            TensorOp::L1ShiftPreNorm { d_model: 256 },
             TensorOp::RopeQkFlashAttn {
                 name: "self_attn_0mul".into(),
                 seq_len: 32,
@@ -723,7 +748,8 @@ mod tests {
             .iter()
             .filter(|&&w| (w & 0x7F) == OPCODE_CUSTOM2_ZEROMUL_LLM)
             .count();
-        assert_eq!(custom2_cnt, 7, "Expected all 7 custom-2 zero-mul LLM instructions");
+        assert_eq!(custom2_cnt, 8, "Expected all 8 custom-2 zero-mul LLM instructions (funct3 0..=7)");
+        assert!(k.disassembly.iter().any(|l| l.starts_with("ZNORM.L1SHFT")));
         assert!(k.disassembly.iter().any(|l| l.starts_with("ZROPE.CORDIC")));
         assert!(k.disassembly.iter().any(|l| l.starts_with("ZQK.CSD4X8")));
         assert!(k.disassembly.iter().any(|l| l.starts_with("ZATTN.EXP2")));

@@ -8,7 +8,7 @@
   "ops": {
     "ValidateArch": {
       "argv": ["target/release/silicon-cli", "cell", "ValidateArch"],
-      "description": "Build a real NMOS/PMOS transistor architecture (edge30, rope-qk, transformer, attn-core, hyper-cim, sicore-ai32, sparse-router, master16-train, sicore-resilient, sicore64, ai-int8-tpu) and run ERC, CCC compile, 3-corner PVT + IR-drop, 3D thermal, Foundry DRC, SAT formal proof, and Strict Reality Validator physics checks."
+      "description": "Build a real NMOS/PMOS transistor architecture (edge30, zeromul-norm, rope-qk, transformer, attn-core, hyper-cim, sicore-ai32, sparse-router, master16-train, sicore-resilient, sicore64, ai-int8-tpu) and run ERC, CCC compile, 3-corner PVT + IR-drop, 3D thermal, Foundry DRC, SAT formal proof, and Strict Reality Validator physics checks."
     },
     "CompareShotout": {
       "argv": ["target/release/silicon-cli", "cell", "CompareShotout"],
@@ -16,11 +16,11 @@
     },
     "ExportRtl": {
       "argv": ["target/release/silicon-cli", "cell", "ExportRtl"],
-      "description": "Export clean, synthesizable IEEE-1800 SystemVerilog (.sv) modules and self-checking testbenches (edge30, rope-qk, transformer, attn-core, hyper-cim, sicore-ai32, sparse-router, sparse-pod-tile, master16-train, gfx3d, simgrid, brain-v2) ready for Verilator -Wall, Icarus Verilog, and Yosys Sky130/Xilinx synthesis."
+      "description": "Export clean, synthesizable IEEE-1800 SystemVerilog (.sv) modules and self-checking testbenches (edge30, zeromul-norm, rope-qk, transformer, attn-core, hyper-cim, sicore-ai32, sparse-router, sparse-pod-tile, master16-train, gfx3d, simgrid, brain-v2) ready for Verilator -Wall, Icarus Verilog, and Yosys Sky130/Xilinx synthesis."
     },
     "TapeoutGds": {
       "argv": ["target/release/silicon-cli", "cell", "TapeoutGds"],
-      "description": "Run from-scratch 130nm standard-cell P&R, 13-layer Sky130A FEOL+BEOL GDSII 6.0 export, 6-family geometric DRC (width, spacing, shorts, cross-layer enclosures, min-area, 5nm manufacturing grid), and geometric LVS on rope-qk, norm-res, attn-exp, edge30-pe, master16-pe, pk-router, or w4a8-pe."
+      "description": "Run from-scratch 130nm standard-cell P&R, 13-layer Sky130A FEOL+BEOL GDSII 6.0 export, 6-family geometric DRC (width, spacing, shorts, cross-layer enclosures, min-area, 5nm manufacturing grid), and geometric LVS on l1-norm, rope-qk, norm-res, attn-exp, edge30-pe, master16-pe, pk-router, or w4a8-pe."
     }
   }
 }

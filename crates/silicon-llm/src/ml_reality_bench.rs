@@ -26,6 +26,7 @@ pub enum HardwareTrainMode {
     Edge30W2A8SparseMoe,
     TransformerTileZeroMulAttn,
     RopeQkZeroMulFullAttn,
+    PureZeroMulAllHardware,
     Master16Q14Ste,
     HyperTrain4BitMaster,
     Omega1BitAct2BitMaster,
@@ -42,6 +43,7 @@ impl HardwareTrainMode {
             HardwareTrainMode::Edge30W2A8SparseMoe => "SiCore-Edge30 (W2A8 {-1,0,+1,+2} Top-2/4 MoE)",
             HardwareTrainMode::TransformerTileZeroMulAttn => "SiCore-TransformerTile (0-Mul Exp2Attn+W2A8)",
             HardwareTrainMode::RopeQkZeroMulFullAttn => "SiCore-RoPEQK (0-Mul CORDIC RoPE+CSD QK+Exp2)",
+            HardwareTrainMode::PureZeroMulAllHardware => "SiCore-ZeroMulFull (0-Mul Norm+RoPE+QK+Attn+MoE)",
             HardwareTrainMode::Master16Q14Ste => "SiCore-Master16Train (1.58b + Q1.14 On-Chip)",
             HardwareTrainMode::HyperTrain4BitMaster => "SiCore-HyperTrain3D (1.58b + 4b Master)",
             HardwareTrainMode::Omega1BitAct2BitMaster => "SiCore-Omega3D (1b XNOR + 1b Act + 2b Master)",
@@ -200,7 +202,8 @@ impl LinearLayer {
             }
             HardwareTrainMode::Edge30W2A8SparseMoe
             | HardwareTrainMode::TransformerTileZeroMulAttn
-            | HardwareTrainMode::RopeQkZeroMulFullAttn => {
+            | HardwareTrainMode::RopeQkZeroMulFullAttn
+            | HardwareTrainMode::PureZeroMulAllHardware => {
                 quant_edge30_w2a8(&self.w)
             }
             HardwareTrainMode::Master16Q14Ste => {
@@ -257,6 +260,7 @@ impl LinearLayer {
             | HardwareTrainMode::Edge30W2A8SparseMoe
             | HardwareTrainMode::TransformerTileZeroMulAttn
             | HardwareTrainMode::RopeQkZeroMulFullAttn
+            | HardwareTrainMode::PureZeroMulAllHardware
             | HardwareTrainMode::Master16Q14Ste
             | HardwareTrainMode::HyperTrain4BitMaster => quant_act_int8(x),
             HardwareTrainMode::Omega1BitAct2BitMaster => quant_act_1bit_xnor(x),
@@ -422,6 +426,51 @@ fn rmsnorm_backward(y: &[f32], inv_rms: &[f32], dy: &[f32], seq: usize, d: usize
     dx
 }
 
+/// Exact `SiCore-ZeroMulNormBlock` hardware `L1ShiftNorm` forward (0 multipliers, 0 sqrt, 0 dividers!):
+/// Computes `mean_abs = mean(|x_i|)` and applies the EXACT CMOS priority-encoder shift + `0.75x`
+/// half-bit reciprocal `(half_bit ? 0.75 : 1.0) / 2^floor(log2(mean_abs))`!
+fn l1_shift_norm_forward(x: &[f32], seq: usize, d: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut y = vec![0.0f32; seq * d];
+    let mut inv_s = vec![0.0f32; seq];
+    for t in 0..seq {
+        let xr = &x[t * d..(t + 1) * d];
+        let mean_abs = (xr.iter().map(|&v| v.abs()).sum::<f32>() / (d as f32)).max(1e-5);
+        let e = mean_abs.log2().floor() as i32;
+        let pow2 = 2.0f32.powi(e);
+        let half_bit = (mean_abs / pow2) >= 1.5;
+        let hw_inv = (if half_bit { 0.75f32 } else { 1.0f32 }) / pow2;
+        inv_s[t] = hw_inv;
+        let yr = &mut y[t * d..(t + 1) * d];
+        for i in 0..d {
+            yr[i] = xr[i] * hw_inv;
+        }
+    }
+    (y, inv_s)
+}
+
+/// Exact STE backward for `L1ShiftNorm`: `dx_i = inv_s * (dy_i - sign(y_i) * mean_j(dy_j * y_j))`.
+fn l1_shift_norm_backward(y: &[f32], inv_s: &[f32], dy: &[f32], seq: usize, d: usize) -> Vec<f32> {
+    let mut dx = vec![0.0f32; seq * d];
+    for t in 0..seq {
+        let yr = &y[t * d..(t + 1) * d];
+        let dyr = &dy[t * d..(t + 1) * d];
+        let dxr = &mut dx[t * d..(t + 1) * d];
+        let dot_mean: f32 = yr.iter().zip(dyr.iter()).map(|(&a, &b)| a * b).sum::<f32>() / (d as f32);
+        let ir = inv_s[t];
+        for i in 0..d {
+            let sgn = if yr[i] > 0.0 {
+                1.0f32
+            } else if yr[i] < 0.0 {
+                -1.0f32
+            } else {
+                0.0f32
+            };
+            dxr[i] = ir * (dyr[i] - sgn * dot_mean);
+        }
+    }
+    dx
+}
+
 /// Real Causal Transformer Language Model (`d_model=48, d_ff=128, ctx=32`, Pre-RMSNorm) for fast,
 /// honest, reproducible real-text convergence benchmarking across hardware precisions!
 struct RealCausalLm {
@@ -471,6 +520,7 @@ impl RealCausalLm {
                 | HardwareTrainMode::Edge30W2A8SparseMoe
                 | HardwareTrainMode::TransformerTileZeroMulAttn
                 | HardwareTrainMode::RopeQkZeroMulFullAttn
+                | HardwareTrainMode::PureZeroMulAllHardware
         ) {
             for v in &mut wo.w { *v *= 0.25; }
             for v in &mut ff2.w { *v *= 0.25; }
@@ -533,8 +583,17 @@ impl RealCausalLm {
             }
         }
 
-        // 2. Pre-RMSNorm + 4-Head Causal Self-Attention (Q, K, V, O using exact chip arithmetic `mode`!)
-        let (h0_n, ir0) = rmsnorm_forward(&h0, seq, d);
+        // 2. Pre-Norm (RMSNorm OR Zero-Mul L1ShiftNorm) + 4-Head Causal Self-Attention!
+        let use_l1_norm = mode == HardwareTrainMode::PureZeroMulAllHardware;
+        let use_rope_qk = matches!(
+            mode,
+            HardwareTrainMode::RopeQkZeroMulFullAttn | HardwareTrainMode::PureZeroMulAllHardware
+        );
+        let (h0_n, ir0) = if use_l1_norm {
+            l1_shift_norm_forward(&h0, seq, d)
+        } else {
+            rmsnorm_forward(&h0, seq, d)
+        };
         let (q, qx, qw) = self.wq.forward(&h0_n, seq, mode);
         let (k, kx, kw) = self.wk.forward(&h0_n, seq, mode);
         let (v, vx, vw) = self.wv.forward(&h0_n, seq, mode);
@@ -543,12 +602,12 @@ impl RealCausalLm {
         let hd = d / n_heads;
         let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
 
-        // For `RopeQkZeroMulFullAttn`, apply EXACT real-transistor `RopeCordicPair8` (3-stage
-        // shift-add CORDIC RoPE) + 4-bit CSD `Q` × INT8 `K` quantization directly to `(q, k)`!
+        // For `RopeQkZeroMulFullAttn` & `PureZeroMulAllHardware`, apply EXACT real-transistor
+        // `RopeCordicPair8` (3-stage shift-add CORDIC RoPE) + 4-bit CSD `Q` × INT8 `K`!
         let mut q_eff = q;
         let mut k_eff = k;
         let mut rope_angles: Vec<f32> = Vec::new();
-        if mode == HardwareTrainMode::RopeQkZeroMulFullAttn {
+        if use_rope_qk {
             let pairs = hd / 2;
             rope_angles = vec![0.0f32; seq * pairs];
             let mut rope_codes = vec![0u8; seq * pairs];
@@ -610,6 +669,7 @@ impl RealCausalLm {
                 }
                 if mode == HardwareTrainMode::TransformerTileZeroMulAttn
                     || mode == HardwareTrainMode::RopeQkZeroMulFullAttn
+                    || mode == HardwareTrainMode::PureZeroMulAllHardware
                 {
                     // EXACT `SiCore-TransformerTile` real-transistor CMOS Attention formula (100% bit-exact parity!):
                     //   1) `CausalMax4`: quantize `max_s - score` onto hardware 4-LSB/octave grid (`* 4 / ln(2)`)
@@ -664,8 +724,12 @@ impl RealCausalLm {
             h1[i] = h0[i] + o_proj[i];
         }
 
-        // 3. Pre-RMSNorm + FFN (ReLU or UltraSparse Top-K Micro-Expert Routing + Residual!)
-        let (h1_n, ir1) = rmsnorm_forward(&h1, seq, d);
+        // 3. Pre-Norm + FFN (ReLU or UltraSparse Top-K Micro-Expert Routing + Residual!)
+        let (h1_n, ir1) = if use_l1_norm {
+            l1_shift_norm_forward(&h1, seq, d)
+        } else {
+            rmsnorm_forward(&h1, seq, d)
+        };
         let (ff_pre, f1x, f1w) = self.ff1.forward(&h1_n, seq, mode);
         let mut ff_act = vec![0.0f32; ff_pre.len()];
         let mut ff_mask = vec![false; ff_pre.len()];
@@ -687,6 +751,7 @@ impl RealCausalLm {
         } else if mode == HardwareTrainMode::Edge30W2A8SparseMoe
             || mode == HardwareTrainMode::TransformerTileZeroMulAttn
             || mode == HardwareTrainMode::RopeQkZeroMulFullAttn
+            || mode == HardwareTrainMode::PureZeroMulAllHardware
         {
             // Exact SiCore-Edge30 on-chip Top-2 of 4 expert-bank router gating (50% sparse FFN!)
             let bank_w = (d_ff / 4).max(1);
@@ -727,8 +792,12 @@ impl RealCausalLm {
             h2[i] = h1[i] + ff_out[i];
         }
 
-        // 4. Final RMSNorm + LM Head + Cross-Entropy Loss
-        let (h2_n, ir2) = rmsnorm_forward(&h2, seq, d);
+        // 4. Final Pre-LM Norm + LM Head + Cross-Entropy Loss
+        let (h2_n, ir2) = if use_l1_norm {
+            l1_shift_norm_forward(&h2, seq, d)
+        } else {
+            rmsnorm_forward(&h2, seq, d)
+        };
         let (logits, lmx, lmw) = self.lm_head.forward(&h2_n, seq, HardwareTrainMode::Fp32Reference);
         let mut total_loss = 0.0f64;
         let mut dlogits = vec![0.0f32; seq * self.vocab];
@@ -763,9 +832,13 @@ impl RealCausalLm {
             return (mean_loss, logits);
         }
 
-        // Backward pass (exact Pre-RMSNorm + STE through quantized linear layers!)
+        // Backward pass (exact Pre-Norm + STE through quantized linear layers!)
         let dh2_n = self.lm_head.backward(&lmx, &lmw, &dlogits, seq);
-        let dh2 = rmsnorm_backward(&h2_n, &ir2, &dh2_n, seq, d);
+        let dh2 = if use_l1_norm {
+            l1_shift_norm_backward(&h2_n, &ir2, &dh2_n, seq, d)
+        } else {
+            rmsnorm_backward(&h2_n, &ir2, &dh2_n, seq, d)
+        };
         let dff_act = self.ff2.backward(&f2x, &f2w, &dh2, seq);
         let dff_pre: Vec<f32> = dff_act
             .iter()
@@ -773,7 +846,11 @@ impl RealCausalLm {
             .map(|(&g, &active)| if active { g } else { 0.0 })
             .collect();
         let dh1_n = self.ff1.backward(&f1x, &f1w, &dff_pre, seq);
-        let dh1_ff = rmsnorm_backward(&h1_n, &ir1, &dh1_n, seq, d);
+        let dh1_ff = if use_l1_norm {
+            l1_shift_norm_backward(&h1_n, &ir1, &dh1_n, seq, d)
+        } else {
+            rmsnorm_backward(&h1_n, &ir1, &dh1_n, seq, d)
+        };
         let mut dh1 = vec![0.0f32; seq * d];
         for i in 0..dh1.len() {
             dh1[i] = dh2[i] + dh1_ff[i];
@@ -809,8 +886,8 @@ impl RealCausalLm {
             }
         }
 
-        // Exact inverse RoPE rotation `R(-angle)` on `(dq, dk)` for `RopeQkZeroMulFullAttn`!
-        if mode == HardwareTrainMode::RopeQkZeroMulFullAttn {
+        // Exact inverse RoPE rotation `R(-angle)` on `(dq, dk)` for `RopeQkZeroMulFullAttn` & `PureZeroMulAllHardware`!
+        if use_rope_qk {
             let pairs = hd / 2;
             for h in 0..n_heads {
                 let h_off = h * hd;
@@ -840,7 +917,11 @@ impl RealCausalLm {
         for i in 0..dh0_n.len() {
             dh0_n[i] = dh0_q[i] + dh0_k[i] + dh0_v[i];
         }
-        let dh0_attn = rmsnorm_backward(&h0_n, &ir0, &dh0_n, seq, d);
+        let dh0_attn = if use_l1_norm {
+            l1_shift_norm_backward(&h0_n, &ir0, &dh0_n, seq, d)
+        } else {
+            rmsnorm_backward(&h0_n, &ir0, &dh0_n, seq, d)
+        };
         for t in 0..seq {
             let tid = tokens[t];
             for i in 0..d {
@@ -1028,6 +1109,7 @@ pub fn run_ml_reality_benchmark(dataset_path: &str, steps: usize) -> Result<Vec<
         HardwareTrainMode::Edge30W2A8SparseMoe,
         HardwareTrainMode::TransformerTileZeroMulAttn,
         HardwareTrainMode::RopeQkZeroMulFullAttn,
+        HardwareTrainMode::PureZeroMulAllHardware,
         HardwareTrainMode::Master16Q14Ste,
         HardwareTrainMode::HyperTrain4BitMaster,
         HardwareTrainMode::Omega1BitAct2BitMaster,

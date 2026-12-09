@@ -11,11 +11,11 @@ use silicon_cpu::{
     emit_attn_core_sv_package, emit_brain3d_sv_package, emit_edge30_sv_package,
     emit_gfx3d_sv_package, emit_hyper_cim_sv_package, emit_master16_train_sv_package,
     emit_rope_qk_sv_package, emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package,
-    emit_sparse_router_sv_package, emit_transformer_tile_sv_package,
-    prove_edge30_dual_mode_mul_formal, prove_qk_csd_mul4x8_formal, run_edge30_kenya30_shootout,
-    AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore, SiCoreEdge30, SiCoreHyperCim,
-    SiCoreMaster16Train, SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSparseRouter,
-    SiCoreTransformerTile,
+    emit_sparse_router_sv_package, emit_transformer_tile_sv_package, emit_zeromul_norm_sv_package,
+    prove_abs9_from_i8_formal, prove_edge30_dual_mode_mul_formal, prove_qk_csd_mul4x8_formal,
+    run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore,
+    SiCoreEdge30, SiCoreHyperCim, SiCoreMaster16Train, SiCoreResilientAi, SiCoreRoPEQKTile,
+    SiCoreSparseRouter, SiCoreTransformerTile, SiCoreZeroMulNormBlock,
 };
 use silicon_llm::{run_ml_reality_benchmark, HardwareTrainMode};
 use silicon_std::prelude::*;
@@ -307,6 +307,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 48.0, ArithmeticClass::Int4W4A8, false)
         }
+        "zeromul-norm" | "l1-norm" | "norm-block" => {
+            let c = SiCoreZeroMulNormBlock::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 40.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -394,6 +399,13 @@ fn cell_validate_arch(payload: &str) {
         )
     } else if matches!(arch.to_ascii_lowercase().as_str(), "rope-qk" | "sicore-rope-qk" | "rope") {
         let fp = prove_qk_csd_mul4x8_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
+        )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "zeromul-norm" | "l1-norm" | "norm-block") {
+        let fp = prove_abs9_from_i8_formal();
         (
             fp.equiv_passed && fp.fault_caught,
             fp.equiv_clauses,
@@ -520,6 +532,7 @@ fn cell_export_rtl(payload: &str) {
         "attn-core" | "sicore-attn" | "attn" => emit_attn_core_sv_package(),
         "transformer" | "transformer-tile" | "tx-tile" => emit_transformer_tile_sv_package(),
         "rope-qk" | "sicore-rope-qk" | "rope" => emit_rope_qk_sv_package(),
+        "zeromul-norm" | "l1-norm" | "norm-block" => emit_zeromul_norm_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -583,6 +596,20 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "l1-norm" | "zeromul-norm" => {
+            let mut b = CircuitBuilder::new("L1_SHIFT_NORM4_130NM");
+            let x0 = b.input_bus::<8>("x0");
+            let x1 = b.input_bus::<8>("x1");
+            let x2 = b.input_bus::<8>("x2");
+            let x3 = b.input_bus::<8>("x3");
+            let u = L1ShiftNorm4::wire(&mut b, x0, x1, x2, x3);
+            b.output_bus("l1_sum", u.l1_sum);
+            b.output_bus("y0", u.y0);
+            b.output_bus("y1", u.y1);
+            b.output_bus("y2", u.y2);
+            b.output_bus("y3", u.y3);
+            b.build()
+        }
         "rope-qk" | "rope-csd" => {
             let mut b = CircuitBuilder::new("ROPE_CORDIC_QK_CSD_130NM");
             let x_in = b.input_bus::<8>("x_in");
