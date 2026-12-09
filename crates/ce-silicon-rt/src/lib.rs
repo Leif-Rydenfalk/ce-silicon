@@ -88,3 +88,159 @@ pub fn read_mcycle() -> u32 {
         0
     }
 }
+
+/// Pack 5 signed ternary weights (`trits[0..5] in {-1, 0, +1}`) into ONE single byte (`3^5 = 243 <= 255`)
+/// for `SiCore-HyperCIM` / `SiCore-SparsePod` (`1.60` bits/weight = `5x` smaller than INT8, `10x` smaller than FP16!).
+#[inline(always)]
+pub const fn pack_trits5(trits: [i8; 5]) -> u8 {
+    let mut acc: u16 = 0;
+    let mut mul: u16 = 1;
+    let mut i = 0;
+    while i < 5 {
+        let digit: u16 = if trits[i] > 0 {
+            2
+        } else if trits[i] < 0 {
+            0
+        } else {
+            1
+        };
+        acc += digit * mul;
+        mul *= 3;
+        i += 1;
+    }
+    acc as u8
+}
+
+/// Unpack 5 signed ternary weights (`{-1, 0, +1}`) from one packed byte (exact inverse of `pack_trits5`).
+#[inline(always)]
+pub const fn unpack_trits5(mut byte: u8) -> [i8; 5] {
+    let mut out = [0i8; 5];
+    let mut i = 0;
+    while i < 5 {
+        let d = (byte % 3) as i8;
+        out[i] = d - 1;
+        byte /= 3;
+        i += 1;
+    }
+    out
+}
+
+/// Hardware `Master16SteQuantizer` bit-exact software mirror:
+/// `m >= +4096 -> +1`, `m < -4096 -> -1`, `-4096 <= m <= +4095 -> 0`.
+#[inline(always)]
+pub const fn master16_q14_to_trit(m: i16) -> i8 {
+    if m >= 4096 {
+        1
+    } else if m < -4096 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Hardware `SatAddI16I8` bit-exact software mirror (`master.saturating_add(delta as i16)`).
+#[inline(always)]
+pub const fn master16_sat_update(master: i16, grad_delta: i8) -> i16 {
+    master.saturating_add(grad_delta as i16)
+}
+
+/// Execute one `4×4` bi-directional `SiCore-Master16Train` tile (`custom-1` `0x2B` ISA) on `riscv32`,
+/// or bit-exact zero-multiplier 1.58b STE reference on host!
+/// When `update_en == true`, also updates each in-cell 16-bit `Q1.14` master weight by `grad_delta`.
+#[inline(always)]
+pub fn matmul_tile_4x4_master16_train(
+    vec_in: &[i8; 4],
+    masters: &mut [[i16; 4]; 4],
+    grad_deltas: &[[i8; 4]; 4],
+    bwd_mode: bool,
+    update_en: bool,
+    out: &mut [i16; 4],
+) {
+    #[cfg(target_arch = "riscv32")]
+    unsafe {
+        let m_ptr = masters.as_mut_ptr();
+        let v_ptr = vec_in.as_ptr();
+        let g_ptr = grad_deltas.as_ptr();
+        let o_ptr = out.as_mut_ptr();
+        if !bwd_mode {
+            core::arch::asm!(
+                ".insn r 0x2B, 2, 0, x7, {m}, {v}",  // TCIM.MAC (forward)
+                ".insn r 0x0B, 4, 0, x0, {o}, x7",   // TSTORE
+                m = in(reg) m_ptr,
+                v = in(reg) v_ptr,
+                o = in(reg) o_ptr,
+                out("x7") _,
+                options(nostack)
+            );
+        } else {
+            core::arch::asm!(
+                ".insn r 0x2B, 3, 0, x7, {m}, {v}",  // TM16.BWD (backward W^T * dy)
+                ".insn r 0x0B, 4, 0, x0, {o}, x7",   // TSTORE
+                m = in(reg) m_ptr,
+                v = in(reg) v_ptr,
+                o = in(reg) o_ptr,
+                out("x7") _,
+                options(nostack)
+            );
+        }
+        if update_en {
+            core::arch::asm!(
+                ".insn r 0x2B, 4, 0, x0, {m}, {g}",  // TM16.UPD (in-cell Q1.14 saturating update)
+                m = in(reg) m_ptr,
+                g = in(reg) g_ptr,
+                options(nostack)
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        let _ = bwd_mode;
+        let mut c = 0;
+        while c < 4 {
+            let mut sum: i32 = 0;
+            let mut r = 0;
+            while r < 4 {
+                let w_trit = master16_q14_to_trit(masters[r][c]) as i32;
+                sum += (vec_in[r] as i32) * w_trit;
+                if update_en {
+                    masters[r][c] = master16_sat_update(masters[r][c], grad_deltas[r][c]);
+                }
+                r += 1;
+            }
+            out[c] = sum as i16;
+            c += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trits5_pack_unpack_all_243_exact() {
+        for b in 0u8..243u8 {
+            let t = unpack_trits5(b);
+            for x in t {
+                assert!(x >= -1 && x <= 1);
+            }
+            assert_eq!(pack_trits5(t), b);
+        }
+    }
+
+    #[test]
+    fn master16_train_rt_bit_exact() {
+        let mut masters = [[4090i16; 4], [5000; 4], [5000; 4], [5000; 4]];
+        let deltas = [[10i8; 4], [0; 4], [0; 4], [0; 4]];
+        let act = [10i8; 4];
+        let mut out = [0i16; 4];
+        // Pass 1: Row 0 is 4090 -> trit 0 -> sum = 30; update_en=true bumps Row 0 -> 4100 (trit +1)!
+        matmul_tile_4x4_master16_train(&act, &mut masters, &deltas, false, true, &mut out);
+        assert_eq!(out, [30, 30, 30, 30]);
+        assert_eq!(masters[0][0], 4100);
+        // Pass 2: Row 0 now active (+1) -> sum = 40!
+        matmul_tile_4x4_master16_train(&act, &mut masters, &deltas, false, false, &mut out);
+        assert_eq!(out, [40, 40, 40, 40]);
+    }
+}

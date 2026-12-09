@@ -407,4 +407,547 @@ mod tests {
         assert!(r_ok, "Hardware Product-Key Router mismatch!");
         assert!(c_ok, "4x4 1.58b Ternary CIM micro-expert mismatch!");
     }
+
+    #[test]
+    fn sicore_sparse_pod_tile_2d_pk_top2_cam_and_cim_exact_and_drc_pass() {
+        let tile = SiCoreSparsePodTile::build();
+        let rep = analyze_silicon(&tile.circuit);
+        assert!(rep.erc_passed(), "SiCoreSparsePodTile ERC failed!");
+        let topo = tile.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, 2.0);
+        let drc = topo.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 28.0);
+        assert!(drc.passed, "SiCoreSparsePodTile TSMC N3E DRC failed: {:?}", drc.violations);
+        let (pk_ok, cam_ok, cim_ok) = tile.verify_real_transistors();
+        assert!(pk_ok, "2D Product-Key Top-2 Router mismatch!");
+        assert!(cam_ok, "Hot-Expert CAM hit/miss/slot mismatch!");
+        assert!(cim_ok, "4x4 1.58b Ternary CIM mismatch!");
+    }
+}
+
+/// Complete real-transistor `SiCore-SparsePodTile`:
+/// - **True 2D `4×4` Cartesian Product-Key Top-2 Micro-Expert Router (`ProductKeyRouter2D16`)**
+/// - **Dual 4-Entry Hot-Expert Tag CAMs (`2 × HotExpertCam4`)** steering Hot hits -> On-Die SRAM
+///   and Cold misses -> HBM3e gather in 1 clock cycle!
+/// - **`4×4` Zero-Multiplier 1.58-Bit Ternary CIM Micro-Expert Engine (`16 × CimTernaryPe`)**
+/// - **2-Tier SoIC-X Stacked Hot-Expert SRAM** directly above Tier 0!
+pub struct SiCoreSparsePodTile {
+    pub circuit: Circuit,
+    pub clk: Signal,
+    pub rst_n: Signal,
+    pub load_w: Signal,
+    pub sa: [Bus<8>; 4],
+    pub sb: [Bus<8>; 4],
+    pub cam_tags: [Bus<4>; 4],
+    pub cam_valid: Bus<4>,
+    pub w_in: [[Bus<2>; 4]; 4],
+    pub act_west: [Bus<8>; 4],
+    pub pe_dead: [[Signal; 4]; 4],
+    pub exp1_id: Bus<4>,
+    pub exp2_id: Bus<4>,
+    pub exp1_score: Bus<9>,
+    pub exp2_score: Bus<9>,
+    pub hit1: Signal,
+    pub slot1: Bus<2>,
+    pub hit2: Signal,
+    pub slot2: Bus<2>,
+    pub psum_south: [Bus<16>; 4],
+}
+
+impl SiCoreSparsePodTile {
+    pub fn build() -> Self {
+        let mut b = CircuitBuilder::new("SiCoreSparsePodTile");
+        let clk = b.input("clk");
+        let rst_n = b.input("rst_n");
+        let load_w = b.input("load_w");
+
+        let sa: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("sa_{i}")));
+        let sb: [Bus<8>; 4] = std::array::from_fn(|i| b.input_bus::<8>(&format!("sb_{i}")));
+        let cam_tags: [Bus<4>; 4] = std::array::from_fn(|i| b.input_bus::<4>(&format!("tag_{i}")));
+        let cam_valid = b.input_bus::<4>("cam_valid");
+        let act_west: [Bus<8>; 4] = std::array::from_fn(|r| b.input_bus::<8>(&format!("act_r{r}")));
+        let w_in: [[Bus<2>; 4]; 4] = std::array::from_fn(|r| {
+            std::array::from_fn(|c| b.input_bus::<2>(&format!("w_{r}_{c}")))
+        });
+        let pe_dead: [[Signal; 4]; 4] = std::array::from_fn(|r| {
+            std::array::from_fn(|c| b.input(&format!("dead_{r}_{c}")))
+        });
+
+        // 1. 2D Product-Key Top-2 Router (16-expert Cartesian grid from 4+4 sub-keys!)
+        let pk = b.with_scope("t0_pk2d", |b| {
+            ProductKeyRouter2D16::wire(b, sa[0], sa[1], sa[2], sa[3], sb[0], sb[1], sb[2], sb[3])
+        });
+        let exp1_id = Reg::<4>::wire(&mut b, clk, rst_n, pk.exp1_id).q;
+        let exp2_id = Reg::<4>::wire(&mut b, clk, rst_n, pk.exp2_id).q;
+        let exp1_score = Reg::<9>::wire(&mut b, clk, rst_n, pk.exp1_score).q;
+        let exp2_score = Reg::<9>::wire(&mut b, clk, rst_n, pk.exp2_score).q;
+        b.output_bus("exp1_id", exp1_id);
+        b.output_bus("exp2_id", exp2_id);
+        b.output_bus("exp1_score", exp1_score);
+        b.output_bus("exp2_score", exp2_score);
+
+        // 2. Dual 4-Entry Hot-Expert Tag CAMs (Hot SRAM Hit vs Cold HBM3e Miss for Top-1 & Top-2!)
+        let cam1 = b.with_scope("t0_cam1", |b| {
+            HotExpertCam4::wire(b, exp1_id, cam_tags[0], cam_tags[1], cam_tags[2], cam_tags[3], cam_valid)
+        });
+        let cam2 = b.with_scope("t0_cam2", |b| {
+            HotExpertCam4::wire(b, exp2_id, cam_tags[0], cam_tags[1], cam_tags[2], cam_tags[3], cam_valid)
+        });
+        let hit1 = cam1.hit;
+        let slot1 = cam1.slot_idx;
+        let hit2 = cam2.hit;
+        let slot2 = cam2.slot_idx;
+        b.output("hit1", hit1);
+        b.output_bus("slot1", slot1);
+        b.output("hit2", hit2);
+        b.output_bus("slot2", slot2);
+
+        // 3. 4x4 Zero-Multiplier 1.58-Bit Ternary CIM Micro-Expert Array
+        let mut pe_act = [[Bus::<8>::constant(0); 4]; 4];
+        let mut pe_psum = [[Bus::<16>::constant(0); 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                let a_in = if c == 0 { act_west[r] } else { pe_act[r][c - 1] };
+                let p_in = if r == 0 { Bus::<16>::constant(0) } else { pe_psum[r - 1][c] };
+                let pe = b.with_scope(&format!("t0_cim_{r}_{c}"), |b| {
+                    CimTernaryPe::wire(b, clk, rst_n, load_w, pe_dead[r][c], w_in[r][c], a_in, p_in)
+                });
+                pe_act[r][c] = pe.act_out;
+                pe_psum[r][c] = pe.psum_out;
+            }
+        }
+        let psum_south: [Bus<16>; 4] = std::array::from_fn(|c| {
+            b.output_bus(&format!("psum_c{c}"), pe_psum[3][c]);
+            pe_psum[3][c]
+        });
+
+        // 4. Tier 1: Stacked Hot-Expert SRAM Cache indexed by CAM `slot1` when `hit1 == 1`
+        let sram_addr = Bus::new([slot1.0[0], slot1.0[1], Signal::GND, Signal::GND]);
+        let score_lo8 = Bus::new([
+            exp1_score.0[0], exp1_score.0[1], exp1_score.0[2], exp1_score.0[3],
+            exp1_score.0[4], exp1_score.0[5], exp1_score.0[6], exp1_score.0[7],
+        ]);
+        let hot_out = b.with_scope("t1_hot_sram", |b| {
+            StaticRam16x8::wire(b, clk, rst_n, load_w, sram_addr, score_lo8).rdata
+        });
+        b.output_bus("hot_sram_out", hot_out);
+
+        Self {
+            circuit: b.build(),
+            clk,
+            rst_n,
+            load_w,
+            sa,
+            sb,
+            cam_tags,
+            cam_valid,
+            w_in,
+            act_west,
+            pe_dead,
+            exp1_id,
+            exp2_id,
+            exp1_score,
+            exp2_score,
+            hit1,
+            slot1,
+            hit2,
+            slot2,
+            psum_south,
+        }
+    }
+
+    pub fn topology3d(&self, foundry: FoundrySpec, routing_scale: f64) -> Topology3D {
+        let mut hints = Vec::with_capacity(20);
+        hints.push(PlacementHint {
+            scope_match: "t0_pk2d".into(),
+            label: "T0 PK2D-Top2".into(),
+            role: BlockRole::Control,
+            tier_z: 0,
+            grid_x: 0,
+            grid_y: 0,
+            grid_w: 1,
+            grid_h: 2,
+        });
+        hints.push(PlacementHint {
+            scope_match: "t0_cam1".into(),
+            label: "T0 CAM-Top1".into(),
+            role: BlockRole::Control,
+            tier_z: 0,
+            grid_x: 0,
+            grid_y: 2,
+            grid_w: 1,
+            grid_h: 1,
+        });
+        hints.push(PlacementHint {
+            scope_match: "t0_cam2".into(),
+            label: "T0 CAM-Top2".into(),
+            role: BlockRole::Control,
+            tier_z: 0,
+            grid_x: 0,
+            grid_y: 3,
+            grid_w: 1,
+            grid_h: 1,
+        });
+        for r in 0..4 {
+            for c in 0..4 {
+                hints.push(PlacementHint {
+                    scope_match: format!("t0_cim_{r}_{c}"),
+                    label: format!("T0 CIM[{r},{c}]"),
+                    role: BlockRole::SystolicPE,
+                    tier_z: 0,
+                    grid_x: 1 + c,
+                    grid_y: r,
+                    grid_w: 1,
+                    grid_h: 1,
+                });
+            }
+        }
+        hints.push(PlacementHint {
+            scope_match: "t1_hot_sram".into(),
+            label: "T1 Hot-Expert SRAM".into(),
+            role: BlockRole::Memory,
+            tier_z: 1,
+            grid_x: 0,
+            grid_y: 0,
+            grid_w: 5,
+            grid_h: 4,
+        });
+        let pad_safe_scale = routing_scale.max(3.2);
+        Topology3D::build_from_grid(&self.circuit, foundry, 2, 5, 4, &hints, pad_safe_scale)
+    }
+
+    fn clock_edge(&self, sim: &mut FastSiliconSim) {
+        sim.set_input(self.clk, false);
+        sim.settle();
+        sim.set_input(self.clk, true);
+        sim.settle();
+        sim.set_input(self.clk, false);
+        sim.settle();
+    }
+
+    /// Exhaustive real-transistor test of 2D Product-Key Top-2 routing + Dual Hot-Expert CAM + 1.58b CIM!
+    pub fn verify_real_transistors(&self) -> (bool, bool, bool) {
+        let comp = CompiledSilicon::compile(&self.circuit).unwrap();
+        let mut sim = FastSiliconSim::from_compiled(comp);
+        sim.set_input(self.rst_n, false);
+        sim.set_input(self.clk, false);
+        sim.set_input(self.load_w, false);
+        sim.set_bus(self.cam_valid, 0b1111);
+        // Load 4 hot micro-expert IDs into the hardware CAM: slot0=2, slot1=11, slot2=7, slot3=14
+        let hot_tags: [u64; 4] = [2, 11, 7, 14];
+        for i in 0..4 {
+            sim.set_bus(self.cam_tags[i], hot_tags[i]);
+            sim.set_bus(self.sa[i], 0);
+            sim.set_bus(self.sb[i], 0);
+            sim.set_bus(self.act_west[i], 0);
+            for c in 0..4 {
+                sim.set_input(self.pe_dead[i][c], false);
+                sim.set_bus(self.w_in[i][c], 0b01); // +1
+            }
+        }
+        sim.settle();
+        sim.set_input(self.rst_n, true);
+        sim.settle();
+
+        // Test 4 distinct 2D Cartesian cases against brute-force 16-entry reference!
+        let cases: [([i8; 4], [i8; 4]); 4] = [
+            // Case 0: a1=2 (50), a2=0 (30); b1=3 (40), b2=1 (35) -> Top1={2,3}=11 (90, HOT slot1!), Top2={2,1}=9 (85, COLD miss!)
+            ([30, -10, 50, 10], [5, 35, -20, 40]),
+            // Case 1: a1=3 (100), a2=1 (95); b1=2 (60), b2=0 (10) -> Top1={3,2}=14 (160, HOT slot3!), Top2={1,2}=6 (155, COLD!)
+            ([-50, 95, 0, 100], [10, -40, 60, -10]),
+            // Case 2: All negative! a1=0 (-5), a2=1 (-12); b1=2 (-3), b2=3 (-8) -> Top1={0,2}=2 (-8, HOT slot0!), Top2={0,3}=3 (-13, COLD!)
+            ([-5, -12, -80, -40], [-50, -30, -3, -8]),
+            // Case 3: Both Top-1 and Top-2 HOT! a1=1 (60), a2=2 (55); b1=3 (50), b2=2 (40) -> Top1={1,3}=7 (110, HOT slot2!), Top2={2,3}=11 (105, HOT slot1!)
+            ([0, 60, 55, -20], [0, 10, 40, 50]),
+        ];
+
+        let mut pk_ok = true;
+        let mut cam_ok = true;
+        let sext9_i16 = |raw: u64| -> i16 {
+            let v = (raw & 0x1FF) as i16;
+            if (v & 0x100) != 0 { v | !0x1FF } else { v }
+        };
+
+        for (sa_v, sb_v) in cases {
+            for i in 0..4 {
+                sim.set_bus(self.sa[i], (sa_v[i] as u8) as u64);
+                sim.set_bus(self.sb[i], (sb_v[i] as u8) as u64);
+            }
+            self.clock_edge(&mut sim);
+
+            // Brute-force all 16 Cartesian pairs
+            let mut pairs: Vec<(i16, u64)> = Vec::with_capacity(16);
+            for a in 0..4 {
+                for b in 0..4 {
+                    pairs.push(((sa_v[a] as i16) + (sb_v[b] as i16), ((a << 2) | b) as u64));
+                }
+            }
+            pairs.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+            let (exp_s1, exp_id1) = pairs[0];
+            let (exp_s2, exp_id2) = pairs[1];
+
+            let got_id1 = sim.get_bus(self.exp1_id) & 0xF;
+            let got_id2 = sim.get_bus(self.exp2_id) & 0xF;
+            let got_s1 = sext9_i16(sim.get_bus(self.exp1_score));
+            let got_s2 = sext9_i16(sim.get_bus(self.exp2_score));
+            if got_id1 != exp_id1 || got_id2 != exp_id2 || got_s1 != exp_s1 || got_s2 != exp_s2 {
+                pk_ok = false;
+            }
+
+            // Verify Dual Hot-Expert CAM hit/miss & slot index!
+            let check_cam = |id: u64, got_hit: bool, got_slot: u64| -> bool {
+                match hot_tags.iter().position(|&t| t == id) {
+                    Some(slot) => got_hit && got_slot == (slot as u64),
+                    None => !got_hit,
+                }
+            };
+            if !check_cam(got_id1, sim.get(self.hit1), sim.get_bus(self.slot1) & 3)
+                || !check_cam(got_id2, sim.get(self.hit2), sim.get_bus(self.slot2) & 3)
+            {
+                cam_ok = false;
+            }
+        }
+
+        // Verify 4x4 1.58b Ternary CIM
+        sim.set_input(self.load_w, true);
+        self.clock_edge(&mut sim);
+        sim.set_input(self.load_w, false);
+
+        let x_vec: [i8; 4] = [10, 20, 30, 40];
+        let mut hw_col = [0i16; 4];
+        for t in 0..9 {
+            for r in 0..4 {
+                let v = if t == r { x_vec[r] as u8 } else { 0 };
+                sim.set_bus(self.act_west[r], v as u64);
+            }
+            self.clock_edge(&mut sim);
+            if t >= 3 && t < 7 {
+                hw_col[t - 3] = (sim.get_bus(self.psum_south[t - 3]) & 0xFFFF) as i16;
+            }
+        }
+        let cim_ok = hw_col == [100, 100, 100, 100];
+        (pk_ok, cam_ok, cim_ok)
+    }
+}
+
+/// Emit synthesizable IEEE-1800 SystemVerilog for `SiCore-SparsePodTile` (2D PK Top-2 + Dual Hot-Expert CAM + 4x4 1.58b CIM, 0 DSP48E2!).
+pub fn emit_sparse_pod_tile_sv_package() -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "sicore_sparse_pod_tile.sv".to_string(),
+        r#"`timescale 1ns/1ps
+// Synthesizable IEEE-1800 SystemVerilog: SiCore-SparsePodTile
+// True 2D 4x4 Product-Key Top-2 Router + Dual 4-Entry Hot-Expert CAM + 4x4 1.58-Bit Ternary CIM (0 Multipliers!)
+module sicore_sparse_pod_tile (
+    input  logic        clk,
+    input  logic        rst_n,
+    input  logic        load_w,
+    input  logic [31:0] sa_flat,
+    input  logic [31:0] sb_flat,
+    input  logic [15:0] cam_tags_flat,
+    input  logic [3:0]  cam_valid,
+    input  logic [31:0] w_trit_flat,
+    input  logic [31:0] act_west_flat,
+    output logic [3:0]  exp1_id,
+    output logic [3:0]  exp2_id,
+    output logic signed [8:0] exp1_score,
+    output logic signed [8:0] exp2_score,
+    output logic        hit1,
+    output logic [1:0]  slot1,
+    output logic        hit2,
+    output logic [1:0]  slot2,
+    output logic [63:0] psum_south_flat
+);
+    // 1. Sub-key A Top-2 (4 signed 8-bit scores -> a1, a2)
+    logic signed [7:0] sa0, sa1, sa2, sa3, a01_mx, a01_mn, a23_mx, a23_mn, a1_v, a2_v, ca_a, ca_b;
+    logic [1:0]        a01_mxi, a01_mni, a23_mxi, a23_mni, a1_i, a2_i, ca_ai, ca_bi;
+    assign sa0 = $signed(sa_flat[7:0]);   assign sa1 = $signed(sa_flat[15:8]);
+    assign sa2 = $signed(sa_flat[23:16]); assign sa3 = $signed(sa_flat[31:24]);
+    assign a01_mx  = (sa0 >= sa1) ? sa0 : sa1; assign a01_mxi = (sa0 >= sa1) ? 2'd0 : 2'd1;
+    assign a01_mn  = (sa0 >= sa1) ? sa1 : sa0; assign a01_mni = (sa0 >= sa1) ? 2'd1 : 2'd0;
+    assign a23_mx  = (sa2 >= sa3) ? sa2 : sa3; assign a23_mxi = (sa2 >= sa3) ? 2'd2 : 2'd3;
+    assign a23_mn  = (sa2 >= sa3) ? sa3 : sa2; assign a23_mni = (sa2 >= sa3) ? 2'd3 : 2'd2;
+    assign a1_v    = (a01_mx >= a23_mx) ? a01_mx : a23_mx;
+    assign a1_i    = (a01_mx >= a23_mx) ? a01_mxi : a23_mxi;
+    assign ca_a    = (a01_mx >= a23_mx) ? a23_mx : a01_mx;
+    assign ca_ai   = (a01_mx >= a23_mx) ? a23_mxi : a01_mxi;
+    assign ca_b    = (a01_mx >= a23_mx) ? a01_mn : a23_mn;
+    assign ca_bi   = (a01_mx >= a23_mx) ? a01_mni : a23_mni;
+    assign a2_v    = (ca_a >= ca_b) ? ca_a : ca_b;
+    assign a2_i    = (ca_a >= ca_b) ? ca_ai : ca_bi;
+
+    // 2. Sub-key B Top-2 (4 signed 8-bit scores -> b1, b2)
+    logic signed [7:0] sb0, sb1, sb2, sb3, b01_mx, b01_mn, b23_mx, b23_mn, b1_v, b2_v, cb_a, cb_b;
+    logic [1:0]        b01_mxi, b01_mni, b23_mxi, b23_mni, b1_i, b2_i, cb_ai, cb_bi;
+    assign sb0 = $signed(sb_flat[7:0]);   assign sb1 = $signed(sb_flat[15:8]);
+    assign sb2 = $signed(sb_flat[23:16]); assign sb3 = $signed(sb_flat[31:24]);
+    assign b01_mx  = (sb0 >= sb1) ? sb0 : sb1; assign b01_mxi = (sb0 >= sb1) ? 2'd0 : 2'd1;
+    assign b01_mn  = (sb0 >= sb1) ? sb1 : sb0; assign b01_mni = (sb0 >= sb1) ? 2'd1 : 2'd0;
+    assign b23_mx  = (sb2 >= sb3) ? sb2 : sb3; assign b23_mxi = (sb2 >= sb3) ? 2'd2 : 2'd3;
+    assign b23_mn  = (sb2 >= sb3) ? sb3 : sb2; assign b23_mni = (sb2 >= sb3) ? 2'd3 : 2'd2;
+    assign b1_v    = (b01_mx >= b23_mx) ? b01_mx : b23_mx;
+    assign b1_i    = (b01_mx >= b23_mx) ? b01_mxi : b23_mxi;
+    assign cb_a    = (b01_mx >= b23_mx) ? b23_mx : b01_mx;
+    assign cb_ai   = (b01_mx >= b23_mx) ? b23_mxi : b01_mxi;
+    assign cb_b    = (b01_mx >= b23_mx) ? b01_mn : b23_mn;
+    assign cb_bi   = (b01_mx >= b23_mx) ? b01_mni : b23_mni;
+    assign b2_v    = (cb_a >= cb_b) ? cb_a : cb_b;
+    assign b2_i    = (cb_a >= cb_b) ? cb_ai : cb_bi;
+
+    // 3. 2D Cartesian Global Top-1 & Top-2 Merger
+    logic signed [8:0] s1_w, c12_w, c21_w, s2_w;
+    logic [3:0]        id1_w, id2_w;
+    assign s1_w  = {a1_v[7], a1_v} + {b1_v[7], b1_v};
+    assign c12_w = {a1_v[7], a1_v} + {b2_v[7], b2_v};
+    assign c21_w = {a2_v[7], a2_v} + {b1_v[7], b1_v};
+    assign id1_w = {a1_i, b1_i};
+    assign id2_w = (c12_w >= c21_w) ? {a1_i, b2_i} : {a2_i, b1_i};
+    assign s2_w  = (c12_w >= c21_w) ? c12_w : c21_w;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            exp1_id    <= 4'd0;
+            exp2_id    <= 4'd0;
+            exp1_score <= 9'sd0;
+            exp2_score <= 9'sd0;
+        end else begin
+            exp1_id    <= id1_w;
+            exp2_id    <= id2_w;
+            exp1_score <= s1_w;
+            exp2_score <= s2_w;
+        end
+    end
+
+    // 4. Dual 4-Entry Hardware Hot-Expert Tag CAM
+    logic [3:0] m1_vec, m2_vec;
+    genvar k;
+    generate
+        for (k = 0; k < 4; k = k + 1) begin : g_cam
+            assign m1_vec[k] = cam_valid[k] && (exp1_id == cam_tags_flat[k*4 +: 4]);
+            assign m2_vec[k] = cam_valid[k] && (exp2_id == cam_tags_flat[k*4 +: 4]);
+        end
+    endgenerate
+    assign hit1  = |m1_vec;
+    assign slot1 = {m1_vec[2] | m1_vec[3], m1_vec[1] | m1_vec[3]};
+    assign hit2  = |m2_vec;
+    assign slot2 = {m2_vec[2] | m2_vec[3], m2_vec[1] | m2_vec[3]};
+
+    // 5. 4x4 Zero-Multiplier 1.58-Bit Ternary CIM Micro-Expert Compute Tile
+    logic [1:0]  w_reg   [0:15];
+    logic [7:0]  act_reg [0:15];
+    logic [15:0] psm_reg [0:15];
+    genvar r, c;
+    generate
+        for (r = 0; r < 4; r = r + 1) begin : g_r
+            for (c = 0; c < 4; c = c + 1) begin : g_c
+                localparam int IDX = r * 4 + c;
+                logic [7:0]  a_in;
+                logic [15:0] p_in, ext_a, term16;
+                logic        w_en, w_neg;
+                if (c == 0) begin : g_a0
+                    assign a_in = act_west_flat[r*8 +: 8];
+                end else begin : g_ac
+                    assign a_in = act_reg[r*4 + (c - 1)];
+                end
+                if (r == 0) begin : g_p0
+                    assign p_in = 16'd0;
+                end else begin : g_pr
+                    assign p_in = psm_reg[(r - 1)*4 + c];
+                end
+                assign w_en   = w_reg[IDX][0];
+                assign w_neg  = w_reg[IDX][1];
+                assign ext_a  = {{8{a_in[7]}}, a_in};
+                assign term16 = !w_en ? 16'd0 : (w_neg ? (~ext_a + 16'd1) : ext_a);
+                always_ff @(posedge clk or negedge rst_n) begin
+                    if (!rst_n) begin
+                        w_reg[IDX]   <= 2'd0;
+                        act_reg[IDX] <= 8'd0;
+                        psm_reg[IDX] <= 16'd0;
+                    end else begin
+                        if (load_w) w_reg[IDX] <= w_trit_flat[IDX*2 +: 2];
+                        act_reg[IDX] <= a_in;
+                        psm_reg[IDX] <= p_in + term16;
+                    end
+                end
+            end
+        end
+        for (c = 0; c < 4; c = c + 1) begin : g_out
+            assign psum_south_flat[c*16 +: 16] = psm_reg[12 + c];
+        end
+    endgenerate
+endmodule
+"#
+        .to_string(),
+    );
+
+    files.insert(
+        "tb_sicore_sparse_pod_tile.sv".to_string(),
+        r#"`timescale 1ns/1ps
+module tb_sicore_sparse_pod_tile;
+    logic        clk, rst_n, load_w;
+    logic [31:0] sa_flat, sb_flat, w_trit_flat, act_west_flat;
+    logic [15:0] cam_tags_flat;
+    logic [3:0]  cam_valid, exp1_id, exp2_id;
+    logic signed [8:0] exp1_score, exp2_score;
+    logic        hit1, hit2;
+    logic [1:0]  slot1, slot2;
+    logic [63:0] psum_south_flat;
+
+    initial begin clk = 1'b0; forever #2 clk = ~clk; end
+
+    sicore_sparse_pod_tile dut (
+        .clk(clk), .rst_n(rst_n), .load_w(load_w),
+        .sa_flat(sa_flat), .sb_flat(sb_flat),
+        .cam_tags_flat(cam_tags_flat), .cam_valid(cam_valid),
+        .w_trit_flat(w_trit_flat), .act_west_flat(act_west_flat),
+        .exp1_id(exp1_id), .exp2_id(exp2_id),
+        .exp1_score(exp1_score), .exp2_score(exp2_score),
+        .hit1(hit1), .slot1(slot1), .hit2(hit2), .slot2(slot2),
+        .psum_south_flat(psum_south_flat)
+    );
+
+    integer t;
+    logic [63:0] captured;
+
+    initial begin
+        rst_n = 1'b0; load_w = 1'b0;
+        // Hot tags: slot0=2, slot1=11, slot2=7, slot3=14
+        cam_tags_flat = {4'd14, 4'd7, 4'd11, 4'd2};
+        cam_valid = 4'b1111;
+        // Case: sa=[0,60,55,-20], sb=[0,10,40,50] -> Top1={1,3}=7 (110, HOT slot2), Top2={2,3}=11 (105, HOT slot1)!
+        sa_flat = {-8'sd20, 8'sd55, 8'sd60, 8'sd0};
+        sb_flat = { 8'sd50, 8'sd40, 8'sd10, 8'sd0};
+        w_trit_flat = {16{2'b01}};
+        act_west_flat = 32'd0;
+        captured = 64'd0;
+        repeat (2) @(negedge clk);
+        rst_n = 1'b1;
+
+        @(negedge clk); load_w = 1'b1;
+        @(posedge clk); #1;
+        if (exp1_id !== 4'd7 || exp1_score !== 9'sd110 || exp2_id !== 4'd11 || exp2_score !== 9'sd105)
+            $fatal(1, "PK2D FAIL: e1=(%0d,%0d) e2=(%0d,%0d)", exp1_id, exp1_score, exp2_id, exp2_score);
+        if (hit1 !== 1'b1 || slot1 !== 2'd2 || hit2 !== 1'b1 || slot2 !== 2'd1)
+            $fatal(1, "CAM FAIL: h1=%b s1=%0d h2=%b s2=%0d", hit1, slot1, hit2, slot2);
+
+        @(negedge clk); load_w = 1'b0;
+        for (t = 0; t < 8; t = t + 1) begin
+            @(negedge clk);
+            act_west_flat[7:0]   = (t == 0) ? 8'sd10 : 8'd0;
+            act_west_flat[15:8]  = (t == 1) ? 8'sd20 : 8'd0;
+            act_west_flat[23:16] = (t == 2) ? 8'sd30 : 8'd0;
+            act_west_flat[31:24] = (t == 3) ? 8'sd40 : 8'd0;
+            @(posedge clk); #1;
+            if (t >= 3 && t < 7) begin
+                captured[(t - 3)*16 +: 16] = psum_south_flat[(t - 3)*16 +: 16];
+            end
+        end
+        if (captured !== {4{16'sd100}})
+            $fatal(1, "POD TILE CIM FAIL: captured=%h", captured);
+        $display("PASS: SiCore-SparsePodTile external RTL verified 2D PK Top-2 (7,+110 / 11,+105) + Dual Hot-CAM (slots 2,1) + 4x4 1.58b CIM (+100)!");
+        $finish;
+    end
+endmodule
+"#
+        .to_string(),
+    );
+    files
 }

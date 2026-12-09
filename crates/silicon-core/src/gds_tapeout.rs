@@ -14,19 +14,23 @@ use crate::fast_sim::CompiledSilicon;
 use crate::netlist::Circuit;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Standard 130nm GDSII Layer numbers (matching open 130nm shuttle conventions).
+/// Standard 130nm GDSII Layer numbers (full Sky130A FEOL + BEOL mask stack!).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 pub enum GdsLayer {
     NWell = 64,
     Diff = 65,
     Poly = 66,
-    Contact = 67,
+    Contact = 67, // Sky130 licon1 (66/44)
+    Li1 = 73,     // Sky130 li1 (67/20) local interconnect
+    Mcon = 74,    // Sky130 mcon (67/44) li1->met1 via
     Metal1 = 68,
     Via1 = 69,
     Metal2 = 70,
     Via2 = 71,
     Metal3 = 72,
+    Nsdm = 93,    // Sky130 nsdm (93/44) NMOS source/drain implant
+    Psdm = 94,    // Sky130 psdm (94/20) PMOS source/drain implant
 }
 
 impl GdsLayer {
@@ -36,12 +40,16 @@ impl GdsLayer {
             Self::NWell => (64, 20),
             Self::Diff => (65, 20),
             Self::Poly => (66, 20),
-            Self::Contact => (66, 44),
-            Self::Metal1 => (68, 20),
-            Self::Via1 => (68, 44),
-            Self::Metal2 => (69, 20),
-            Self::Via2 => (69, 44),
-            Self::Metal3 => (70, 20),
+            Self::Contact => (66, 44), // licon1.drawing
+            Self::Li1 => (67, 20),     // li1.drawing
+            Self::Mcon => (67, 44),    // mcon.drawing
+            Self::Metal1 => (68, 20),  // met1.drawing
+            Self::Via1 => (68, 44),    // via.drawing
+            Self::Metal2 => (69, 20),  // met2.drawing
+            Self::Via2 => (69, 44),    // via2.drawing
+            Self::Metal3 => (70, 20),  // met3.drawing
+            Self::Nsdm => (93, 44),    // nsdm.drawing
+            Self::Psdm => (94, 20),    // psdm.drawing
         }
     }
 
@@ -51,11 +59,15 @@ impl GdsLayer {
             Self::Diff => 150,
             Self::Poly => 150, // Real Sky130 poly.1a = 150nm!
             Self::Contact => 170,
+            Self::Li1 => 170,
+            Self::Mcon => 170,
             Self::Metal1 => 140,
             Self::Via1 => 150,
             Self::Metal2 => 140,
             Self::Via2 => 200,
             Self::Metal3 => 300,
+            Self::Nsdm => 380,
+            Self::Psdm => 380,
         }
     }
 
@@ -65,11 +77,15 @@ impl GdsLayer {
             Self::Diff => 270,
             Self::Poly => 210,
             Self::Contact => 170,
+            Self::Li1 => 170,
+            Self::Mcon => 190,
             Self::Metal1 => 140,
             Self::Via1 => 170,
             Self::Metal2 => 140,
             Self::Via2 => 200,
             Self::Metal3 => 300,
+            Self::Nsdm => 380,
+            Self::Psdm => 380,
         }
     }
 }
@@ -407,9 +423,49 @@ pub fn run_130nm_physical_tapeout(circuit: &Circuit) -> PhysicalLayout130nm {
             y1: cell.pin_y + 170,
             net_id: cell.dst_net,
         });
+        // Real Sky130A FEOL/BEOL Local Interconnect (`li1 67/20`) + `mcon 67/44` (170x170nm) linking to M1 pad!
+        rects.push(LayoutRect {
+            layer: GdsLayer::Li1,
+            x0: cell.pin_x - 170,
+            y0: cell.pin_y - 170,
+            x1: cell.pin_x + 170,
+            y1: cell.pin_y + 170,
+            net_id: cell.dst_net,
+        });
+        rects.push(LayoutRect {
+            layer: GdsLayer::Mcon,
+            x0: cell.pin_x - 85,
+            y0: cell.pin_y - 85,
+            x1: cell.pin_x + 85,
+            y1: cell.pin_y + 85,
+            net_id: cell.dst_net,
+        });
+        // Real Sky130A Diffusion Contacts (`licon1 66/44`, 170x170nm) + `li1` pads on PMOS & NMOS active diff!
+        // Placed at `x = x0 + 420` (220nm inside Diff left edge, >= 420nm clear of Poly at pin_x >= x0 + 920!)
+        let ct_x = x0 + 420;
+        let p_ct_y = y0 + CELL_H_NM - 720; // center of PMOS Diff (`y0+1620..y0+2380` -> 2000)
+        let n_ct_y = y0 + 720;             // center of NMOS Diff (`y0+340..y0+1100` -> 720)
+        for &ct_y in &[p_ct_y, n_ct_y] {
+            rects.push(LayoutRect {
+                layer: GdsLayer::Contact,
+                x0: ct_x - 85,
+                y0: ct_y - 85,
+                x1: ct_x + 85,
+                y1: ct_y + 85,
+                net_id: u32::MAX,
+            });
+            rects.push(LayoutRect {
+                layer: GdsLayer::Li1,
+                x0: ct_x - 170,
+                y0: ct_y - 170,
+                x1: ct_x + 170,
+                y1: ct_y + 170,
+                net_id: u32::MAX,
+            });
+        }
     }
 
-    // Continuous merged per-row NWELL stripe (eliminates Sky130 nwell.2 1270nm inter-cell gaps!)
+    // Continuous merged per-row NWELL + PSDM (94/20) + NSDM (93/44) stripes (full Sky130A FEOL implants!)
     // + Continuous M1 VDD (top of each row) and GND (bottom of each row) power rails
     for row in 0..num_rows {
         let y0 = 1_000 + (row as i32) * ROW_PITCH_NM;
@@ -419,6 +475,24 @@ pub fn run_130nm_physical_tapeout(circuit: &Circuit) -> PhysicalLayout130nm {
             y0: y0 + CELL_H_NM / 2,
             x1: max_x_nm - 800,
             y1: y0 + CELL_H_NM + 200,
+            net_id: u32::MAX,
+        });
+        // Real Sky130A PMOS implant (`psdm 94/20`) enclosing PMOS Diff (`y0+1620..y0+2380`) by 140nm >= 125nm!
+        rects.push(LayoutRect {
+            layer: GdsLayer::Psdm,
+            x0: 960,
+            y0: y0 + CELL_H_NM / 2 + 120,
+            x1: max_x_nm - 960,
+            y1: y0 + CELL_H_NM - 200,
+            net_id: u32::MAX,
+        });
+        // Real Sky130A NMOS implant (`nsdm 93/44`) enclosing NMOS Diff (`y0+340..y0+1100`) by 140nm >= 125nm!
+        rects.push(LayoutRect {
+            layer: GdsLayer::Nsdm,
+            x0: 960,
+            y0: y0 + 200,
+            x1: max_x_nm - 960,
+            y1: y0 + CELL_H_NM / 2 - 120,
             net_id: u32::MAX,
         });
         rects.push(LayoutRect {

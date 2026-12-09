@@ -35,7 +35,10 @@ pub mod prelude {
     pub use crate::design_harness::{
         validate_and_benchmark_design, DesignSpec, DesignValidationReport, RealWorldPeerRow,
     };
-    pub use crate::fast_sim::{CompiledSilicon, FastSiliconSim, Simd64SiliconSim};
+    pub use crate::fast_sim::{
+        CompiledSilicon, FastSiliconSim, FastSimFarm, FastSimFarmReport, Simd128SiliconSim,
+        Simd64SiliconSim,
+    };
     pub use crate::formal_sat::{
         prove_combinational_equivalence, FormalEquivReport, SatResult, SatSolver,
     };

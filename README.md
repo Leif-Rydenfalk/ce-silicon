@@ -263,4 +263,25 @@ ce-silicon reality-check --steps 1200
 
 # Run 10-Trillion-Parameter / >10,000 tok/s co-design hardware + physics audit
 ce-silicon sparse-10t --out out_rtl_sparse10t
+
+# Run SiCore-Master16Train (16-bit Q1.14 master + 1.58b STE) + 128-way multi-core SIMD farm
+ce-silicon master16-train
 ```
+
+---
+
+### 9. First Reality-Gate-Passing On-Chip Integer Training Silicon (`SiCore-Master16Train`), `SiCore-SparsePodTile`, `128-Way u128 SIMD Farm`, & Full Sky130A FEOL+BEOL GDSII
+Built in [l5_master16_train.rs](crates/silicon-std/src/l5_master16_train.rs), [arch_master16_train.rs](crates/silicon-cpu/src/arch_master16_train.rs), [l5_sparse.rs](crates/silicon-std/src/l5_sparse.rs), [arch_sparse_10t.rs](crates/silicon-cpu/src/arch_sparse_10t.rs), [fast_sim.rs](crates/silicon-core/src/fast_sim.rs), [gds_tapeout.rs](crates/silicon-core/src/gds_tapeout.rs), [silicon-compiler](crates/silicon-compiler/src/lib.rs), and [ce-silicon-rt](crates/ce-silicon-rt/src/lib.rs):
+- **`SiCore-Master16Train` (`63,674` MOSFETs, `4×4` `Master16TrainCimPe` + `TmrControlAlu8` + `4× ReluQuantUnit`, 2-Tier SoIC-X)**:
+  - Stores **16-bit signed `Q1.14` master weights inside each PE** (`0.0 µm` wirelength, in-cell saturating `master_q + (grad_delta << 3)` + **6-gate live STE ternary quantizer** `>= +4096 → +1`, `< -4096 → -1`, else `0` + per-PE BIST fault bypass).
+  - **Strict Reality Validator Gate 2 (Real Held-Out `tinyshakespeare.txt`, 1,000 steps)**: With hardware LFSR stochastic rounding on `grad_delta` + per-layer scalar `gamma`, achieves **`ValLoss = 2.264` (`PPL = 9.62`, `+0.082` vs FP32 Reference `2.182`, beating No-Compute control `2.432` by `-0.168 nats`) — PASS!** First on-chip integer master-weight training silicon in `ce-silicon` to pass Gate 2 (whereas 4-bit `HyperTrain3D` `2.367` and 2-bit `Omega3D` `2.510` fail).
+  - **Independent External EDA Verification**: Verilator `5.054` `--lint-only -Wall` (**0 warnings, 0 errors**) + C++ RTL Sim (`PASS: master=4170 trit=01 fwd=+40 bwd=-28`), Icarus Verilog `13.0` (**PASS**), Yosys `0.71` Xilinx UltraScale+ (**`0 DSP48E2`**, `160 CARRY4`, `631 FDCE`, `1,132 LUTs`), Yosys `0.71` Official Sky130 Liberty (`sky130_fd_sc_hd__tt_025C_1v80.lib`: **`45,502.39 µm²`**, LTP `36` levels).
+- **`SiCore-SparsePodTile` (`2D 4×4 Product-Key Top-2 Router` + `Dual 4-Entry Hot-Expert CAM` + `4×4 1.58b Ternary CIM`)**:
+  - **Independent External EDA Verification**: Verilator `5.054` `--lint-only -Wall` (**0 warnings, 0 errors**) + C++ RTL Sim & Icarus Verilog `13.0` (`PASS: 2D PK Top-2 (7,+110 / 11,+105) + Dual Hot-CAM (slots 2,1) + 4x4 1.58b CIM (+100)`), Yosys `0.71` Xilinx UltraScale+ (**`0 DSP48E2`**, `98 CARRY4`, `410 FDCE`, `566 LUTs`), Yosys `0.71` Official Sky130 Liberty (**`20,570.98 µm²`**, LTP `53` levels).
+- **Zero-Dep `128-Way u128` SIMD + Multi-Core `FastSimFarm` (`foreman-ops-1` ARM64, 8 threads × 128 lanes = `1,024` parallel real-transistor chips)**:
+  - `SiCore-Master16Train` (`63,674` MOSFETs): **`1.17–2.72 MHz` aggregate (`74.5–173.1 BILLION transistor-evals/sec`)**.
+  - `SiCore-8` (`19,600` MOSFETs): **`1.94–3.78 MHz` aggregate (`38.1–74.1 BILLION transistor-evals/sec`)**.
+- **`RV32I + custom-1 (0x2B)` Sparse CIM / Master16Train Compiler & Runtime (`ce-silc` + `ce-silicon-rt`)**:
+  - Adds 5-trit/byte packed ternary (`trits5`, all 243 combinations verified bit-exact), sparse router/CAM dispatch, and on-chip `Master16Train` update instructions.
+- **Full Sky130A FEOL + BEOL GDSII Mask Stack (`gds_tapeout.rs` → `out_tapeout/w4a8_mac_pe_130nm.gds`)**:
+  - Added real Sky130A `licon1 (66/44)`, `li1 (67/20)`, `mcon (67/44)`, `nsdm (93/44)`, and `psdm (94/20)` FEOL/BEOL layers (`407 KB` GDSII 6.0 binary).

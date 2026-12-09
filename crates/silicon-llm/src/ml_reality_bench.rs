@@ -23,6 +23,7 @@ pub enum HardwareTrainMode {
     W4A8Fp32Master,
     BitNet158Fp32Master,
     UltraSparseMoe158Fp32Master,
+    Master16Q14Ste,
     HyperTrain4BitMaster,
     Omega1BitAct2BitMaster,
 }
@@ -35,6 +36,7 @@ impl HardwareTrainMode {
             HardwareTrainMode::W4A8Fp32Master => "SiCore-AI32 (W4A8 + FP32 Master)",
             HardwareTrainMode::BitNet158Fp32Master => "SiCore-HyperCIM (1.58b + FP32 Master)",
             HardwareTrainMode::UltraSparseMoe158Fp32Master => "UltraSparse-10T Arch (PK-MoE 1.58b+FP32)",
+            HardwareTrainMode::Master16Q14Ste => "SiCore-Master16Train (1.58b + Q1.14 On-Chip)",
             HardwareTrainMode::HyperTrain4BitMaster => "SiCore-HyperTrain3D (1.58b + 4b Master)",
             HardwareTrainMode::Omega1BitAct2BitMaster => "SiCore-Omega3D (1b XNOR + 1b Act + 2b Master)",
         }
@@ -131,6 +133,9 @@ struct LinearLayer {
     v: Vec<f32>, // Adam second moment
     grad: Vec<f32>,
     scale_fixed: f32,
+    gamma_m: f32,
+    gamma_v: f32,
+    sr_rng: u64,
 }
 
 impl LinearLayer {
@@ -143,6 +148,11 @@ impl LinearLayer {
             *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let u = (((*seed >> 33) as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
             let val = match mode {
+                HardwareTrainMode::Master16Q14Ste => {
+                    // Exact 16-bit Q1.14 signed integer master weight in [-16384, +16384]
+                    // (`mean(|w|) = 8192`, so exact 6-gate hardware STE threshold `+-4096 == 0.5 * mean_abs`!)
+                    (u * 16_384.0).round().clamp(-32_768.0, 32_767.0)
+                }
                 HardwareTrainMode::HyperTrain4BitMaster => (u * 7.0).round().clamp(-7.0, 7.0),
                 HardwareTrainMode::Omega1BitAct2BitMaster => {
                     // Exact 2-bit signed integer state in `{-2, -1, 0, +1}`!
@@ -161,6 +171,9 @@ impl LinearLayer {
             v: vec![0.0; n],
             grad: vec![0.0; n],
             scale_fixed: std * 0.5,
+            gamma_m: 0.0,
+            gamma_v: 0.0,
+            sr_rng: (*seed) ^ 0xA5A5_5A5A_1357_2468,
         }
     }
 
@@ -171,6 +184,27 @@ impl LinearLayer {
             HardwareTrainMode::W4A8Fp32Master => quant_w4(&self.w),
             HardwareTrainMode::BitNet158Fp32Master | HardwareTrainMode::UltraSparseMoe158Fp32Master => {
                 quant_ternary_158(&self.w)
+            }
+            HardwareTrainMode::Master16Q14Ste => {
+                // Exact 6-gate `Master16TrainCimPe` hardware STE quantizer:
+                //   m >= +4096 -> +1, m < -4096 -> -1, else 0
+                // Scaled by 1 per-layer scalar `scale_fixed` (at the south edge of the 4x4 array,
+                // ZERO per-weight FP32 master weights!).
+                let gamma = self.scale_fixed;
+                self.w
+                    .iter()
+                    .map(|&m| {
+                        let mi = m as i16;
+                        let t = if mi >= 4096 {
+                            1.0
+                        } else if mi < -4096 {
+                            -1.0
+                        } else {
+                            0.0
+                        };
+                        t * gamma
+                    })
+                    .collect()
             }
             HardwareTrainMode::HyperTrain4BitMaster => {
                 // Exact `BiDirTrainCimPe` hardware STE quantizer: `>=2 -> +1, <=-2 -> -1, else 0`!
@@ -202,6 +236,7 @@ impl LinearLayer {
             HardwareTrainMode::W4A8Fp32Master
             | HardwareTrainMode::BitNet158Fp32Master
             | HardwareTrainMode::UltraSparseMoe158Fp32Master
+            | HardwareTrainMode::Master16Q14Ste
             | HardwareTrainMode::HyperTrain4BitMaster => quant_act_int8(x),
             HardwareTrainMode::Omega1BitAct2BitMaster => quant_act_1bit_xnor(x),
         };
@@ -250,6 +285,48 @@ impl LinearLayer {
         match mode {
             HardwareTrainMode::NoComputeBaseline => {
                 self.grad.fill(0.0);
+            }
+            HardwareTrainMode::Master16Q14Ste => {
+                // Exact `Master16TrainCimPe` hardware 16-bit Q1.14 saturating update:
+                //   `master_q <= master_q.saturating_add((delta_i8 as i16) << 3)`
+                // 1) Update the single per-layer scalar `scale_fixed` (LSQ/BitNet dequant scale)
+                //    via exact scalar gradient `d_gamma = sum_i(grad[i] * trit_i)`.
+                let mut d_gamma = 0.0f32;
+                for i in 0..self.w.len() {
+                    let mi = self.w[i] as i16;
+                    let t = if mi >= 4096 { 1.0 } else if mi < -4096 { -1.0 } else { 0.0 };
+                    d_gamma += self.grad[i] * t;
+                }
+                self.gamma_m = b1 * self.gamma_m + (1.0 - b1) * d_gamma;
+                self.gamma_v = b2 * self.gamma_v + (1.0 - b2) * d_gamma * d_gamma;
+                let gm_hat = self.gamma_m / bc1;
+                let gv_hat = self.gamma_v / bc2;
+                self.scale_fixed = (self.scale_fixed - lr * 0.5 * (gm_hat / (gv_hat.sqrt() + eps)))
+                    .clamp(2e-3, 1.0);
+
+                // 2) Update each 16-bit Q1.14 on-chip master weight using exact `cur.saturating_add((delta_i8 as i16) << 3)`
+                //    with hardware LFSR stochastic rounding on `delta_i8` so sub-LSB updates are unbiased!
+                let step_scale = (lr * (8192.0 / 8.0)) / self.scale_fixed.max(1e-3);
+                for i in 0..self.w.len() {
+                    let g = self.grad[i];
+                    self.m[i] = b1 * self.m[i] + (1.0 - b1) * g;
+                    self.v[i] = b2 * self.v[i] + (1.0 - b2) * g * g;
+                    let m_hat = self.m[i] / bc1;
+                    let v_hat = self.v[i] / bc2;
+                    let cur = self.w[i] as i16;
+                    let step_f = -step_scale * (m_hat / (v_hat.sqrt() + eps))
+                        - (lr * 0.02 * (cur as f32)) / 8.0;
+                    // Hardware 8-bit LFSR stochastic rounding (`E[round_SR(x)] == x`)
+                    self.sr_rng = self
+                        .sr_rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((self.sr_rng >> 56) as f32) / 256.0;
+                    let delta = (step_f + u).floor().clamp(-127.0, 127.0) as i8;
+                    let next = cur.saturating_add((delta as i16) << 3);
+                    self.w[i] = next as f32;
+                    self.grad[i] = 0.0;
+                }
             }
             HardwareTrainMode::HyperTrain4BitMaster => {
                 // Exact `BiDirTrainCimPe` on-chip Sign-SGD update on 4-bit integer master weights `[-7, +7]`!
@@ -373,6 +450,10 @@ impl RealCausalLm {
         ) {
             for v in &mut wo.w { *v *= 0.25; }
             for v in &mut ff2.w { *v *= 0.25; }
+        } else if mode == HardwareTrainMode::Master16Q14Ste {
+            // Single per-layer right-shift (`>> 2`) residual output projection scale (0 extra per-weight bits!)
+            wo.scale_fixed *= 0.25;
+            ff2.scale_fixed *= 0.25;
         }
         Self {
             vocab,
@@ -785,6 +866,7 @@ pub fn run_ml_reality_benchmark(dataset_path: &str, steps: usize) -> Result<Vec<
         HardwareTrainMode::W4A8Fp32Master,
         HardwareTrainMode::BitNet158Fp32Master,
         HardwareTrainMode::UltraSparseMoe158Fp32Master,
+        HardwareTrainMode::Master16Q14Ste,
         HardwareTrainMode::HyperTrain4BitMaster,
         HardwareTrainMode::Omega1BitAct2BitMaster,
     ];

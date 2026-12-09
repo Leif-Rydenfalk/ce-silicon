@@ -2,15 +2,16 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_brain3d_sv_package, emit_gfx3d_sv_package,
     emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_logwave_sv_package,
-    emit_omega3d_sv_package, emit_simgrid_sv_package, emit_sparse_router_sv_package,
-    emit_xnorpop_sv_package, format_scaling_table, program_collatz, program_factorial_and_sum,
-    program_fibonacci, run_1000x_ai_shootout, run_3d_checkerboard_brain_sim,
-    run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
-    run_graphics_gpu_benchmark, run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32,
-    AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
-    MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreGfx3D,
-    SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreLogWave, SiCoreOmega3D, SiCoreResilientAi,
-    SiCoreSimGrid3D, SiCoreSparseRouter, SiCoreXnorPop, WavePipeChip,
+    emit_master16_train_sv_package, emit_omega3d_sv_package, emit_simgrid_sv_package,
+    emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package, emit_xnorpop_sv_package,
+    format_scaling_table, program_collatz, program_factorial_and_sum, program_fibonacci,
+    run_1000x_ai_shootout, run_3d_checkerboard_brain_sim, run_beat_intel_fault_shootout,
+    run_bitwidth_scaling_bench, run_cache_noc_ablation, run_graphics_gpu_benchmark,
+    run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32, AiChipWave3D, Brain3DCheckerboard,
+    Brain3DCheckerboardV2, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D,
+    SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D,
+    SiCoreLogWave, SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi, SiCoreSimGrid3D,
+    SiCoreSparsePodTile, SiCoreSparseRouter, SiCoreXnorPop, WavePipeChip,
 };
 use silicon_llm::{
     run_imperfect_silicon_llm_experiment, run_ml_reality_benchmark,
@@ -51,6 +52,7 @@ fn main() {
         "ultra-bench" | "1000x" | "hypertrain" => cmd_ultra_bench(rest),
         "reality-check" | "reality" | "audit" => cmd_reality_check(rest),
         "sparse-10t" | "10t" | "10k" => cmd_sparse_10t(rest),
+        "master16-train" | "master16" | "simd128-farm" => cmd_master16_train(rest),
         "gfx-bench" | "gfx" => cmd_gfx_bench(rest),
         "sim-bench" | "sim" => cmd_sim_bench(rest),
         "brain-sim" | "brain-v2" => cmd_brain_sim(rest),
@@ -399,6 +401,16 @@ fn build_arch(arch: &str, foundry: FoundrySpec, scale: f64) -> BuiltArch {
             let topo = c.topology3d(foundry, scale);
             BuiltArch { name: "SiCore-SparseRouter (PK-Router+4x4 1.58b)".into(), circuit: c.circuit, topo, ops_per_cycle: 36.0, est_power_mw: 9.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
         }
+        "sparse-tile" | "sparse-pod-tile" => {
+            let c = SiCoreSparsePodTile::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-SparsePodTile (2D-PK-Top2+CAM+CIM)".into(), circuit: c.circuit, topo, ops_per_cycle: 48.0, est_power_mw: 11.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
+        "master16" | "master16-train" => {
+            let c = SiCoreMaster16Train::build();
+            let topo = c.topology3d(foundry, scale);
+            BuiltArch { name: "SiCore-Master16Train (4x4 Q1.14+1.58b STE)".into(), circuit: c.circuit, topo, ops_per_cycle: 32.0, est_power_mw: 12.0, default_spare_pct: 50.0, build_ms: t0.elapsed().as_secs_f64() * 1e3 }
+        }
         "gfx3d" | "sicore-gfx3d" | "gpu-tbdr" => {
             let c = SiCoreGfx3D::build();
             let topo = c.topology3d(foundry, scale);
@@ -449,6 +461,8 @@ fn build_arch(arch: &str, foundry: FoundrySpec, scale: f64) -> BuiltArch {
 fn cmd_list() {
     banner("AVAILABLE REAL-TRANSISTOR ARCHITECTURES");
     for (id, desc) in [
+        ("master16",      "4x4 Bi-Dir 16-bit Q1.14 Master + 6-Gate 1.58b STE On-Chip Training CIM + TMR Ctrl (0 DSPs!)"),
+        ("sparse-tile",   "2D 4x4 Product-Key Top-2 Router + Dual 4-Entry Hot-Expert CAM + 4x4 1.58b Ternary CIM + 2T SRAM"),
         ("sparse-router", "Co-Designed 10T-Param Hardware Product-Key Micro-Expert Router + 4x4 1.58b Ternary CIM + 2T Hot SRAM"),
         ("omega3d",    "ULTIMATE 4-Tier 3D 512-op/cyc XNOR-Popcount + 256-Way On-Chip Sign-Muon Train (EXAFLOP Wafer!)"),
         ("hypertrain", "4-Tier 3D Bi-Dir Forward+Backward+On-Chip Sign-Muon Training CIM (>1000x H100/B200/WSE-3!)"),
@@ -1699,6 +1713,18 @@ fn cmd_reality_check(args: &[String]) {
             false, // Inference-only
         ),
         (
+            "SiCore-Master16Train (Q14)",
+            vec![
+                "out_rtl_master16/master16_train_cim_pe.sv",
+                "out_rtl_master16/sicore_master16_train.sv",
+            ],
+            "sicore_master16_train",
+            32.0,
+            ArithmeticClass::Ternary158Bit,
+            1.60,
+            ml_pass(HardwareTrainMode::Master16Q14Ste),
+        ),
+        (
             "SiCore-HyperTrain3D (4bM)",
             vec!["out_rtl_ultra_hypertrain3d/sicore_hypertrain3d.sv"],
             "sicore_hypertrain3d",
@@ -1820,12 +1846,26 @@ fn cmd_sparse_10t(args: &[String]) {
         if c_ok { "100% BIT-EXACT" } else { "FAIL" }
     );
 
-    // Export RTL if requested (or default to out_rtl_sparse10t so OpenSTA can measure it right away!)
+    // Export BOTH SiCore-SparseRouter AND SiCore-SparsePodTile (2D PK Top-2 + Dual Hot-Expert CAM!)
     let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_sparse10t".into());
     std::fs::create_dir_all(&out_dir).expect("Create sparse10t RTL dir");
     let sv = emit_sparse_router_sv_package();
     for (fname, src) in &sv {
         std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write sparse SV");
+    }
+    let tile = SiCoreSparsePodTile::build();
+    let tile_rep = analyze_silicon(&tile.circuit);
+    let (pk_ok, cam_ok, tile_cim_ok) = tile.verify_real_transistors();
+    println!(
+        "    PodTile  : {} MOSFETs | 2D PK-Top2=[{}] | Dual Hot-CAM=[{}] | 4x4 1.58b CIM=[{}]",
+        tile_rep.total_transistors,
+        if pk_ok { "100% BIT-EXACT" } else { "FAIL" },
+        if cam_ok { "100% BIT-EXACT" } else { "FAIL" },
+        if tile_cim_ok { "100% BIT-EXACT" } else { "FAIL" }
+    );
+    let tile_sv = emit_sparse_pod_tile_sv_package();
+    for (fname, src) in &tile_sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write sparse tile SV");
     }
 
     // 2. Measure REAL Sky130 Yosys + OpenSTA timing & power if official Sky130 .lib is present!
@@ -1847,9 +1887,10 @@ fn cmd_sparse_10t(args: &[String]) {
             );
             measured_3nm_tops_w = p.est_3nm_tops_per_w;
             println!(
-                "    Sky130   : {} std cells | {:.0} um^2 | OpenSTA {:.1} MHz | {:.2} mW | {:.0} fJ/op ({:.3} TOPS/W on 130nm)",
+                "    Sky130   : {} std cells | {:.0} um^2 | {} {:.1} MHz | {:.2} mW | {:.0} fJ/op ({:.3} TOPS/W on 130nm)",
                 eda.sky130_std_cells,
                 eda.sky130_cell_area_um2,
+                if eda.opensta_used { "OpenSTA" } else { "Yosys-Sky130-Lib" },
                 eda.sky130_fmax_mhz,
                 eda.sky130_total_power_mw,
                 eda.sky130_fj_per_op,
@@ -1898,6 +1939,79 @@ fn cmd_sparse_10t(args: &[String]) {
             ar.layer_router_ns, ar.layer_sram_ns, ar.cold_hbm_mb_per_tok, ar.layer_hbm_ns, ar.layer_compute_ns, ar.layer_comm_ns
         );
     }
+}
+
+fn cmd_master16_train(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-Master16Train: ON-CHIP 16-BIT Q1.14 MASTER + 1.58-BIT STE TRAINING SILICON + 128-WAY SIMD FARM");
+
+    let t_build = Instant::now();
+    let chip = SiCoreMaster16Train::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo = chip.topology3d(opts.foundry, opts.scale.max(2.0));
+    let drc = topo.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 28.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreMaster16Train");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    // 1. Export synthesizable IEEE-1800 SystemVerilog
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_master16".into());
+    std::fs::create_dir_all(&out_dir).expect("Create master16 RTL dir");
+    let sv = emit_master16_train_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write master16 SV");
+    }
+
+    println!("  [1/3] REAL-TRANSISTOR SILICON SIGN-OFF ({}):", opts.foundry.name);
+    println!(
+        "    Silicon  : {} MOSFETs | {} compiled ops | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors, prog.comb_ops.len(), build_ms, compile_ms
+    );
+    println!(
+        "    Physical : 2 Tiers (16x Master16TrainCimPe + TMR Ctrl + 4x ReluQ) | {:.5} mm^2 | ERC=[{}] | DRC=[{}]",
+        topo.footprint_um2() * 1e-6,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if drc.passed { "PASS" } else { "FAIL" }
+    );
+    println!("    RTL      : Exported {} SystemVerilog files -> {}/", sv.len(), out_dir);
+
+    // 2. Multi-Core 128-Way `u128` SIMD Wafer Emulation Farm (`FastSimFarm`)
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    let farm_cycles = 256usize;
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, farm_cycles, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_bus_all(chip.act_west[0], 10);
+        s.set_bus_all(chip.act_west[1], 20);
+        s.set_bus_all(chip.act_west[2], 30);
+        s.set_bus_all(chip.act_west[3], 40);
+    });
+    println!();
+    println!("  [2/3] ZERO-DEP 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    println!(
+        "    Config   : {} threads x 128 SIMD lanes = {} parallel real-transistor chips x {} cycles",
+        farm.num_threads, farm.parallel_chips, farm.cycles_per_chip
+    );
+    println!(
+        "    Speed    : {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec ({:.2} ms total)",
+        farm.aggregate_mhz, farm.billion_tevals_per_sec, farm.elapsed_secs * 1e3
+    );
+
+    // 3. Compare scalar vs 64-way vs 128-way on SiCore-8 for clean apples-to-apples scaling
+    let s8 = SiCore8::build();
+    let s8_prog = CompiledSilicon::compile(&s8.circuit).expect("Compile SiCore8");
+    let s8_farm = FastSimFarm::benchmark_parallel_cycles(&s8_prog, s8.clk, threads, 512, |_tid, s| {
+        s.set_input_all(s8.rst_n, true);
+    });
+    println!();
+    println!("  [3/3] `SiCore-8` (19,600 MOSFETs) 128-WAY MULTI-CORE FARM SCALING:");
+    println!(
+        "    SiCore-8 : {} parallel CPUs ({} threads x 128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec!",
+        s8_farm.parallel_chips, s8_farm.num_threads, s8_farm.aggregate_mhz, s8_farm.billion_tevals_per_sec
+    );
 }
 
 fn cmd_gfx_bench(args: &[String]) {
