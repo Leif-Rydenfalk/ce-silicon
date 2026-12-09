@@ -473,42 +473,49 @@ pub fn emit_zeromul_train_sv_package() -> BTreeMap<String, String> {
 
     files.insert(
         "grad_outer_csd8.sv".into(),
-        r#"// Zero-Multiplier On-Chip Outer-Product Gradient Unit: sat_i8((x4 * dy8) >>> 3) (0 DSP48E2!)
+        r#"// Zero-Multiplier On-Chip Outer-Product Gradient Unit (v2: Direct Signed-CSD Single-Adder, 0 DSP48E2!)
 module grad_outer_csd8 (
     input  logic signed [3:0] x4,
     input  logic signed [7:0] dy8,
     output logic signed [7:0] grad_delta
 );
-    logic        x_neg;
-    logic [3:0]  abs_x;
     /* verilator lint_off UNUSEDSIGNAL */
     logic signed [11:0] prod12;
     /* verilator lint_on UNUSEDSIGNAL */
-    logic signed [11:0] d1, d2, d4, d8, t1, t2, pos_p;
-    logic        t2_sub;
+    logic signed [11:0] d1, d2, d4, d8, nd1, nd2, nd4, nd8, a_term, b_term;
 
-    assign x_neg = x4[3];
-    assign abs_x = x_neg ? (~x4 + 4'd1) : x4;
-    assign d1 = {{4{dy8[7]}}, dy8};
-    assign d2 = {{3{dy8[7]}}, dy8, 1'b0};
-    assign d4 = {{2{dy8[7]}}, dy8, 2'b00};
-    assign d8 = {dy8[7], dy8, 3'b000};
+    assign d1  = {{4{dy8[7]}}, dy8};
+    assign d2  = {{3{dy8[7]}}, dy8, 1'b0};
+    assign d4  = {{2{dy8[7]}}, dy8, 2'b00};
+    assign d8  = {dy8[7], dy8, 3'b000};
+    assign nd1 = -d1;
+    assign nd2 = nd1 <<< 1;
+    assign nd4 = nd1 <<< 2;
+    assign nd8 = nd1 <<< 3;
 
+    // Direct signed 4-bit CSD decomposition: every x4 in [-8,+7] is a_term + b_term in ONE 12-bit adder!
     always_comb begin
-        t1 = 12'sd0; t2 = 12'sd0; t2_sub = 1'b0;
-        case (abs_x)
-            4'd1: begin t1 = d1; end
-            4'd2: begin t1 = d2; end
-            4'd3: begin t1 = d4; t2 = d1; t2_sub = 1'b1; end
-            4'd4: begin t1 = d4; end
-            4'd5: begin t1 = d4; t2 = d1; t2_sub = 1'b0; end
-            4'd6: begin t1 = d8; t2 = d2; t2_sub = 1'b1; end
-            4'd7: begin t1 = d8; t2 = d1; t2_sub = 1'b1; end
-            4'd8: begin t1 = d8; end
-            default: begin t1 = 12'sd0; end
+        a_term = 12'sd0;
+        b_term = 12'sd0;
+        case (x4)
+            4'sd1:  begin a_term = d1;  end
+            4'sd2:  begin a_term = d2;  end
+            4'sd3:  begin a_term = d4;  b_term = nd1; end
+            4'sd4:  begin a_term = d4;  end
+            4'sd5:  begin a_term = d4;  b_term = d1;  end
+            4'sd6:  begin a_term = d8;  b_term = nd2; end
+            4'sd7:  begin a_term = d8;  b_term = nd1; end
+            -4'sd8: begin a_term = nd8; end
+            -4'sd7: begin a_term = nd8; b_term = d1;  end
+            -4'sd6: begin a_term = nd8; b_term = d2;  end
+            -4'sd5: begin a_term = nd4; b_term = nd1; end
+            -4'sd4: begin a_term = nd4; end
+            -4'sd3: begin a_term = nd4; b_term = d1;  end
+            -4'sd2: begin a_term = nd2; end
+            -4'sd1: begin a_term = nd1; end
+            default: begin a_term = 12'sd0; b_term = 12'sd0; end
         endcase
-        pos_p  = t2_sub ? (t1 - t2) : (t1 + t2);
-        prod12 = x_neg ? -pos_p : pos_p;
+        prod12 = a_term + b_term;
 
         if (!prod12[11] && prod12[10])      grad_delta = 8'sd127;
         else if (prod12[11] && !prod12[10]) grad_delta = -8'sd128;
@@ -587,7 +594,7 @@ module sicore_zeromul_train_tile (
             x9       = {x_in[i][7], x_in[i]};
             ax[i]    = x_in[i][7] ? (-x9) : x9;
         end
-        l1_sum = {1'b0, ax[0]} + {1'b0, ax[1]} + {1'b0, ax[2]} + {1'b0, ax[3]};
+        l1_sum = ({1'b0, ax[0]} + {1'b0, ax[1]}) + ({1'b0, ax[2]} + {1'b0, ax[3]});
         for (int i = 0; i < 4; i = i + 1)
             xn_c[i] = l1_lane_norm(x_in[i], l1_sum);
     end
@@ -616,34 +623,41 @@ module sicore_zeromul_train_tile (
     logic signed [7:0]  dy_pipe  [0:3][0:3];
     logic signed [15:0] psum_pipe [0:3][0:3];
 
+    // Exact 4-bit top-nibble STE: (m >= +4096) = ~m[15] & |m[14:12]; (m < -4096) = m[15] & ~&m[14:12]
+    /* verilator lint_off UNUSEDSIGNAL */
     function automatic logic [1:0] ste_trit(input logic signed [15:0] m);
-        if (m >= 16'sd4096)       ste_trit = 2'b01;
-        else if (m < -16'sd4096)  ste_trit = 2'b11;
-        else                      ste_trit = 2'b00;
+        logic is_pos, is_neg;
+        is_pos = (~m[15]) & (m[14] | m[13] | m[12]);
+        is_neg = m[15] & ~(m[14] & m[13] & m[12]);
+        ste_trit = {is_neg, is_pos | is_neg};
     endfunction
+    /* verilator lint_on UNUSEDSIGNAL */
 
+    // Exact Q1.14 saturating update: low 3 bits of gd<<<3 are 0, so add only 13 high bits!
     function automatic logic signed [15:0] sat_add_q14(
         input logic signed [15:0] m,
         input logic signed [7:0]  gd
     );
-        logic signed [16:0] ext;
-        ext = {m[15], m} + {{6{gd[7]}}, gd, 3'b000};
-        if (ext > 17'sd32767)       sat_add_q14 = 16'sd32767;
-        else if (ext < -17'sd32768) sat_add_q14 = -16'sd32768;
-        else                        sat_add_q14 = ext[15:0];
+        logic signed [13:0] hi_ext;
+        hi_ext = {m[15], m[15:3]} + {{6{gd[7]}}, gd};
+        if (hi_ext[13] != hi_ext[12])
+            sat_add_q14 = hi_ext[13] ? -16'sd32768 : 16'sd32767;
+        else
+            sat_add_q14 = {hi_ext[12:0], m[2:0]};
     endfunction
 
-    function automatic logic signed [15:0] trit_mul(
-        input logic [1:0]        trit,
-        input logic signed [7:0] v
+    // Fused 1-adder ternary MAC: pin + (+v | 0 | ~v + 1)
+    function automatic logic signed [15:0] trit_mac(
+        input logic signed [15:0] pin,
+        input logic [1:0]         trit,
+        input logic signed [7:0]  v
     );
-        logic signed [15:0] v16;
-        v16 = {{8{v[7]}}, v};
-        case (trit)
-            2'b01:   trit_mul =  v16;
-            2'b11:   trit_mul = -v16;
-            default: trit_mul = 16'sd0;
-        endcase
+        logic signed [15:0] v16, term;
+        logic               sub_cin;
+        v16      = {{8{v[7]}}, v};
+        sub_cin  = trit[1];
+        term     = trit[0] ? (sub_cin ? ~v16 : v16) : 16'sd0;
+        trit_mac = pin + term + {15'd0, sub_cin};
     endfunction
 
     /* verilator lint_off UNUSEDSIGNAL */
@@ -696,7 +710,7 @@ module sicore_zeromul_train_tile (
                     opv = bwd_mode ? din : ain;
                     act_pipe[r][c]  <= ain;
                     dy_pipe[r][c]   <= din;
-                    psum_pipe[r][c] <= pin + trit_mul(ste_trit(master_w[r][c]), opv);
+                    psum_pipe[r][c] <= trit_mac(pin, ste_trit(master_w[r][c]), opv);
                 end
             end
         end
