@@ -827,8 +827,8 @@ pub fn emit_sparse_pod_tile_sv_package() -> BTreeMap<String, String> {
     files.insert(
         "sicore_sparse_pod_tile.sv".to_string(),
         r#"`timescale 1ns/1ps
-// Synthesizable IEEE-1800 SystemVerilog: SiCore-SparsePodTile
-// True 2D 4x4 Product-Key Top-2 Router + Dual 4-Entry Hot-Expert CAM + 4x4 1.58-Bit Ternary CIM (0 Multipliers!)
+// Synthesizable IEEE-1800 SystemVerilog: SiCore-SparsePodTile v3
+// Exact Single-Level Parallel 2D Product-Key Top-2 Router + Dual 4-Entry Hot-Expert CAM + 4x4 1.58-Bit Ternary CIM (0 Multipliers!)
 module sicore_sparse_pod_tile (
     input  logic        clk,
     input  logic        rst_n,
@@ -849,41 +849,63 @@ module sicore_sparse_pod_tile (
     output logic [1:0]  slot2,
     output logic [63:0] psum_south_flat
 );
-    // 1. Sub-key A Top-2 (4 signed 8-bit scores -> a1, a2)
-    logic signed [7:0] sa0, sa1, sa2, sa3, a01_mx, a01_mn, a23_mx, a23_mn, a1_v, a2_v, ca_a, ca_b;
-    logic [1:0]        a01_mxi, a01_mni, a23_mxi, a23_mni, a1_i, a2_i, ca_ai, ca_bi;
+    // 1. Sub-key A Top-2 via Single-Level Parallel Comparator Tournament (100% tie-break exact!)
+    logic signed [7:0] sa0, sa1, sa2, sa3, a1_v, a2_v;
+    logic [1:0]        a1_i, a2_i;
+    logic ga01, ga02, ga03, ga12, ga13, ga23;
+    logic ga20, ga30, ga21, ga31;
+    logic ta1_0, ta1_1, ta1_2, ta1_3;
+    logic ta2_0, ta2_1, ta2_2, ta2_3;
     assign sa0 = $signed(sa_flat[7:0]);   assign sa1 = $signed(sa_flat[15:8]);
     assign sa2 = $signed(sa_flat[23:16]); assign sa3 = $signed(sa_flat[31:24]);
-    assign a01_mx  = (sa0 >= sa1) ? sa0 : sa1; assign a01_mxi = (sa0 >= sa1) ? 2'd0 : 2'd1;
-    assign a01_mn  = (sa0 >= sa1) ? sa1 : sa0; assign a01_mni = (sa0 >= sa1) ? 2'd1 : 2'd0;
-    assign a23_mx  = (sa2 >= sa3) ? sa2 : sa3; assign a23_mxi = (sa2 >= sa3) ? 2'd2 : 2'd3;
-    assign a23_mn  = (sa2 >= sa3) ? sa3 : sa2; assign a23_mni = (sa2 >= sa3) ? 2'd3 : 2'd2;
-    assign a1_v    = (a01_mx >= a23_mx) ? a01_mx : a23_mx;
-    assign a1_i    = (a01_mx >= a23_mx) ? a01_mxi : a23_mxi;
-    assign ca_a    = (a01_mx >= a23_mx) ? a23_mx : a01_mx;
-    assign ca_ai   = (a01_mx >= a23_mx) ? a23_mxi : a01_mxi;
-    assign ca_b    = (a01_mx >= a23_mx) ? a01_mn : a23_mn;
-    assign ca_bi   = (a01_mx >= a23_mx) ? a01_mni : a23_mni;
-    assign a2_v    = (ca_a >= ca_b) ? ca_a : ca_b;
-    assign a2_i    = (ca_a >= ca_b) ? ca_ai : ca_bi;
+    assign ga01 = (sa0 >= sa1); assign ga02 = (sa0 >= sa2); assign ga03 = (sa0 >= sa3);
+    assign ga12 = (sa1 >= sa2); assign ga13 = (sa1 >= sa3); assign ga23 = (sa2 >= sa3);
+    assign ga20 = (sa2 >= sa0); assign ga30 = (sa3 >= sa0);
+    assign ga21 = (sa2 >= sa1); assign ga31 = (sa3 >= sa1);
 
-    // 2. Sub-key B Top-2 (4 signed 8-bit scores -> b1, b2)
-    logic signed [7:0] sb0, sb1, sb2, sb3, b01_mx, b01_mn, b23_mx, b23_mn, b1_v, b2_v, cb_a, cb_b;
-    logic [1:0]        b01_mxi, b01_mni, b23_mxi, b23_mni, b1_i, b2_i, cb_ai, cb_bi;
+    assign ta1_0 =  ga01 &  ga02 &  ga03;
+    assign ta1_1 = ~ga01 &  ga12 &  ga13;
+    assign ta1_2 = ~ga02 & ~ga12 &  ga23;
+    assign ta1_3 = ~ga03 & ~ga13 & ~ga23;
+
+    assign ta2_0 = (ta1_1 & ~(ga23 ? ga20 : ga30)) | (ta1_2 & ga01 & ga03) | (ta1_3 & ga01 & ga02);
+    assign ta2_1 = (ta1_0 & ~(ga23 ? ga21 : ga31)) | (ta1_2 & ~ga01 & ga13) | (ta1_3 & ~ga01 & ga12);
+    assign ta2_2 = (ta1_0 &  ga23 & ga21)          | (ta1_1 &  ga23 & ga20) | (ta1_3 & ~(ga01 ? ga02 : ga12));
+    assign ta2_3 = (ta1_0 & ~ga23 & ga31)          | (ta1_1 & ~ga23 & ga30) | (ta1_2 & ~(ga01 ? ga03 : ga13));
+
+    assign a1_i  = {ta1_2 | ta1_3, ta1_1 | ta1_3};
+    assign a2_i  = {ta2_2 | ta2_3, ta2_1 | ta2_3};
+    assign a1_v  = $signed(({8{ta1_0}} & sa0) | ({8{ta1_1}} & sa1) | ({8{ta1_2}} & sa2) | ({8{ta1_3}} & sa3));
+    assign a2_v  = $signed(({8{ta2_0}} & sa0) | ({8{ta2_1}} & sa1) | ({8{ta2_2}} & sa2) | ({8{ta2_3}} & sa3));
+
+    // 2. Sub-key B Top-2 via Single-Level Parallel Comparator Tournament (100% tie-break exact!)
+    logic signed [7:0] sb0, sb1, sb2, sb3, b1_v, b2_v;
+    logic [1:0]        b1_i, b2_i;
+    logic gb01, gb02, gb03, gb12, gb13, gb23;
+    logic gb20, gb30, gb21, gb31;
+    logic tb1_0, tb1_1, tb1_2, tb1_3;
+    logic tb2_0, tb2_1, tb2_2, tb2_3;
     assign sb0 = $signed(sb_flat[7:0]);   assign sb1 = $signed(sb_flat[15:8]);
     assign sb2 = $signed(sb_flat[23:16]); assign sb3 = $signed(sb_flat[31:24]);
-    assign b01_mx  = (sb0 >= sb1) ? sb0 : sb1; assign b01_mxi = (sb0 >= sb1) ? 2'd0 : 2'd1;
-    assign b01_mn  = (sb0 >= sb1) ? sb1 : sb0; assign b01_mni = (sb0 >= sb1) ? 2'd1 : 2'd0;
-    assign b23_mx  = (sb2 >= sb3) ? sb2 : sb3; assign b23_mxi = (sb2 >= sb3) ? 2'd2 : 2'd3;
-    assign b23_mn  = (sb2 >= sb3) ? sb3 : sb2; assign b23_mni = (sb2 >= sb3) ? 2'd3 : 2'd2;
-    assign b1_v    = (b01_mx >= b23_mx) ? b01_mx : b23_mx;
-    assign b1_i    = (b01_mx >= b23_mx) ? b01_mxi : b23_mxi;
-    assign cb_a    = (b01_mx >= b23_mx) ? b23_mx : b01_mx;
-    assign cb_ai   = (b01_mx >= b23_mx) ? b23_mxi : b01_mxi;
-    assign cb_b    = (b01_mx >= b23_mx) ? b01_mn : b23_mn;
-    assign cb_bi   = (b01_mx >= b23_mx) ? b01_mni : b23_mni;
-    assign b2_v    = (cb_a >= cb_b) ? cb_a : cb_b;
-    assign b2_i    = (cb_a >= cb_b) ? cb_ai : cb_bi;
+    assign gb01 = (sb0 >= sb1); assign gb02 = (sb0 >= sb2); assign gb03 = (sb0 >= sb3);
+    assign gb12 = (sb1 >= sb2); assign gb13 = (sb1 >= sb3); assign gb23 = (sb2 >= sb3);
+    assign gb20 = (sb2 >= sb0); assign gb30 = (sb3 >= sb0);
+    assign gb21 = (sb2 >= sb1); assign gb31 = (sb3 >= sb1);
+
+    assign tb1_0 =  gb01 &  gb02 &  gb03;
+    assign tb1_1 = ~gb01 &  gb12 &  gb13;
+    assign tb1_2 = ~gb02 & ~gb12 &  gb23;
+    assign tb1_3 = ~gb03 & ~gb13 & ~gb23;
+
+    assign tb2_0 = (tb1_1 & ~(gb23 ? gb20 : gb30)) | (tb1_2 & gb01 & gb03) | (tb1_3 & gb01 & gb02);
+    assign tb2_1 = (tb1_0 & ~(gb23 ? gb21 : gb31)) | (tb1_2 & ~gb01 & gb13) | (tb1_3 & ~gb01 & gb12);
+    assign tb2_2 = (tb1_0 &  gb23 & gb21)          | (tb1_1 &  gb23 & gb20) | (tb1_3 & ~(gb01 ? gb02 : gb12));
+    assign tb2_3 = (tb1_0 & ~gb23 & gb31)          | (tb1_1 & ~gb23 & gb30) | (tb1_2 & ~(gb01 ? gb03 : gb13));
+
+    assign b1_i  = {tb1_2 | tb1_3, tb1_1 | tb1_3};
+    assign b2_i  = {tb2_2 | tb2_3, tb2_1 | tb2_3};
+    assign b1_v  = $signed(({8{tb1_0}} & sb0) | ({8{tb1_1}} & sb1) | ({8{tb1_2}} & sb2) | ({8{tb1_3}} & sb3));
+    assign b2_v  = $signed(({8{tb2_0}} & sb0) | ({8{tb2_1}} & sb1) | ({8{tb2_2}} & sb2) | ({8{tb2_3}} & sb3));
 
     // 2.5. Stage-1 -> Stage-2 40-FF Pipeline Register (cuts Sky130 LTP 53 -> 33, -37.7% critical path!)
     logic signed [7:0] a1_vq, a2_vq, b1_vq, b2_vq;
