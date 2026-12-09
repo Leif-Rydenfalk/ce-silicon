@@ -1,0 +1,22 @@
+{
+  "name": "silicon.validator",
+  "version": "0.2.0",
+  "description": "Zero-dependency pure-Rust transistor-level silicon designer, 3D lightspeed/thermal/PVT/IR-drop/Foundry DRC verifier, SAT formal equivalence prover, Strict Reality Validator (1/2 CV^2 + Sky130/N3E roofline), and IEEE-1800 SystemVerilog RTL exporter.",
+  "runtime": "rust",
+  "binary": "silicon-cli",
+  "entrypoint": "target/release/silicon-cli",
+  "ops": {
+    "ValidateArch": {
+      "argv": ["target/release/silicon-cli", "cell", "ValidateArch"],
+      "description": "Build a real NMOS/PMOS transistor architecture (edge30, hyper-cim, sicore-ai32, sparse-router, master16-train, sicore-resilient, sicore64, ai-int8-tpu) and run ERC, CCC compile, 3-corner PVT + IR-drop, 3D thermal, Foundry DRC, SAT formal proof, and Strict Reality Validator physics checks."
+    },
+    "CompareShotout": {
+      "argv": ["target/release/silicon-cli", "cell", "CompareShotout"],
+      "description": "Run the real-transistor SiCore-Edge30 (1.58b Ternary + W2A8 Sparse MoE) vs HyperCIM / W4A8 / INT8 / FP16 Strict Reality Validator shootout (transistors, MHz, CMOS 1/2 CV^2 pJ/op, thermal/IR-drop, Sky130 & N3E 30-Laptop Kenya Pod roofline tok/s, formal SAT proof)."
+    },
+    "ExportRtl": {
+      "argv": ["target/release/silicon-cli", "cell", "ExportRtl"],
+      "description": "Export clean, synthesizable IEEE-1800 SystemVerilog (.sv) modules and self-checking testbenches (edge30, hyper-cim, sicore-ai32, sparse-router, sparse-pod-tile, master16-train, gfx3d, simgrid, brain-v2) ready for Verilator -Wall, Icarus Verilog, and Yosys Sky130/Xilinx synthesis."
+    }
+  }
+}

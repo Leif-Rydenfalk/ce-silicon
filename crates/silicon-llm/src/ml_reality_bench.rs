@@ -23,6 +23,7 @@ pub enum HardwareTrainMode {
     W4A8Fp32Master,
     BitNet158Fp32Master,
     UltraSparseMoe158Fp32Master,
+    Edge30W2A8SparseMoe,
     Master16Q14Ste,
     HyperTrain4BitMaster,
     Omega1BitAct2BitMaster,
@@ -36,6 +37,7 @@ impl HardwareTrainMode {
             HardwareTrainMode::W4A8Fp32Master => "SiCore-AI32 (W4A8 + FP32 Master)",
             HardwareTrainMode::BitNet158Fp32Master => "SiCore-HyperCIM (1.58b + FP32 Master)",
             HardwareTrainMode::UltraSparseMoe158Fp32Master => "UltraSparse-10T Arch (PK-MoE 1.58b+FP32)",
+            HardwareTrainMode::Edge30W2A8SparseMoe => "SiCore-Edge30 (W2A8 {-1,0,+1,+2} Top-2/4 MoE)",
             HardwareTrainMode::Master16Q14Ste => "SiCore-Master16Train (1.58b + Q1.14 On-Chip)",
             HardwareTrainMode::HyperTrain4BitMaster => "SiCore-HyperTrain3D (1.58b + 4b Master)",
             HardwareTrainMode::Omega1BitAct2BitMaster => "SiCore-Omega3D (1b XNOR + 1b Act + 2b Master)",
@@ -106,6 +108,13 @@ fn quant_w4(w: &[f32]) -> Vec<f32> {
 fn quant_ternary_158(w: &[f32]) -> Vec<f32> {
     let mean_abs = (w.iter().map(|v| v.abs()).sum::<f32>() / (w.len().max(1) as f32)).max(1e-6);
     w.iter().map(|&v| (v / mean_abs).round().clamp(-1.0, 1.0) * mean_abs).collect()
+}
+
+#[inline]
+fn quant_edge30_w2a8(w: &[f32]) -> Vec<f32> {
+    // Exact SiCore-Edge30 zero-multiplier W2A8 hardware code set: {-1, 0, +1, +2} (via a << 1 shift!)
+    let mean_abs = (w.iter().map(|v| v.abs()).sum::<f32>() / (w.len().max(1) as f32)).max(1e-6);
+    w.iter().map(|&v| (v / mean_abs).round().clamp(-1.0, 2.0) * mean_abs).collect()
 }
 
 #[inline]
@@ -185,6 +194,7 @@ impl LinearLayer {
             HardwareTrainMode::BitNet158Fp32Master | HardwareTrainMode::UltraSparseMoe158Fp32Master => {
                 quant_ternary_158(&self.w)
             }
+            HardwareTrainMode::Edge30W2A8SparseMoe => quant_edge30_w2a8(&self.w),
             HardwareTrainMode::Master16Q14Ste => {
                 // Exact 6-gate `Master16TrainCimPe` hardware STE quantizer:
                 //   m >= +4096 -> +1, m < -4096 -> -1, else 0
@@ -236,6 +246,7 @@ impl LinearLayer {
             HardwareTrainMode::W4A8Fp32Master
             | HardwareTrainMode::BitNet158Fp32Master
             | HardwareTrainMode::UltraSparseMoe158Fp32Master
+            | HardwareTrainMode::Edge30W2A8SparseMoe
             | HardwareTrainMode::Master16Q14Ste
             | HardwareTrainMode::HyperTrain4BitMaster => quant_act_int8(x),
             HardwareTrainMode::Omega1BitAct2BitMaster => quant_act_1bit_xnor(x),
@@ -447,6 +458,7 @@ impl RealCausalLm {
                 | HardwareTrainMode::W4A8Fp32Master
                 | HardwareTrainMode::BitNet158Fp32Master
                 | HardwareTrainMode::UltraSparseMoe158Fp32Master
+                | HardwareTrainMode::Edge30W2A8SparseMoe
         ) {
             for v in &mut wo.w { *v *= 0.25; }
             for v in &mut ff2.w { *v *= 0.25; }
@@ -576,6 +588,32 @@ impl RealCausalLm {
                     if val > 0.0 {
                         ff_act[t * d_ff + e_idx] = val;
                         ff_mask[t * d_ff + e_idx] = true;
+                    }
+                }
+            }
+        } else if mode == HardwareTrainMode::Edge30W2A8SparseMoe {
+            // Exact SiCore-Edge30 on-chip Top-2 of 4 expert-bank router gating (50% sparse FFN!)
+            let bank_w = (d_ff / 4).max(1);
+            for t in 0..seq {
+                let row = &ff_pre[t * d_ff..(t + 1) * d_ff];
+                let mut bank_scores = [(0usize, 0.0f32); 4];
+                for b in 0..4 {
+                    let lo = b * bank_w;
+                    let hi = if b == 3 { d_ff } else { ((b + 1) * bank_w).min(d_ff) };
+                    let sum: f32 = row[lo..hi].iter().map(|&v| v.max(0.0)).sum();
+                    bank_scores[b] = (b, sum);
+                }
+                bank_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                let top1 = bank_scores[0].0;
+                let top2 = bank_scores[1].0;
+                for b in [top1, top2] {
+                    let lo = b * bank_w;
+                    let hi = if b == 3 { d_ff } else { ((b + 1) * bank_w).min(d_ff) };
+                    for j in lo..hi {
+                        if row[j] > 0.0 {
+                            ff_act[t * d_ff + j] = row[j];
+                            ff_mask[t * d_ff + j] = true;
+                        }
                     }
                 }
             }
@@ -866,6 +904,7 @@ pub fn run_ml_reality_benchmark(dataset_path: &str, steps: usize) -> Result<Vec<
         HardwareTrainMode::W4A8Fp32Master,
         HardwareTrainMode::BitNet158Fp32Master,
         HardwareTrainMode::UltraSparseMoe158Fp32Master,
+        HardwareTrainMode::Edge30W2A8SparseMoe,
         HardwareTrainMode::Master16Q14Ste,
         HardwareTrainMode::HyperTrain4BitMaster,
         HardwareTrainMode::Omega1BitAct2BitMaster,

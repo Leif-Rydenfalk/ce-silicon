@@ -1,3 +1,4 @@
+mod cell_dispatch;
 use silicon_core::prelude::*;
 use silicon_cpu::{
     benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_brain3d_sv_package, emit_gfx3d_sv_package,
@@ -53,6 +54,8 @@ fn main() {
         "reality-check" | "reality" | "audit" => cmd_reality_check(rest),
         "sparse-10t" | "10t" | "10k" => cmd_sparse_10t(rest),
         "master16-train" | "master16" | "simd128-farm" => cmd_master16_train(rest),
+        "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
+        "cell" => cell_dispatch::cmd_cell(rest),
         "gfx-bench" | "gfx" => cmd_gfx_bench(rest),
         "sim-bench" | "sim" => cmd_sim_bench(rest),
         "brain-sim" | "brain-v2" => cmd_brain_sim(rest),

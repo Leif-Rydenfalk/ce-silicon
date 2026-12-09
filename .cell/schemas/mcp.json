@@ -1,0 +1,55 @@
+{
+  "schema": "ce-dot/mcp@1",
+  "server": "silicon.validator",
+  "tools": [
+    {
+      "name": "silicon_validator_validate_arch",
+      "op": "ValidateArch",
+      "description": "Validate a real NMOS/PMOS transistor silicon architecture (edge30, hyper-cim, sicore-ai32, sparse-router, master16-train, sicore-resilient, sicore64, ai-int8-tpu) across ERC, PVT/IR-drop, 3D thermal, Foundry DRC, SAT formal equivalence proof, and CMOS 1/2 CV^2 physics laws.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "arch": {
+            "type": "string",
+            "default": "edge30",
+            "description": "Architecture ID (edge30 | hyper-cim | sicore-ai32 | sparse-router | master16-train | sicore-resilient | sicore64 | ai-int8-tpu)"
+          },
+          "foundry": {
+            "type": "string",
+            "default": "tsmc-n3e",
+            "description": "Foundry process node (tsmc-n3e | sky130 | intel-18a | cerebras-wse)"
+          }
+        }
+      }
+    },
+    {
+      "name": "silicon_validator_compare_shotout",
+      "op": "CompareShotout",
+      "description": "Run real-transistor SiCore-Edge30 (1.58b Ternary + W2A8 Sparse MoE + on-chip KV-cache + router) vs HyperCIM, W4A8, INT8, and FP16 Strict Reality Validator shootout with Sky130 & N3E 30-Laptop Kenya Pod (450W) roofline tok/s.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "silicon_validator_export_rtl",
+      "op": "ExportRtl",
+      "description": "Export clean synthesizable IEEE-1800 SystemVerilog (.sv) modules and self-checking testbenches for Verilator -Wall, Icarus Verilog, and Yosys.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "arch": {
+            "type": "string",
+            "default": "edge30",
+            "description": "Architecture RTL package (edge30 | hyper-cim | sicore-ai32 | sparse-router | sparse-pod-tile | master16-train | gfx3d | simgrid | brain-v2)"
+          },
+          "out_dir": {
+            "type": "string",
+            "default": "out_rtl_edge30",
+            "description": "Output directory for generated .sv files"
+          }
+        }
+      }
+    }
+  ]
+}
