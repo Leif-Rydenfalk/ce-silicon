@@ -8,12 +8,12 @@
 
 use silicon_core::prelude::*;
 use silicon_cpu::{
-    emit_brain3d_sv_package, emit_edge30_sv_package, emit_gfx3d_sv_package,
-    emit_hyper_cim_sv_package, emit_master16_train_sv_package, emit_simgrid_sv_package,
-    emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package,
+    emit_attn_core_sv_package, emit_brain3d_sv_package, emit_edge30_sv_package,
+    emit_gfx3d_sv_package, emit_hyper_cim_sv_package, emit_master16_train_sv_package,
+    emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package,
     prove_edge30_dual_mode_mul_formal, run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64,
-    SiCoreAi32, SiCoreEdge30, SiCoreHyperCim, SiCoreMaster16Train, SiCoreResilientAi,
-    SiCoreSparseRouter,
+    SiCoreAi32, SiCoreAttnCore, SiCoreEdge30, SiCoreHyperCim, SiCoreMaster16Train,
+    SiCoreResilientAi, SiCoreSparseRouter,
 };
 use silicon_llm::{run_ml_reality_benchmark, HardwareTrainMode};
 use silicon_std::prelude::*;
@@ -290,6 +290,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 32.0, ArithmeticClass::Ternary158Bit, true)
         }
+        "attn-core" | "sicore-attn" | "attn" => {
+            let c = SiCoreAttnCore::build();
+            let t = c.topology3d(foundry, 3.0);
+            (c.circuit, t, 24.0, ArithmeticClass::Ternary158Bit, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -493,6 +498,7 @@ fn cell_export_rtl(payload: &str) {
 
     let sv_files: BTreeMap<String, String> = match arch.to_ascii_lowercase().as_str() {
         "edge30" | "sicore-edge30" => emit_edge30_sv_package(),
+        "attn-core" | "sicore-attn" | "attn" => emit_attn_core_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -556,6 +562,16 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "attn-exp" | "attn" => {
+            let mut b = CircuitBuilder::new("ATTN_EXP2_SHIFT_MUL_130NM");
+            let delta = b.input_bus::<8>("delta");
+            let valid = b.input("valid");
+            let val8 = b.input_bus::<8>("val8");
+            let out = AttnExp2ShiftMul::wire(&mut b, delta, valid, val8);
+            b.output_bus("p_weight", out.p_weight);
+            b.output_bus("pv_term", out.pv_term);
+            b.build()
+        }
         "edge30-pe" | "edge30" => {
             let mut b = CircuitBuilder::new("EDGE30_MOE_PE_130NM");
             let clk = b.input("clk");

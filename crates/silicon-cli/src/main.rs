@@ -1,18 +1,20 @@
 mod cell_dispatch;
 use silicon_core::prelude::*;
 use silicon_cpu::{
-    benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_brain3d_sv_package, emit_gfx3d_sv_package,
-    emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_logwave_sv_package,
-    emit_master16_train_sv_package, emit_omega3d_sv_package, emit_simgrid_sv_package,
-    emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package, emit_xnorpop_sv_package,
-    format_scaling_table, program_collatz, program_factorial_and_sum, program_fibonacci,
-    run_1000x_ai_shootout, run_3d_checkerboard_brain_sim, run_beat_intel_fault_shootout,
-    run_bitwidth_scaling_bench, run_cache_noc_ablation, run_graphics_gpu_benchmark,
-    run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32, AiChipWave3D, Brain3DCheckerboard,
-    Brain3DCheckerboardV2, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D,
-    SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D,
-    SiCoreLogWave, SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi, SiCoreSimGrid3D,
-    SiCoreSparsePodTile, SiCoreSparseRouter, SiCoreXnorPop, WavePipeChip,
+    benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_attn_core_sv_package,
+    emit_brain3d_sv_package, emit_gfx3d_sv_package, emit_hyper_cim_sv_package,
+    emit_hypertrain3d_sv_package, emit_logwave_sv_package, emit_master16_train_sv_package,
+    emit_omega3d_sv_package, emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package,
+    emit_sparse_router_sv_package, emit_xnorpop_sv_package, format_scaling_table,
+    program_collatz, program_factorial_and_sum, program_fibonacci,
+    prove_attn_exp2_shift_mul_formal, run_1000x_ai_shootout, run_3d_checkerboard_brain_sim,
+    run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
+    run_graphics_gpu_benchmark, run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32,
+    AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
+    MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
+    SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreLogWave,
+    SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi, SiCoreSimGrid3D, SiCoreSparsePodTile,
+    SiCoreSparseRouter, SiCoreXnorPop, WavePipeChip,
 };
 use silicon_llm::{
     run_imperfect_silicon_llm_experiment, run_ml_reality_benchmark,
@@ -54,6 +56,7 @@ fn main() {
         "reality-check" | "reality" | "audit" => cmd_reality_check(rest),
         "sparse-10t" | "10t" | "10k" => cmd_sparse_10t(rest),
         "master16-train" | "master16" | "simd128-farm" => cmd_master16_train(rest),
+        "attn-bench" | "attn" | "flash-attn" => cmd_attn_bench(rest),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
         "gfx-bench" | "gfx" => cmd_gfx_bench(rest),
@@ -1367,6 +1370,16 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "attn-exp" | "attn" => {
+            let mut b = CircuitBuilder::new("ATTN_EXP2_SHIFT_MUL_130NM");
+            let delta = b.input_bus::<8>("delta");
+            let valid = b.input("valid");
+            let val8 = b.input_bus::<8>("val8");
+            let out = AttnExp2ShiftMul::wire(&mut b, delta, valid, val8);
+            b.output_bus("p_weight", out.p_weight);
+            b.output_bus("pv_term", out.pv_term);
+            b.build()
+        }
         "edge30-pe" | "edge30" => {
             let mut b = CircuitBuilder::new("EDGE30_MOE_PE_130NM");
             let clk = b.input("clk");
@@ -1680,7 +1693,7 @@ fn cmd_ultra_bench(args: &[String]) {
 
 fn cmd_reality_check(args: &[String]) {
     let (_pos, opts) = parse_opts(args);
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/leifrydenfalk".into());
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let sky130_lib = format!("{home}/.cache/ce-silicon/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib");
     let dataset_path = opts
         .data_file
@@ -1787,6 +1800,18 @@ fn cmd_reality_check(args: &[String]) {
             ],
             "sicore_edge30",
             32.0,
+            ArithmeticClass::Ternary158Bit,
+            2.00,
+            ml_pass(HardwareTrainMode::UltraSparseMoe158Fp32Master),
+        ),
+        (
+            "SiCore-AttnCore (Exp2 PV)",
+            vec![
+                "out_rtl_attn/attn_exp2_shift_mul.sv",
+                "out_rtl_attn/sicore_attn_core.sv",
+            ],
+            "sicore_attn_core",
+            24.0,
             ArithmeticClass::Ternary158Bit,
             2.00,
             ml_pass(HardwareTrainMode::UltraSparseMoe158Fp32Master),
@@ -1966,7 +1991,7 @@ fn cmd_sparse_10t(args: &[String]) {
     }
 
     // 2. Measure REAL Sky130 Yosys + OpenSTA timing & power if official Sky130 .lib is present!
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/leifrydenfalk".into());
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let sky130_lib = format!("{home}/.cache/ce-silicon/sky130/sky130_fd_sc_hd__tt_025C_1v80.lib");
     let sv_file = format!("{out_dir}/sicore_sparse_router.sv");
     let mut measured_3nm_tops_w = 8.3f64; // fallback = previously measured Sky130 OpenSTA HyperCIM
@@ -2036,6 +2061,108 @@ fn cmd_sparse_10t(args: &[String]) {
             ar.layer_router_ns, ar.layer_sram_ns, ar.cold_hbm_mb_per_tok, ar.layer_hbm_ns, ar.layer_compute_ns, ar.layer_comm_ns
         );
     }
+}
+
+fn cmd_attn_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-AttnCore: ZERO-MULTIPLIER FLASHATTENTION (EXP2 SOFTMAX + BARREL-SHIFT P*V + KV-SRAM)");
+
+    let t_build = Instant::now();
+    let chip = SiCoreAttnCore::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(3.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(3.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreAttnCore");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00024,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (attn_ok, kv_ok) = chip.verify_real_transistors();
+
+    println!("  [1/4] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-AttnCore`, ZERO Multipliers):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | ERC=[{}] | DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        so_n3e.corners[0].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[0].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : 4-Scenario Causal FlashAttention=[{}] | Tier-1 KV-SRAM=[{}]",
+        if attn_ok { "100% BIT-EXACT" } else { "FAIL" },
+        if kv_ok { "100% BIT-EXACT" } else { "FAIL" }
+    );
+
+    println!();
+    println!("  [2/4] ZERO-DEP FORMAL SAT ARITHMETIC EQUIVALENCE PROOF (ALL 2^17 = 131,072 INPUTS):");
+    let fp = prove_attn_exp2_shift_mul_formal();
+    println!(
+        "    SAT Proof: Equiv=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Fault-Inject Caught=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/4] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 256, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_bus_all(chip.causal_mask, 0b1111);
+        s.set_bus_all(chip.scores[0], 20);
+        s.set_bus_all(chip.scores[1], 12);
+        s.set_bus_all(chip.v_in[0][0], 15);
+    });
+    println!(
+        "    Speed    : {} parallel chips ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_attn".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_attn dir");
+    let sv = emit_attn_core_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write attn SV");
+    }
+    println!();
+    println!("  [4/4] EXPORTED {} IEEE-1800 SystemVerilog files -> {}/", sv.len(), out_dir);
 }
 
 fn cmd_master16_train(args: &[String]) {

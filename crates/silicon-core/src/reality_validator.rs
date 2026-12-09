@@ -291,55 +291,44 @@ pub fn run_real_sky130_yosys_opensta(
         } else {
             Err(format!("OpenSTA failed:\n{}", String::from_utf8_lossy(&o.stderr)))
         }
-    } else {
-        // Try real OpenSTA on `debian` with fast 5s timeout; fall back cleanly to local Yosys Sky130 .lib if offline!
+    } else if let Ok(host) = std::env::var("CE_OPENSTA_HOST") {
+        // Optional remote OpenSTA host configured via `CE_OPENSTA_HOST` (zero hardcoded hosts/paths!)
         let remote_gate = format!("/tmp/ce_real_sky130_{top_module}.v");
         let remote_tcl = format!("/tmp/ce_sta_{top_module}.tcl");
         let tcl_local = format!("/tmp/ce_sta_{top_module}.tcl");
+        let remote_lib = std::env::var("CE_OPENSTA_LIB")
+            .unwrap_or_else(|_| "$env(HOME)/sky130_official/sky130_fd_sc_hd__tt_025C_1v80.lib".into());
         let tcl_body = sta_tcl
-            .replace("__LIB_PATH__", "/home/asdfghj/sky130_official/sky130_fd_sc_hd__tt_025C_1v80.lib")
+            .replace("__LIB_PATH__", &remote_lib)
             .replace("__GATE_V__", &remote_gate);
         std::fs::write(&tcl_local, tcl_body).map_err(|e| format!("Write STA tcl failed: {e}"))?;
 
-        // Try direct Tailscale `debian-ts` first (skips 4s LAN probe), then `debian`; fall back cleanly to local Yosys Sky130 .lib!
-        let mut active_host: Option<&str> = None;
-        for host in ["debian-ts", "debian"] {
-            let mut args = vec![
+        let target = format!("{host}:/tmp/");
+        let scp_ok = Command::new("scp")
+            .args([
                 "-q",
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=6",
                 "-o", "ServerAliveInterval=5",
                 "-o", "ServerAliveCountMax=2",
-            ];
-            if host == "debian-ts" {
-                args.extend(["-o", "ProxyCommand=none"]);
-            }
-            let target = format!("{host}:/tmp/");
-            args.extend([gate_v.as_str(), tcl_local.as_str(), target.as_str()]);
-            if Command::new("scp")
-                .args(&args)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            {
-                active_host = Some(host);
-                break;
-            }
-        }
-        if let Some(host) = active_host {
-            let mut args = vec![
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=6",
-                "-o", "ServerAliveInterval=5",
-                "-o", "ServerAliveCountMax=2",
-            ];
-            if host == "debian-ts" {
-                args.extend(["-o", "ProxyCommand=none"]);
-            }
+                &gate_v,
+                &tcl_local,
+                target.as_str(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if scp_ok {
             let cmd = format!("/usr/local/bin/sta -no_init {remote_tcl}");
-            args.extend([host, cmd.as_str()]);
             let o = Command::new("ssh")
-                .args(&args)
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=6",
+                    "-o", "ServerAliveInterval=5",
+                    "-o", "ServerAliveCountMax=2",
+                    host.as_str(),
+                    cmd.as_str(),
+                ])
                 .output()
                 .map_err(|e| format!("ssh {host} sta failed: {e}"))?;
             if o.status.success() {
@@ -348,8 +337,10 @@ pub fn run_real_sky130_yosys_opensta(
                 Err("remote OpenSTA returned non-zero".into())
             }
         } else {
-            Err("debian OpenSTA host unreachable".into())
+            Err("configured CE_OPENSTA_HOST unreachable".into())
         }
+    } else {
+        Err("local OpenSTA not found; using Yosys Sky130 .lib fallback".into())
     };
 
     let (opensta_used, arrival_ns, internal_w, switching_w, leakage_w, total_w) = match sta_result {

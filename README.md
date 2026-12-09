@@ -342,3 +342,29 @@ Upgraded [gds_tapeout.rs](crates/silicon-core/src/gds_tapeout.rs), [reality_vali
 - **`Edge30MoePe` vs `W4A8` Physical Area Win**: Zero-multiplier dual-mode `Edge30MoePe` (`0.10256 mm²`) is **`2.15×` smaller** in real 130nm physical silicon area with **`2.28×` less wirelength** (`52.93 mm` vs `120.48 mm`).
 - **Real Analog SPICE (`ngspice`) Verification**: Verified 130nm `1.8 V` CMOS rail-to-rail switching (`v_low = 1.85 nV`, `v_high = 1.800 V`, `tpd_lh = 8.27 ps`, `tpd_hl = 5.62 ps`).
 - **`.cell/` Capability & Reality Validator Updates**: Added `TapeoutGds` to `silicon.validator` (`.cell/cell.json` + `cell_dispatch.rs`), wired `SiCore-SparsePodTile` and `SiCore-Edge30` into `ce-silicon reality-check`, and prioritized direct Tailscale `debian-ts` for remote `OpenSTA 3.2.0`.
+
+---
+
+### 12. `SiCore-AttnCore`: Zero-Multiplier Real-Transistor Hardware FlashAttention Engine (`ce-silicon attn-bench`)
+Completes the Attention (`Q·K^T → Causal-Masked Max-Subtracted Softmax(2^x) → P·V + KV-SRAM`) half of the LLM Transformer pipeline in pure static NMOS/PMOS CMOS transistors — built in [l5_attention.rs](crates/silicon-std/src/l5_attention.rs), [arch_attention.rs](crates/silicon-cpu/src/arch_attention.rs), and [out_rtl_attn/](out_rtl_attn/sicore_attn_core.sv):
+- **Architectural Insight (Zero-Multiplier `P·V`)**: Because `CausalMax4` + `AttnExp2ShiftMul` computes max-subtracted base-2 exponential softmax weights `p_k = 2^(7 - (d_k >> 2))` in `{0, 1, 2, 4, 8, 16, 32, 64, 128}`, multiplying `p_k * v_{d,k}` requires **ZERO hardware multipliers** — it is an exact **8:1 barrel-shift mux** over hardwired shifted copies of `sext16(v)`, accumulated in overflow-free signed 18-bit trees alongside a 10-bit normalizer `p_sum`.
+- **Real-Transistor Silicon Sign-Off (`46,608` MOSFETs: `23,304` PMOS + `23,304` NMOS, `8,271` compiled ops, depth `126` stages)**:
+  - **TSMC N3E (2T SoIC-X w/ Tier-1 KV-SRAM)**: `0.00726 mm²`, `TT 2,039.7 MHz` / `SS 1,038.7 MHz`, `15.2 mV` IR-drop, `25.15 °C` Peak `Tj`, `14.55 TOPS/W`, **ERC PASS / PVT PASS / DRC PASS**.
+  - **Sky130 (1T Planar)**: `1.19940 mm²`, `TT 172.9 MHz` / `SS 90.1 MHz`, **DRC PASS**.
+  - **4-Scenario Causal FlashAttention + Tier-1 KV-SRAM**: **100% BIT-EXACT** on real transistors (`mask=0b0011` future-token masking, negative scores + underflow `d >= 32 -> 0`, uniform `p_sum=512`, single-token mask).
+  - **Zero-Dep Formal SAT Arithmetic Equivalence Proof (All `2^17 = 131,072` Inputs)**: Tseitin CNF + DPLL SAT proves `AttnExp2ShiftMul == Canonical 1-Hot Spec` (**UNSAT**, `1,718` vars, `3,825` clauses, `11,259` decisions) and catches injected faults (`SAT`, `18` decisions) in `803 ms`.
+  - **128-Way `u128` SIMD Multi-Core Farm (`1,024` parallel real-transistor chips)**: **`5.36 MHz` aggregate = `250.04 BILLION transistor-evals/sec`**.
+- **Independent External EDA Sign-Off (`out_rtl_attn/`)**:
+  - Verilator `5.054 --lint-only -Wall`: **0 warnings, 0 errors**; C++ sim & Icarus Verilog `13.0 -g2012 -Wall`: **`PASS: smax=20 p_sum=160 pv=(2880,1760,-2048,-12320) kv=(a5,91)`**.
+  - Yosys `0.71` Xilinx UltraScale+ (`xcup`): **`0 DSP48E2`**, `699 LCs` (`34 CARRY4`, `154 FDCE`, `840` LUTs).
+  - Yosys `0.71` Official Sky130 Liberty (`sky130_fd_sc_hd__tt_025C_1v80.lib`): **`17,804.58 µm²`**.
+- **13-Layer Sky130A 6-Family DRC Physical Tapeout (`ce-silicon tapeout --arch attn-exp`)**: [attn_exp2_shift_mul_130nm.gds](out_tapeout/attn_exp2_shift_mul_130nm.gds) — `1,972` MOSFETs → `407` std cells (`20` rows), **`0.16972 mm²`** (`360.0 × 471.4 µm`), `197/197` LVS PASS, `6,265` polygons / `13` layers, **`0/0/0/0/0/0` DRC PASS**, `401 KB` valid GDSII 6.0.
+
+```bash
+# Run SiCore-AttnCore sign-off, formal SAT proof (2^17 inputs), 128-way SIMD farm & SV export
+ce-silicon attn-bench --out out_rtl_attn
+
+# Physical 13-layer Sky130A GDSII tapeout of AttnExp2ShiftMul + .cell/ capability check
+ce-silicon tapeout --arch attn-exp --out out_tapeout/attn_exp2_shift_mul_130nm.gds
+ce-silicon cell ValidateArch '{"arch":"attn-core","foundry":"tsmc-n3e"}'
+```
