@@ -5,16 +5,16 @@ use silicon_cpu::{
     emit_brain3d_sv_package, emit_gfx3d_sv_package, emit_hyper_cim_sv_package,
     emit_hypertrain3d_sv_package, emit_logwave_sv_package, emit_master16_train_sv_package,
     emit_omega3d_sv_package, emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package,
-    emit_sparse_router_sv_package, emit_xnorpop_sv_package, format_scaling_table,
-    program_collatz, program_factorial_and_sum, program_fibonacci,
-    prove_attn_exp2_shift_mul_formal, run_1000x_ai_shootout, run_3d_checkerboard_brain_sim,
+    emit_sparse_router_sv_package, emit_transformer_tile_sv_package, emit_xnorpop_sv_package,
+    format_scaling_table, program_collatz, program_factorial_and_sum, program_fibonacci,
+    prove_attn_exp2_shift_mul_formal, prove_sat_res_add8_formal, run_1000x_ai_shootout, run_3d_checkerboard_brain_sim,
     run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
     run_graphics_gpu_benchmark, run_physics_sim_benchmark, AiChipInt8Tpu, AiChipScalar32,
     AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
     MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
     SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreLogWave,
     SiCoreMaster16Train, SiCoreOmega3D, SiCoreResilientAi, SiCoreSimGrid3D, SiCoreSparsePodTile,
-    SiCoreSparseRouter, SiCoreXnorPop, WavePipeChip,
+    SiCoreSparseRouter, SiCoreTransformerTile, SiCoreXnorPop, WavePipeChip,
 };
 use silicon_llm::{
     run_imperfect_silicon_llm_experiment, run_ml_reality_benchmark,
@@ -57,6 +57,7 @@ fn main() {
         "sparse-10t" | "10t" | "10k" => cmd_sparse_10t(rest),
         "master16-train" | "master16" | "simd128-farm" => cmd_master16_train(rest),
         "attn-bench" | "attn" | "flash-attn" => cmd_attn_bench(rest),
+        "transformer-bench" | "transformer" | "tx-tile" => cmd_transformer_bench(rest),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
         "gfx-bench" | "gfx" => cmd_gfx_bench(rest),
@@ -1370,6 +1371,17 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "norm-res" | "recip-norm" => {
+            let mut b = CircuitBuilder::new("POW2_RECIP_NORM18_RES_130NM");
+            let num18 = b.input_bus::<18>("num18");
+            let den10 = b.input_bus::<10>("den10");
+            let x_in = b.input_bus::<8>("x_in");
+            let norm8 = Pow2RecipNorm18::wire(&mut b, num18, den10).out8;
+            let h_out = SatResAdd8::wire(&mut b, x_in, norm8).sum;
+            b.output_bus("norm8", norm8);
+            b.output_bus("h_out", h_out);
+            b.build()
+        }
         "attn-exp" | "attn" => {
             let mut b = CircuitBuilder::new("ATTN_EXP2_SHIFT_MUL_130NM");
             let delta = b.input_bus::<8>("delta");
@@ -2061,6 +2073,93 @@ fn cmd_sparse_10t(args: &[String]) {
             ar.layer_router_ns, ar.layer_sram_ns, ar.cold_hbm_mb_per_tok, ar.layer_hbm_ns, ar.layer_compute_ns, ar.layer_comm_ns
         );
     }
+}
+
+fn cmd_transformer_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-TransformerTile: COMPLETE END-TO-END REAL-TRANSISTOR TRANSFORMER LAYER (0 MUL, 0 DIV!)");
+
+    let t_build = Instant::now();
+    let chip = SiCoreTransformerTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(3.2));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreTransformerTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00024,
+    );
+    let (ok, anorm, hattn, yout) = chip.verify_end_to_end_real_transistors();
+
+    println!("  [1/4] END-TO-END REAL-TRANSISTOR TRANSFORMER LAYER SIGN-OFF (FlashAttn + Norm + Res1 + Top-2 MoE FFN + Res2 + KV-SRAM):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | ERC=[{}] | DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        so_n3e.corners[0].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Pipeline : End-to-End=[{}] | AttnNorm={:?} -> h_attn={:?} -> y_out={:?}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        anorm,
+        hattn,
+        yout
+    );
+
+    println!();
+    println!("  [2/4] ZERO-DEP FORMAL SAT EQUIVALENCE PROOF (`SatResAdd8`, ALL 2^16 = 65,536 PAIRS):");
+    let fp = prove_sat_res_add8_formal();
+    println!(
+        "    SAT Proof: Equiv=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Fault Caught=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/4] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_bus_all(chip.causal_mask, 0b0011);
+        s.set_bus_all(chip.x_in[0], 5);
+    });
+    println!(
+        "    Speed    : {} parallel full Transformer layers ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_transformer".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_transformer dir");
+    let sv = emit_transformer_tile_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write transformer SV");
+    }
+    println!();
+    println!("  [4/4] EXPORTED {} IEEE-1800 SystemVerilog files -> {}/", sv.len(), out_dir);
 }
 
 fn cmd_attn_bench(args: &[String]) {

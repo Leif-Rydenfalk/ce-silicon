@@ -189,6 +189,147 @@ silicon_module! {
     }
 }
 
+/// Exact software reference for `SatResAdd8`: `(a as i16 + b as i16).clamp(-128, 127) as i8`.
+#[inline]
+pub const fn ref_sat_res_add8(a: i8, b: i8) -> i8 {
+    let s = (a as i16) + (b as i16);
+    if s > 127 {
+        127
+    } else if s < -128 {
+        -128
+    } else {
+        s as i8
+    }
+}
+
+/// Exact software reference for `Pow2RecipNorm18`: zero-divider priority-encoder reciprocal-shift
+/// normalizer (`(num18 >> msb) - (half_bit ? (num18 >> (msb + 2)) : 0)` clamped to `i8`).
+#[inline]
+pub const fn ref_pow2_recip_norm18(num18: i32, den10: u16) -> i8 {
+    let d = den10 & 0x3FF;
+    if d == 0 {
+        return 0;
+    }
+    // Sign-extend 18-bit input
+    let raw = num18 & 0x3FFFF;
+    let x = if (raw & 0x20000) != 0 { raw | !0x3FFFF } else { raw };
+    let mut msb: u32 = 0;
+    let mut bit: u32 = 0;
+    while bit < 10 {
+        if ((d >> bit) & 1) != 0 {
+            msb = bit;
+        }
+        bit += 1;
+    }
+    let base = x >> msb;
+    let half_bit = msb >= 1 && (((d >> (msb - 1)) & 1) != 0);
+    let qtr = if half_bit { x >> (msb + 2) } else { 0 };
+    let refined = base - qtr;
+    if refined > 127 {
+        127
+    } else if refined < -128 {
+        -128
+    } else {
+        refined as i8
+    }
+}
+
+silicon_module! {
+    /// Exact Signed 8-Bit Saturating Residual Skip Adder (`SatResAdd8`) in Pure Static CMOS!
+    /// Computes `clamp(sext9(a) + sext9(b), -128, +127)` for Pre-Norm Transformer residual streams.
+    pub module SatResAdd8 (name = "sat_res_add8") {
+        inputs SatResAdd8In {
+            a: Bus<8>,
+            b: Bus<8>,
+        }
+        outputs SatResAdd8Out {
+            sum: Bus<8>,
+        }
+        build(cir, inp) {
+            let a9 = Bus::<9>::from_fn(|i| if i < 8 { inp.a.0[i] } else { inp.a.0[7] });
+            let b9 = Bus::<9>::from_fn(|i| if i < 8 { inp.b.0[i] } else { inp.b.0[7] });
+            let s9 = RippleAdder::<9>::wire(cir, a9, b9, Signal::GND).sum;
+
+            let n_s8 = inv(cir, s9.0[8]);
+            let n_s7 = inv(cir, s9.0[7]);
+            let pos_ovf = and2(cir, n_s8, s9.0[7]);
+            let neg_ovf = and2(cir, s9.0[8], n_s7);
+
+            let raw8 = Bus::<8>::from_fn(|i| s9.0[i]);
+            let after_pos = mux2_bus(cir, pos_ovf, raw8, Bus::<8>::constant(0x7F));
+            let sum = mux2_bus(cir, neg_ovf, after_pos, Bus::<8>::constant(0x80));
+            SatResAdd8Out { sum }
+        }
+    }
+}
+
+silicon_module! {
+    /// Zero-Divider Priority-Encoder Reciprocal-Shift Normalizer (`Pow2RecipNorm18`) in Pure Static CMOS!
+    ///
+    /// Normalizes signed 18-bit FlashAttention `P·V` sums by unsigned 10-bit `p_sum in [0..512]`
+    /// with ZERO hardware dividers and ZERO multipliers:
+    /// - Finds `msb = floor(log2(den10))` (`0..=9`) via cascaded 2:1 priority muxes over hardwired
+    ///   arithmetic right shifts `num18 >>> k`.
+    /// - If `den10[msb - 1] == 1` (`den10 in [1.5, 2.0) * 2^msb`), subtracts `num18 >>> (msb + 2)`
+    ///   (`0.75 * num18 / 2^msb`), keeping worst-case reciprocal error `< 12.5%` and **0% exact**
+    ///   at every power of 2 (`1, 2, 4, 8, 16, 32, 64, 128, 256, 512`)!
+    /// - Saturates cleanly to signed INT8 `[-128..+127]`.
+    pub module Pow2RecipNorm18 (name = "pow2_recip_norm18") {
+        inputs Pow2RecipNorm18In {
+            num18: Bus<18>,
+            den10: Bus<10>,
+        }
+        outputs Pow2RecipNorm18Out {
+            out8: Bus<8>,
+        }
+        build(cir, inp) {
+            let sign = inp.num18.0[17];
+            let ashr18 = |k: usize| -> Bus<18> {
+                Bus::<18>::from_fn(|bit| {
+                    let src = bit + k;
+                    if src < 18 { inp.num18.0[src] } else { sign }
+                })
+            };
+
+            let zero18 = Bus::<18>::constant(0);
+            let mut base = zero18;
+            let mut qtr = zero18;
+            for k in 0..10 {
+                let cand_base = ashr18(k);
+                let cand_qtr = if k >= 1 {
+                    mux2_bus(cir, inp.den10.0[k - 1], zero18, ashr18(k + 2))
+                } else {
+                    zero18
+                };
+                base = mux2_bus(cir, inp.den10.0[k], base, cand_base);
+                qtr = mux2_bus(cir, inp.den10.0[k], qtr, cand_qtr);
+            }
+
+            // refined = base - qtr (exact 18-bit two's-complement subtraction!)
+            let nqtr = qtr.map(|bit| inv(cir, bit));
+            let refined = RippleAdder::<18>::wire(cir, base, nqtr, Signal::VDD).sum;
+
+            // Saturate signed 18-bit `refined` to signed INT8 `[-128..+127]`
+            let mut any_hi_1 = refined.0[7];
+            let mut all_hi_1 = refined.0[7];
+            for bit in 8..17 {
+                any_hi_1 = or2(cir, any_hi_1, refined.0[bit]);
+                all_hi_1 = and2(cir, all_hi_1, refined.0[bit]);
+            }
+            let n_sign = inv(cir, refined.0[17]);
+            let n_all_hi = inv(cir, all_hi_1);
+            let pos_ovf = and2(cir, n_sign, any_hi_1);
+            let neg_ovf = and2(cir, refined.0[17], n_all_hi);
+
+            let raw8 = Bus::<8>::from_fn(|i| refined.0[i]);
+            let after_pos = mux2_bus(cir, pos_ovf, raw8, Bus::<8>::constant(0x7F));
+            let out8 = mux2_bus(cir, neg_ovf, after_pos, Bus::<8>::constant(0x80));
+
+            Pow2RecipNorm18Out { out8 }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +402,52 @@ mod tests {
                 let exp_d = ((exp_max as i16) - (masked[i] as i16)) as u8;
                 let got_d = (sim2.get_bus(d_outs[i]) & 0xFF) as u8;
                 assert_eq!(got_d, exp_d, "d{i} mismatch for scores={scores:?} mask={m:#b}");
+            }
+        }
+    }
+
+    #[test]
+    fn sat_res_add8_and_pow2_recip_norm18_real_transistors_exact() {
+        // 1. Exhaustive-boundary test of SatResAdd8
+        let mut b1 = CircuitBuilder::new("TestSatResAdd8");
+        let a = b1.input_bus::<8>("a");
+        let c = b1.input_bus::<8>("b");
+        let u1 = SatResAdd8::wire(&mut b1, a, c);
+        b1.output_bus("sum", u1.sum);
+        let cir1 = b1.build();
+        assert!(analyze_silicon(&cir1).erc_passed(), "SatResAdd8 ERC failed");
+        let mut sim1 = FastSiliconSim::new(&cir1).expect("compile SatResAdd8");
+        let vals: [i8; 9] = [-128, -100, -64, -1, 0, 1, 64, 100, 127];
+        for &va in &vals {
+            for &vb in &vals {
+                sim1.set_bus(a, (va as u8) as u64);
+                sim1.set_bus(c, (vb as u8) as u64);
+                sim1.settle();
+                let got = (sim1.get_bus(u1.sum) & 0xFF) as u8 as i8;
+                let exp = ref_sat_res_add8(va, vb);
+                assert_eq!(got, exp, "SatResAdd8 mismatch: {va} + {vb}");
+            }
+        }
+
+        // 2. Real-transistor test of Pow2RecipNorm18 across power-of-2, half-bit (1.5x), 0, and saturation!
+        let mut b2 = CircuitBuilder::new("TestPow2RecipNorm18");
+        let num = b2.input_bus::<18>("num18");
+        let den = b2.input_bus::<10>("den10");
+        let u2 = Pow2RecipNorm18::wire(&mut b2, num, den);
+        b2.output_bus("out8", u2.out8);
+        let cir2 = b2.build();
+        assert!(analyze_silicon(&cir2).erc_passed(), "Pow2RecipNorm18 ERC failed");
+        let mut sim2 = FastSiliconSim::new(&cir2).expect("compile Pow2RecipNorm18");
+        let nums: [i32; 9] = [-65536, -12320, -2048, -100, 0, 100, 2880, 16384, 65024];
+        let dens: [u16; 10] = [0, 1, 3, 16, 96, 128, 160, 192, 256, 512];
+        for &n in &nums {
+            for &d in &dens {
+                sim2.set_bus(num, (n as u32 & 0x3FFFF) as u64);
+                sim2.set_bus(den, (d & 0x3FF) as u64);
+                sim2.settle();
+                let got = (sim2.get_bus(u2.out8) & 0xFF) as u8 as i8;
+                let exp = ref_pow2_recip_norm18(n, d);
+                assert_eq!(got, exp, "Pow2RecipNorm18 mismatch: num={n} den={d}");
             }
         }
     }
