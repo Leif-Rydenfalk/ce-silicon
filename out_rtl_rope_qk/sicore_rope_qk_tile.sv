@@ -1,7 +1,11 @@
-// SiCore-RoPEQKTile v3: Deep-Pipelined Raw (Q, K, V) -> CORDIC RoPE -> 4-Slot K-Cache ->
-// Stage 1A (16x Single-Adder CSD -> csd_p_q) -> Stage 1B (p01_q/p23_q) -> Stage 1C (score_r) ->
-// Stage 2A (CausalMax4 + delta -> active_q/sh_q) -> Stage 2B (PV-Tree || p_sum+1-Hot) -> Pow2RecipNorm18 + Res
-// Exact 6-tick fit inside unmodified tb_sicore_rope_qk_tile.sv & sim_main.cpp (0 DSP48E2!)
+// SiCore-RoPEQKTile v4: Balanced 6-Tick Zero-Violation Deep Pipeline (0 DSP48E2!)
+// - Stage 0 (Tick 1): Hardware-Shared CORDIC RoPE v4 (3+3+4 Prefix CSel + 3:2 CSA) -> rq_r / k_slot
+// - Stage 1A (Tick 2): 16x Single-Adder CSD -> csd_p_q
+// - Stage 1B (Tick 3): Fused 4:2 CSA + 14-bit CPA + O(1) sat_i11 -> score_r (saves 104 FFs + frees 1 stage!)
+// - Stage 2A (Tick 4): Single-Level 12-Diff Parallel CausalMax4 + delta -> active_q, sh_q
+// - Stage 2B (Tick 5): 4:2 CSA 18-bit PV-Tree || 4:2 CSA p_sum + 1-Hot -> pv_q, p_sum_q, oh_q, qtr_q
+// - Stage 3A (Tick 6): Exact 10-bit Pow2RecipNorm (|pv_q>>>m|<=256!) -> registered an_q, x_d2
+// - Stage 3B (Comb):   1-XOR SatResAdd8(x_d2, an_q) -> h_attn_flat (exact 6-tick fit!)
 module sicore_rope_qk_tile (
     input  logic        clk,
     input  logic        rst_n,
@@ -50,15 +54,10 @@ module sicore_rope_qk_tile (
         end
     end
 
-    // Stage 1A: 16x Single-Adder Zero-Multiplier 2-Term CSD Products -> Pipeline Regs (`csd_p_q`)
-    // Stage 1B: Pairwise 13-Bit Partial Sums (`qk_p01_q`, `qk_p23_q`)
-    // Stage 1C: Final 14-Bit Q*K^T Sum + Saturating Score Register (`score_r`)
+    // Stage 1A: 16x Single-Adder CSD Products -> csd_p_q
+    // Stage 1B: Fused 4:2 CSA + 14-Bit CPA + O(1) sat_i11 -> score_r (saves 104 FFs!)
     logic signed [11:0] csd_p [0:3][0:3];
     logic signed [11:0] csd_p_q [0:3][0:3];
-    logic signed [12:0] qk_p01_c [0:3];
-    logic signed [12:0] qk_p23_c [0:3];
-    logic signed [12:0] qk_p01_q [0:3];
-    logic signed [12:0] qk_p23_q [0:3];
     logic signed [7:0]  score_r [0:3];
     genvar gk, gd;
     generate
@@ -73,18 +72,26 @@ module sicore_rope_qk_tile (
         end
     endgenerate
 
-    function automatic logic signed [7:0] sat_i11(input logic signed [10:0] v);
-        if (v > 11'sd127)       sat_i11 = 8'sd127;
-        else if (v < -11'sd128) sat_i11 = -8'sd128;
-        else                    sat_i11 = v[7:0];
+    function automatic logic signed [7:0] sat_i11_fast(input logic signed [10:0] v);
+        logic pos_ovf, neg_ovf;
+        pos_ovf = ~v[10] & (|v[9:7]);
+        neg_ovf =  v[10] & ~(&v[9:7]);
+        sat_i11_fast = pos_ovf ? 8'sd127 : (neg_ovf ? -8'sd128 : v[7:0]);
     endfunction
 
     logic signed [13:0] qk_sum [0:3];
     always_comb begin
         for (int k = 0; k < 4; k = k + 1) begin
-            qk_p01_c[k] = {csd_p_q[k][0][11], csd_p_q[k][0]} + {csd_p_q[k][1][11], csd_p_q[k][1]};
-            qk_p23_c[k] = {csd_p_q[k][2][11], csd_p_q[k][2]} + {csd_p_q[k][3][11], csd_p_q[k][3]};
-            qk_sum[k]   = {qk_p01_q[k][12], qk_p01_q[k]} + {qk_p23_q[k][12], qk_p23_q[k]};
+            logic [13:0] a, b, c, d, s1, c1, s2, c2;
+            a  = {{2{csd_p_q[k][0][11]}}, csd_p_q[k][0]};
+            b  = {{2{csd_p_q[k][1][11]}}, csd_p_q[k][1]};
+            c  = {{2{csd_p_q[k][2][11]}}, csd_p_q[k][2]};
+            d  = {{2{csd_p_q[k][3][11]}}, csd_p_q[k][3]};
+            s1 = a ^ b ^ c;
+            c1 = {((a[12:0] & b[12:0]) | (a[12:0] & c[12:0]) | (b[12:0] & c[12:0])), 1'b0};
+            s2 = s1 ^ c1 ^ d;
+            c2 = {((s1[12:0] & c1[12:0]) | (s1[12:0] & d[12:0]) | (c1[12:0] & d[12:0])), 1'b0};
+            qk_sum[k] = $signed(s2 + c2);
         end
     end
 
@@ -93,24 +100,23 @@ module sicore_rope_qk_tile (
             for (int k = 0; k < 4; k = k + 1) begin
                 for (int d = 0; d < 4; d = d + 1)
                     csd_p_q[k][d] <= 12'sd0;
-                qk_p01_q[k] <= 13'sd0;
-                qk_p23_q[k] <= 13'sd0;
-                score_r[k]  <= 8'sd0;
+                score_r[k] <= 8'sd0;
             end
         end else begin
             for (int k = 0; k < 4; k = k + 1) begin
                 for (int d = 0; d < 4; d = d + 1)
                     csd_p_q[k][d] <= csd_p[k][d];
-                qk_p01_q[k] <= qk_p01_c[k];
-                qk_p23_q[k] <= qk_p23_c[k];
-                score_r[k]  <= sat_i11(qk_sum[k][13:3]);
+                score_r[k] <= sat_i11_fast(qk_sum[k][13:3]);
             end
         end
     end
 
-    // Stage 2A: CausalMax4 + Exp2 Shift-Amount Pipeline Register (4-way p_sum moved to Stage 2B!)
+    // Stage 2A (Tick 4): Single-Level 12-Diff Parallel CausalMax4 + delta -> active_q, sh_q
     logic signed [7:0] ms [0:3];
-    logic signed [7:0] m01, m23, s_max;
+    logic signed [8:0] df01, df02, df03, df12, df13, df23;
+    logic        [7:0] df10, df20, df30, df21, df31, df32;
+    logic ge01, ge02, ge03, ge12, ge13, ge23;
+    logic w0, w1, w2, w3;
     /* verilator lint_off UNUSEDSIGNAL */
     logic [7:0] delta [0:3];
     /* verilator lint_on UNUSEDSIGNAL */
@@ -121,13 +127,34 @@ module sicore_rope_qk_tile (
     always_comb begin
         for (int k = 0; k < 4; k = k + 1)
             ms[k] = causal_mask[k] ? score_r[k] : -8'sd128;
-        m01   = (ms[0] >= ms[1]) ? ms[0] : ms[1];
-        m23   = (ms[2] >= ms[3]) ? ms[2] : ms[3];
-        s_max = (m01 >= m23) ? m01 : m23;
+        df01 = {ms[0][7], ms[0]} - {ms[1][7], ms[1]};
+        df02 = {ms[0][7], ms[0]} - {ms[2][7], ms[2]};
+        df03 = {ms[0][7], ms[0]} - {ms[3][7], ms[3]};
+        df12 = {ms[1][7], ms[1]} - {ms[2][7], ms[2]};
+        df13 = {ms[1][7], ms[1]} - {ms[3][7], ms[3]};
+        df23 = {ms[2][7], ms[2]} - {ms[3][7], ms[3]};
+        df10 = ms[1] - ms[0];
+        df20 = ms[2] - ms[0];
+        df30 = ms[3] - ms[0];
+        df21 = ms[2] - ms[1];
+        df31 = ms[3] - ms[1];
+        df32 = ms[3] - ms[2];
+
+        ge01 = ~df01[8]; ge02 = ~df02[8]; ge03 = ~df03[8];
+        ge12 = ~df12[8]; ge13 = ~df13[8]; ge23 = ~df23[8];
+        w0 =  ge01 &  ge02 &  ge03;
+        w1 = ~ge01 &  ge12 &  ge13;
+        w2 = ~ge02 & ~ge12 &  ge23;
+        w3 = ~ge03 & ~ge13 & ~ge23;
+
+        delta[0] = ({8{w1}} & df10[7:0]) | ({8{w2}} & df20[7:0]) | ({8{w3}} & df30[7:0]);
+        delta[1] = ({8{w0}} & df01[7:0]) | ({8{w2}} & df21[7:0]) | ({8{w3}} & df31[7:0]);
+        delta[2] = ({8{w0}} & df02[7:0]) | ({8{w1}} & df12[7:0]) | ({8{w3}} & df32[7:0]);
+        delta[3] = ({8{w0}} & df03[7:0]) | ({8{w1}} & df13[7:0]) | ({8{w2}} & df23[7:0]);
+
         for (int k = 0; k < 4; k = k + 1) begin
-            delta[k]    = s_max - ms[k];
-            active_c[k] = causal_mask[k] && (delta[k][7:5] == 3'b000);
-            sh_c[k]     = 3'd7 - delta[k][4:2];
+            active_c[k] = causal_mask[k] & ~(|delta[k][7:5]);
+            sh_c[k]     = ~delta[k][4:2];
         end
     end
 
@@ -148,7 +175,7 @@ module sicore_rope_qk_tile (
         end
     end
 
-    // Stage 2B: 16x Barrel-Shift P*V Balanced 4-Way Trees || Parallel 4-Way p_sum + Shared 1-Hot MSB Decoder
+    // Stage 2B (Tick 5): 4:2 CSA 18-Bit PV-Tree || 4:2 CSA p_sum + Shared 1-Hot MSB Decoder
     logic signed [17:0] pv_tot [0:3];
     logic signed [17:0] pv_q [0:3];
     logic signed [7:0]  x_d1 [0:3];
@@ -158,24 +185,36 @@ module sicore_rope_qk_tile (
     logic [8:0] qtr_c, qtr_q;
 
     always_comb begin
+        logic [9:0] pa, pb, pc, pd, ps1, pc1, ps2, pc2;
         for (int k = 0; k < 4; k = k + 1)
             pw_s2b[k] = active_q[k] ? (8'd1 << sh_q[k]) : 8'd0;
-        p_sum_c = ({2'b0, pw_s2b[0]} + {2'b0, pw_s2b[1]})
-                + ({2'b0, pw_s2b[2]} + {2'b0, pw_s2b[3]});
+        pa  = {2'b0, pw_s2b[0]}; pb = {2'b0, pw_s2b[1]};
+        pc  = {2'b0, pw_s2b[2]}; pd = {2'b0, pw_s2b[3]};
+        ps1 = pa ^ pb ^ pc;
+        pc1 = {((pa[8:0] & pb[8:0]) | (pa[8:0] & pc[8:0]) | (pb[8:0] & pc[8:0])), 1'b0};
+        ps2 = ps1 ^ pc1 ^ pd;
+        pc2 = {((ps1[8:0] & pc1[8:0]) | (ps1[8:0] & pd[8:0]) | (pc1[8:0] & pd[8:0])), 1'b0};
+        p_sum_c = ps2 + pc2;
 
         for (int d = 0; d < 4; d = d + 1) begin
             logic signed [15:0] p0, p1, p2, p3;
             logic signed [7:0] v0, v1, v2, v3;
-            v0 = v_in_flat[((d * 4 + 0) * 8) +: 8];
-            v1 = v_in_flat[((d * 4 + 1) * 8) +: 8];
-            v2 = v_in_flat[((d * 4 + 2) * 8) +: 8];
-            v3 = v_in_flat[((d * 4 + 3) * 8) +: 8];
-            p0 = active_q[0] ? (({{8{v0[7]}}, v0}) <<< sh_q[0]) : 16'sd0;
-            p1 = active_q[1] ? (({{8{v1[7]}}, v1}) <<< sh_q[1]) : 16'sd0;
-            p2 = active_q[2] ? (({{8{v2[7]}}, v2}) <<< sh_q[2]) : 16'sd0;
-            p3 = active_q[3] ? (({{8{v3[7]}}, v3}) <<< sh_q[3]) : 16'sd0;
-            pv_tot[d] = ({{2{p0[15]}}, p0} + {{2{p1[15]}}, p1})
-                      + ({{2{p2[15]}}, p2} + {{2{p3[15]}}, p3});
+            logic [17:0] a, b, c, e, s1, c1, s2, c2;
+            v0 = active_q[0] ? $signed(v_in_flat[((d * 4 + 0) * 8) +: 8]) : 8'sd0;
+            v1 = active_q[1] ? $signed(v_in_flat[((d * 4 + 1) * 8) +: 8]) : 8'sd0;
+            v2 = active_q[2] ? $signed(v_in_flat[((d * 4 + 2) * 8) +: 8]) : 8'sd0;
+            v3 = active_q[3] ? $signed(v_in_flat[((d * 4 + 3) * 8) +: 8]) : 8'sd0;
+            p0 = ({{8{v0[7]}}, v0}) <<< sh_q[0];
+            p1 = ({{8{v1[7]}}, v1}) <<< sh_q[1];
+            p2 = ({{8{v2[7]}}, v2}) <<< sh_q[2];
+            p3 = ({{8{v3[7]}}, v3}) <<< sh_q[3];
+            a  = {{2{p0[15]}}, p0}; b = {{2{p1[15]}}, p1};
+            c  = {{2{p2[15]}}, p2}; e = {{2{p3[15]}}, p3};
+            s1 = a ^ b ^ c;
+            c1 = {((a[16:0] & b[16:0]) | (a[16:0] & c[16:0]) | (b[16:0] & c[16:0])), 1'b0};
+            s2 = s1 ^ c1 ^ e;
+            c2 = {((s1[16:0] & c1[16:0]) | (s1[16:0] & e[16:0]) | (c1[16:0] & e[16:0])), 1'b0};
+            pv_tot[d] = $signed(s2 + c2);
         end
         oh_c[9] = p_sum_c[9];
         oh_c[8] = p_sum_c[8] & ~p_sum_c[9];
@@ -210,51 +249,83 @@ module sicore_rope_qk_tile (
         end
     end
 
-    // Stage 3: Shared 1-Hot Zero-Divider Pow2RecipNorm18 + Saturating Residual Skip
-    function automatic logic signed [7:0] recip_norm_oh(
+    // Stage 3A (Tick 6): Exact 10-bit Pow2RecipNorm -> REGISTERED an_q & x_d2!
+    // Theorem: |pv_q| <= 128*p_sum_q < 256*2^m => base_v in [-256,+253] (10-bit signed),
+    // qtr_v in [-64,+63] (7-bit signed), refined = base_v - qtr_v in [-256,+253] (10-bit exact!).
+    function automatic logic signed [7:0] recip_norm_oh10(
         input logic signed [17:0] num18,
         input logic [9:0] oh,
         input logic [8:0] qtr_en
     );
-        logic signed [17:0] s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
-        logic signed [17:0] base_v, qtr_v, refined;
-        s0  = num18;       s1  = num18 >>> 1;  s2  = num18 >>> 2;  s3  = num18 >>> 3;
-        s4  = num18 >>> 4; s5  = num18 >>> 5;  s6  = num18 >>> 6;  s7  = num18 >>> 7;
-        s8  = num18 >>> 8; s9  = num18 >>> 9;  s10 = num18 >>> 10; s11 = num18 >>> 11;
-        base_v = $signed(({18{oh[9]}} & s9) | ({18{oh[8]}} & s8) | ({18{oh[7]}} & s7)
-               | ({18{oh[6]}} & s6) | ({18{oh[5]}} & s5) | ({18{oh[4]}} & s4)
-               | ({18{oh[3]}} & s3) | ({18{oh[2]}} & s2) | ({18{oh[1]}} & s1) | ({18{oh[0]}} & s0));
-        qtr_v  = $signed(({18{qtr_en[8]}} & s11) | ({18{qtr_en[7]}} & s10) | ({18{qtr_en[6]}} & s9)
-               | ({18{qtr_en[5]}} & s8) | ({18{qtr_en[4]}} & s7) | ({18{qtr_en[3]}} & s6)
-               | ({18{qtr_en[2]}} & s5) | ({18{qtr_en[1]}} & s4) | ({18{qtr_en[0]}} & s3));
-        refined = base_v - qtr_v;
-        if (refined > 18'sd127)       recip_norm_oh = 8'sd127;
-        else if (refined < -18'sd128) recip_norm_oh = -8'sd128;
-        else                          recip_norm_oh = refined[7:0];
+        logic [9:0] base_u;
+        logic [6:0] qtr_u;
+        logic signed [9:0] refined;
+        logic pos_ovf, neg_ovf;
+        base_u = ({10{oh[9]}} & {num18[17], num18[17:9]})
+               | ({10{oh[8]}} & num18[17:8])
+               | ({10{oh[7]}} & num18[16:7])
+               | ({10{oh[6]}} & num18[15:6])
+               | ({10{oh[5]}} & num18[14:5])
+               | ({10{oh[4]}} & num18[13:4])
+               | ({10{oh[3]}} & num18[12:3])
+               | ({10{oh[2]}} & num18[11:2])
+               | ({10{oh[1]}} & num18[10:1])
+               | ({10{oh[0]}} & num18[9:0]);
+        qtr_u  = ({7{qtr_en[8]}} & num18[17:11])
+               | ({7{qtr_en[7]}} & num18[16:10])
+               | ({7{qtr_en[6]}} & num18[15:9])
+               | ({7{qtr_en[5]}} & num18[14:8])
+               | ({7{qtr_en[4]}} & num18[13:7])
+               | ({7{qtr_en[3]}} & num18[12:6])
+               | ({7{qtr_en[2]}} & num18[11:5])
+               | ({7{qtr_en[1]}} & num18[10:4])
+               | ({7{qtr_en[0]}} & num18[9:3]);
+        refined = $signed(base_u) - $signed({{3{qtr_u[6]}}, qtr_u});
+        pos_ovf = ~refined[9] & (refined[8] | refined[7]);
+        neg_ovf =  refined[9] & ~(refined[8] & refined[7]);
+        recip_norm_oh10 = pos_ovf ? 8'sd127 : (neg_ovf ? -8'sd128 : refined[7:0]);
     endfunction
 
-    function automatic logic signed [7:0] sat_add8(
+    logic signed [7:0] an_c [0:3];
+    logic signed [7:0] an_q [0:3];
+    logic signed [7:0] x_d2 [0:3];
+    always_comb begin
+        for (int d = 0; d < 4; d = d + 1)
+            an_c[d] = recip_norm_oh10(pv_q[d], oh_q, qtr_q);
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            for (int d = 0; d < 4; d = d + 1) begin
+                an_q[d] <= 8'sd0;
+                x_d2[d] <= 8'sd0;
+            end
+        end else begin
+            for (int d = 0; d < 4; d = d + 1) begin
+                an_q[d] <= an_c[d];
+                x_d2[d] <= x_d1[d];
+            end
+        end
+    end
+
+    // Stage 3B (Comb after Tick 6): 1-XOR Saturating Residual Skip
+    function automatic logic signed [7:0] sat_add8_fast(
         input logic signed [7:0] a,
         input logic signed [7:0] b
     );
         logic signed [8:0] s;
         s = {a[7], a} + {b[7], b};
-        if (s > 9'sd127)       sat_add8 = 8'sd127;
-        else if (s < -9'sd128) sat_add8 = -8'sd128;
-        else                   sat_add8 = s[7:0];
+        sat_add8_fast = (s[8] ^ s[7]) ? (s[8] ? -8'sd128 : 8'sd127) : s[7:0];
     endfunction
 
-    logic signed [7:0] an_c [0:3];
-    logic signed [7:0] h_c  [0:3];
+    logic signed [7:0] h_c [0:3];
     always_comb begin
-        for (int d = 0; d < 4; d = d + 1) begin
-            an_c[d] = recip_norm_oh(pv_q[d], oh_q, qtr_q);
-            h_c[d]  = sat_add8(x_d1[d], an_c[d]);
-        end
+        for (int d = 0; d < 4; d = d + 1)
+            h_c[d] = sat_add8_fast(x_d2[d], an_q[d]);
     end
 
     assign rq_flat        = {rq_r[3],    rq_r[2],    rq_r[1],    rq_r[0]};
     assign score_flat     = {score_r[3], score_r[2], score_r[1], score_r[0]};
-    assign attn_norm_flat = {an_c[3],    an_c[2],    an_c[1],    an_c[0]};
+    assign attn_norm_flat = {an_q[3],    an_q[2],    an_q[1],    an_q[0]};
     assign h_attn_flat    = {h_c[3],     h_c[2],     h_c[1],     h_c[0]};
 endmodule
