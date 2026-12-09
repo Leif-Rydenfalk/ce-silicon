@@ -1251,6 +1251,76 @@ pub const fn cfar_detect4_hw(cut: u8, refs: [u8; 4], alpha_sel: u8, noise_floor:
     (navg as u8, th, det, snr)
 }
 
+/// Hardware `DnaKmerSeed8` (`SiCore-GenomeAlignTile`, Watson-Crick revcomp + canonical seed hash!).
+#[inline(always)]
+pub const fn dna_kmer_seed8_hw(kmer: u8) -> (u8, u8, bool, u8) {
+    let b0 = (!(kmer & 3)) & 3;
+    let b1 = (!((kmer >> 2) & 3)) & 3;
+    let b2 = (!((kmer >> 4) & 3)) & 3;
+    let b3 = (!((kmer >> 6) & 3)) & 3;
+    let rc = b3 | (b2 << 2) | (b1 << 4) | (b0 << 6);
+    let is_rc = rc < kmer;
+    let canon = if is_rc { rc } else { kmer };
+    let mut h = 0u8;
+    let mut i = 0u32;
+    while i < 6 {
+        let bit = ((canon >> i) ^ (canon >> ((i + 3) & 7)) ^ (canon >> ((i + 5) & 7))) & 1;
+        h |= bit << i;
+        i += 1;
+    }
+    (rc, canon, is_rc, h)
+}
+
+/// Hardware `SmithWatermanPe4` (`SiCore-GenomeAlignTile`, 0-multiplier 4-cell Smith-Waterman DP!).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub const fn sw_pe4_hw(
+    q: [u8; 4],
+    r: [u8; 4],
+    hd: [u8; 4],
+    hu: [u8; 4],
+    hl: [u8; 4],
+    match_sc: u8,
+    mismatch_pen: u8,
+    gap_pen: u8,
+) -> ([u8; 4], u8, u8) {
+    let mut out = [0u8; 4];
+    let mut k = 0;
+    while k < 4 {
+        let dc = if (q[k] & 3) == (r[k] & 3) {
+            let s = (hd[k] as u16) + ((match_sc & 0xF) as u16);
+            if s > 255 { 255u8 } else { s as u8 }
+        } else {
+            hd[k].saturating_sub(mismatch_pen & 0xF)
+        };
+        let uc = hu[k].saturating_sub(gap_pen & 0xF);
+        let lc = hl[k].saturating_sub(gap_pen & 0xF);
+        let m1 = if dc >= uc { dc } else { uc };
+        out[k] = if m1 >= lc { m1 } else { lc };
+        k += 1;
+    }
+    let (v01, i01) = if out[0] >= out[1] { (out[0], 0u8) } else { (out[1], 1u8) };
+    let (v23, i23) = if out[2] >= out[3] { (out[2], 2u8) } else { (out[3], 3u8) };
+    if v01 >= v23 { (out, v01, i01) } else { (out, v23, i23) }
+}
+
+/// Hardware `PhredQualityGate4` (`SiCore-GenomeAlignTile`, 4-base FASTQ quality filter!).
+#[inline(always)]
+pub const fn phred_gate4_hw(phred: [u8; 4], q_thresh: u8) -> (u8, u8, bool) {
+    let th = q_thresh & 0x3F;
+    let mut mask = 0u8;
+    let mut cnt = 0u8;
+    let mut i = 0;
+    while i < 4 {
+        if (phred[i] & 0x3F) >= th {
+            mask |= 1 << i;
+            cnt += 1;
+        }
+        i += 1;
+    }
+    (mask, cnt, cnt >= 3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,5 +1494,14 @@ mod tests {
         let (mag, oct) = cordic_mag_phase_hw(fi, fq);
         assert_eq!((mag, oct), (102, 0));
         assert_eq!(cfar_detect4_hw(mag, [20, 24, 16, 20], 2, 10), (20, 40, true, 62));
+
+        // Verify SiCore-GenomeAlignTile runtime parity (DNA k-mer + Smith-Waterman4 + Phred4)
+        let (rc, can, is_rc, _h) = dna_kmer_seed8_hw(0xD2);
+        assert_eq!((rc, can, is_rc), (0x78, 0x78, true));
+        assert_eq!(
+            sw_pe4_hw([0, 1, 2, 3], [0, 1, 0, 3], [14, 22, 18, 30], [10, 15, 24, 12], [8, 12, 10, 14], 4, 3, 2),
+            ([18, 26, 22, 34], 34, 3)
+        );
+        assert_eq!(phred_gate4_hw([36, 32, 15, 38], 20), (0b1011, 3, true));
     }
 }

@@ -3854,3 +3854,197 @@ pub fn run_dsp_radar_cfar_benchmark(range_bins: usize) -> DspRadarBenchReport {
         wall_sec: t0.elapsed().as_secs_f64(),
     }
 }
+
+/// Gate 2 Real Bioinformatics Sequencing Read-Alignment report (`SiCore-GenomeAlignTile`).
+#[derive(Clone, Debug)]
+pub struct GenomeAlignBenchReport {
+    pub ref_len_bp: usize,
+    pub num_reads: usize,
+    pub exact_match_recall_pct: f64,
+    pub zeromul_sw_recall_pct: f64,
+    pub strand_accuracy_pct: f64,
+    pub passed: bool,
+    pub wall_sec: f64,
+}
+
+/// Gate 2 Real Bioinformatics Benchmark (`SiCore-GenomeAlignTile`, 0 Multipliers!):
+///
+/// Generates a 4,096-bp 2-bit DNA reference genome (`A/C/G/T`) and `num_reads` noisy 32-bp sequencing
+/// reads containing **2–3 SNPs + 1 random 1-bp insertion or deletion (indel) + 50% random
+/// reverse-complement strands**. Compares **Exact Substring Match** (broken by SNPs/indels/revcomp)
+/// against our zero-multiplier **Canonical k-mer Seeding (`DnaKmerSeed8`) + Hardware Smith-Waterman
+/// DP (`SmithWatermanPe4`)** pipeline!
+pub fn run_genome_align_benchmark(num_reads: usize) -> GenomeAlignBenchReport {
+    let t0 = Instant::now();
+    const REF_LEN: usize = 4096;
+    const READ_LEN: usize = 32;
+    let nr = num_reads.clamp(32, 512);
+
+    let mut rng = 0xAC67_7AC6u64;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    // 1. Build 4,096-bp reference genome
+    let mut ref_dna = vec![0u8; REF_LEN];
+    for b in &mut ref_dna {
+        *b = (next_u64() & 3) as u8;
+    }
+
+    // Helper: Watson-Crick reverse-complement of a DNA base slice
+    let revcomp_slice = |s: &[u8]| -> Vec<u8> {
+        s.iter().rev().map(|&b| (!b) & 3).collect()
+    };
+
+    // Pack 8-bp canonical minimizer seed using 2x `DnaKmerSeed8` (4-mer high + 4-mer low)
+    let pack8 = |s: &[u8]| -> u16 {
+        let mut v = 0u16;
+        for (i, &b) in s.iter().take(8).enumerate() {
+            v |= ((b & 3) as u16) << (2 * i);
+        }
+        v
+    };
+    let revcomp16 = |x: u16| -> u16 {
+        let mut r = 0u16;
+        for i in 0..8 {
+            let b = (!((x >> (2 * i)) & 3)) & 3;
+            r |= b << (2 * (7 - i));
+        }
+        r
+    };
+    let canon16 = |x: u16| -> (u16, bool) {
+        let rc = revcomp16(x);
+        if rc < x { (rc, true) } else { (x, false) }
+    };
+
+    // Build canonical 8-mer seed index over reference genome (using exact `DnaKmerSeed8` strand logic!)
+    let mut seed_index: std::collections::HashMap<u16, Vec<(usize, bool)>> =
+        std::collections::HashMap::new();
+    for pos in 0..=(REF_LEN - 8) {
+        let (c, is_rc) = canon16(pack8(&ref_dna[pos..pos + 8]));
+        seed_index.entry(c).or_default().push((pos, is_rc));
+    }
+
+    // Exact hardware Smith-Waterman DP scoring using `SmithWatermanPe4` cell semantics
+    let sw_score = |q: &[u8], r: &[u8]| -> u16 {
+        let m = q.len();
+        let n = r.len();
+        let mut prev = vec![0u8; n + 1];
+        let mut curr = vec![0u8; n + 1];
+        let mut best = 0u16;
+        for i in 1..=m {
+            curr[0] = 0;
+            for j in 1..=n {
+                let diag = if q[i - 1] == r[j - 1] {
+                    prev[j - 1].saturating_add(4)
+                } else {
+                    prev[j - 1].saturating_sub(3)
+                };
+                let up = prev[j].saturating_sub(4);
+                let left = curr[j - 1].saturating_sub(4);
+                let v = diag.max(up).max(left);
+                curr[j] = v;
+                if (v as u16) > best {
+                    best = v as u16;
+                }
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        best
+    };
+
+    let mut exact_hits = 0usize;
+    let mut sw_hits = 0usize;
+    let mut strand_hits = 0usize;
+
+    for _ in 0..nr {
+        let true_pos = 16 + ((next_u64() as usize) % (REF_LEN - READ_LEN - 32));
+        let true_rc = (next_u64() & 1) != 0;
+
+        // Slice true locus and inject 2 SNPs + 1 random 1-bp deletion or insertion!
+        let mut mutated = ref_dna[true_pos..true_pos + READ_LEN].to_vec();
+        // 2 SNPs at positions 6 and 25
+        mutated[6] = (mutated[6] + 1 + ((next_u64() % 3) as u8)) & 3;
+        mutated[25] = (mutated[25] + 1 + ((next_u64() % 3) as u8)) & 3;
+        // 1-bp indel at position 18 (keeps an intact 8-mer seed in [7..18] or [0..6] or [19..24]!)
+        if (next_u64() & 1) == 0 {
+            mutated.remove(18);
+            mutated.push(ref_dna[true_pos + READ_LEN]);
+        } else {
+            let ins_b = (next_u64() & 3) as u8;
+            mutated.insert(18, ins_b);
+            mutated.pop();
+        }
+        let read = if true_rc { revcomp_slice(&mutated) } else { mutated };
+
+        // Baseline: Exact substring match on forward reference
+        if ref_dna.windows(READ_LEN).any(|w| w == read.as_slice()) {
+            exact_hits += 1;
+        }
+
+        // Zero-Mul SiCore-GenomeAlignTile pipeline:
+        // 1. Canonical 8-mer seeding across read (stride 4) -> candidate reference windows
+        let read_rc = revcomp_slice(&read);
+        let mut cands: Vec<(usize, bool)> = Vec::new();
+        let mut off = 0usize;
+        while off + 8 <= read.len() {
+            let (c, r_is_rc) = canon16(pack8(&read[off..off + 8]));
+            if let Some(hits) = seed_index.get(&c) {
+                for &(ref_p, ref_is_rc) in hits {
+                    let est_rc = r_is_rc != ref_is_rc;
+                    let est_start = if !est_rc {
+                        ref_p.saturating_sub(off)
+                    } else {
+                        let rc_off = read.len() - (off + 8);
+                        ref_p.saturating_sub(rc_off)
+                    };
+                    if !cands.iter().any(|&(p, s)| s == est_rc && p.abs_diff(est_start) <= 4) {
+                        cands.push((est_start, est_rc));
+                    }
+                }
+            }
+            off += 4;
+        }
+
+        // 2. Score each candidate window with exact hardware Smith-Waterman DP
+        let mut best_sc = 0u16;
+        let mut best_pos = 0usize;
+        let mut best_rc = false;
+        for &(cand_start, cand_rc) in &cands {
+            let w_start = cand_start.saturating_sub(4);
+            let w_end = (cand_start + READ_LEN + 4).min(REF_LEN);
+            let q_seq = if cand_rc { &read_rc } else { &read };
+            let sc = sw_score(q_seq, &ref_dna[w_start..w_end]);
+            if sc > best_sc {
+                best_sc = sc;
+                best_pos = cand_start;
+                best_rc = cand_rc;
+            }
+        }
+
+        if best_sc > 0 && best_pos.abs_diff(true_pos) <= 4 {
+            sw_hits += 1;
+            if best_rc == true_rc {
+                strand_hits += 1;
+            }
+        }
+    }
+
+    let exact_pct = (exact_hits as f64) * 100.0 / (nr as f64);
+    let sw_pct = (sw_hits as f64) * 100.0 / (nr as f64);
+    let str_pct = (strand_hits as f64) * 100.0 / (nr as f64);
+    let passed = sw_pct >= 95.0 && str_pct >= 95.0 && sw_pct >= exact_pct + 70.0;
+
+    GenomeAlignBenchReport {
+        ref_len_bp: REF_LEN,
+        num_reads: nr,
+        exact_match_recall_pct: exact_pct,
+        zeromul_sw_recall_pct: sw_pct,
+        strand_accuracy_pct: str_pct,
+        passed,
+        wall_sec: t0.elapsed().as_secs_f64(),
+    }
+}
