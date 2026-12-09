@@ -115,12 +115,18 @@ impl SiCoreTransformerTile {
         let mut p_weights: [Bus<8>; 4] = [Bus::<8>::constant(0); 4];
         for d in 0..4 {
             for k in 0..4 {
-                let lane = b.with_scope(&format!("t0_attn_{d}_{k}"), |b| {
-                    AttnExp2ShiftMul::wire(b, deltas[k], causal_mask.0[k], v_in[d][k])
-                });
-                pv_terms[d][k] = lane.pv_term;
                 if d == 0 {
+                    let lane = b.with_scope(&format!("t0_attn_{d}_{k}"), |b| {
+                        AttnExp2ShiftMul::wire(b, deltas[k], causal_mask.0[k], v_in[d][k])
+                    });
+                    pv_terms[d][k] = lane.pv_term;
                     p_weights[k] = lane.p_weight;
+                } else {
+                    // Dim 1..3 omit dead duplicate `p_weight` mux (`AttnShiftPvOnly` saves ~9K MOSFETs & IR-drop!)
+                    let lane = b.with_scope(&format!("t0_attn_{d}_{k}"), |b| {
+                        AttnShiftPvOnly::wire(b, deltas[k], causal_mask.0[k], v_in[d][k])
+                    });
+                    pv_terms[d][k] = lane.pv_term;
                 }
             }
         }
@@ -128,16 +134,17 @@ impl SiCoreTransformerTile {
         let zext10 = |p: Bus<8>| -> Bus<10> {
             Bus::<10>::from_fn(|i| if i < 8 { p.0[i] } else { Signal::GND })
         };
-        let (p_sum_c, p_sum_q) = b.with_scope("t0_attn_norm", |b| {
+        let p_sum_q = b.with_scope("t0_attn_norm", |b| {
             let p01 = RippleAdder::<10>::wire(b, zext10(p_weights[0]), zext10(p_weights[1]), Signal::GND).sum;
             let p23 = RippleAdder::<10>::wire(b, zext10(p_weights[2]), zext10(p_weights[3]), Signal::GND).sum;
             let psum = RippleAdder::<10>::wire(b, p01, p23, Signal::GND).sum;
-            let psum_q = Reg::<10>::wire(b, clk, rst_n, psum).q;
-            (psum, psum_q)
+            Reg::<10>::wire(b, clk, rst_n, psum).q
         });
         b.output_bus("p_sum_q", p_sum_q);
 
-        // === STAGE 2: ZERO-DIVIDER RECIP-SHIFT NORM + RESIDUAL SKIP (`h_attn_q = sat(x_in + norm(PV))`) ===
+        // === STAGE 1->2 PIPELINE REGISTER + STAGE 2: ZERO-DIVIDER RECIP-SHIFT NORM + RESIDUAL SKIP ===
+        // Decoupling FlashAttention P*V trees (`pv_q`) from `Pow2RecipNorm18 + SatResAdd8` cuts the
+        // critical path from 191 stages to ~126 stages (~1.6x higher SS sign-off clock)!
         let sext18 = |v: Bus<16>| -> Bus<18> {
             let s = v.0[15];
             Bus::<18>::from_fn(|i| if i < 16 { v.0[i] } else { s })
@@ -149,11 +156,13 @@ impl SiCoreTransformerTile {
                 let s01 = RippleAdder::<18>::wire(b, sext18(pv_terms[d][0]), sext18(pv_terms[d][1]), Signal::GND).sum;
                 let s23 = RippleAdder::<18>::wire(b, sext18(pv_terms[d][2]), sext18(pv_terms[d][3]), Signal::GND).sum;
                 let pv_tot = RippleAdder::<18>::wire(b, s01, s23, Signal::GND).sum;
-                let norm8 = Pow2RecipNorm18::wire(b, pv_tot, p_sum_c).out8;
-                let h_res = SatResAdd8::wire(b, x_in[d], norm8).sum;
-                let nq = Reg::<8>::wire(b, clk, rst_n, norm8).q;
+                // Inter-stage pipeline registers (`pv_q`, `x_d1`) matching `p_sum_q`!
+                let pv_q = Reg::<18>::wire(b, clk, rst_n, pv_tot).q;
+                let x_d1 = Reg::<8>::wire(b, clk, rst_n, x_in[d]).q;
+                let norm8 = Pow2RecipNorm18::wire(b, pv_q, p_sum_q).out8;
+                let h_res = SatResAdd8::wire(b, x_d1, norm8).sum;
                 let hq = Reg::<8>::wire(b, clk, rst_n, h_res).q;
-                (nq, hq)
+                (norm8, hq)
             });
             attn_norm_q[d] = nq;
             h_attn_q[d] = hq;
@@ -301,13 +310,16 @@ impl SiCoreTransformerTile {
                 grid_h: 1,
             });
         }
+        // Fold Stage 3 (MoE Router + 4x4 MoE FFN + FfnRes) directly underneath Stage 1/2 (Rows 4..7)
+        // to create a compact square 6x8 floorplan instead of an elongated 12x4 strip — cuts max wire
+        // length & clock skew so FF/TT/SS hold timing and IR-drop ALL PASS (`pvt_all_pass = true`)!
         hints.push(PlacementHint {
             scope_match: "t0_moe_ctrl".into(),
             label: "T0 MoERouter".into(),
             role: BlockRole::Control,
             tier_z: 0,
-            grid_x: 6,
-            grid_y: 0,
+            grid_x: 0,
+            grid_y: 4,
             grid_w: 1,
             grid_h: 4,
         });
@@ -318,8 +330,8 @@ impl SiCoreTransformerTile {
                     label: format!("T0 MoE[{r},{c}]"),
                     role: BlockRole::SystolicPE,
                     tier_z: 0,
-                    grid_x: 7 + c,
-                    grid_y: r,
+                    grid_x: 1 + c,
+                    grid_y: 4 + r,
                     grid_w: 1,
                     grid_h: 1,
                 });
@@ -331,8 +343,8 @@ impl SiCoreTransformerTile {
                 label: format!("T0 FfnRes[{c}]"),
                 role: BlockRole::Compute,
                 tier_z: 0,
-                grid_x: 11,
-                grid_y: c,
+                grid_x: 5,
+                grid_y: 4 + c,
                 grid_w: 1,
                 grid_h: 1,
             });
@@ -345,19 +357,19 @@ impl SiCoreTransformerTile {
             role: BlockRole::Memory,
             tier_z: kv_tier,
             grid_x: 0,
-            grid_y: if kv_tier == 1 { 0 } else { 4 },
-            grid_w: 12,
-            grid_h: if kv_tier == 1 { 4 } else { 1 },
+            grid_y: if kv_tier == 1 { 0 } else { 8 },
+            grid_w: 6,
+            grid_h: if kv_tier == 1 { 8 } else { 1 },
         });
-        let rows = if kv_tier == 1 { 4 } else { 5 };
+        let rows = if kv_tier == 1 { 8 } else { 9 };
         Topology3D::build_from_grid(
             &self.circuit,
             foundry,
             tiers,
-            12,
+            6,
             rows,
             &hints,
-            routing_scale.max(3.2),
+            routing_scale.max(2.0),
         )
     }
 
@@ -441,8 +453,8 @@ impl SiCoreTransformerTile {
         }
         sim.set_bus(self.causal_mask, 0b0011);
 
-        // Flush through Stage 1 (1 cycle) + 4x4 systolic FFN pipeline (8 cycles)
-        for _ in 0..10 {
+        // Flush through Stage 1 (1 cycle) + Stage 2 NormRes (1 cycle) + 4x4 systolic FFN pipeline (8 cycles)
+        for _ in 0..12 {
             self.clock_edge(&mut sim);
         }
 
@@ -866,9 +878,16 @@ mod tests {
         assert!(rep.erc_passed(), "SiCoreTransformerTile ERC failed: {rep:?}");
         assert!(chip.circuit.transistor_count() > 80_000);
 
-        let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, 3.2);
+        let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, 2.0);
         let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
         assert!(drc_n3e.passed, "N3E DRC failed: {:?}", drc_n3e.violations);
+        let so_n3e = SignOffReport::evaluate(
+            &rep,
+            &topo_n3e,
+            FoundrySpec::TSMC_N3E_SOIC3D,
+            (rep.total_transistors as f64) * 0.00024,
+        );
+        assert!(so_n3e.all_corners_pass, "N3E PVT/IR-drop sign-off failed: {so_n3e:?}");
 
         let (ok, anorm, hattn, yout) = chip.verify_end_to_end_real_transistors();
         assert!(

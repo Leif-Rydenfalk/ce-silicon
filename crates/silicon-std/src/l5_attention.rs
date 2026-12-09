@@ -132,6 +132,48 @@ silicon_module! {
 }
 
 silicon_module! {
+    /// Compact Value-Only Barrel-Shift `P·V` Lane (`AttnShiftPvOnly`) — shares `delta`/`valid`
+    /// with Dim 0's `AttnExp2ShiftMul` and omits the redundant `p_weight` 8:1 mux on dims `d >= 1`,
+    /// saving ~35% transistors & IR-drop across multi-dim FlashAttention arrays!
+    pub module AttnShiftPvOnly (name = "attn_shift_pv_only") {
+        inputs AttnShiftPvOnlyIn {
+            delta: Bus<8>,
+            valid: Signal,
+            val8: Bus<8>,
+        }
+        outputs AttnShiftPvOnlyOut {
+            pv_term: Bus<16>,
+        }
+        build(cir, inp) {
+            let hi_or1 = or2(cir, inp.delta.0[7], inp.delta.0[6]);
+            let underflow = or2(cir, hi_or1, inp.delta.0[5]);
+            let not_underflow = inv(cir, underflow);
+            let active = and2(cir, inp.valid, not_underflow);
+
+            let sel_lo = Bus::new([inp.delta.0[2], inp.delta.0[3]]);
+            let sel2 = inp.delta.0[4];
+            let sign = inp.val8.0[7];
+            let shift_bus = |k: usize| -> Bus<16> {
+                Bus::<16>::from_fn(|bit| {
+                    if bit < k {
+                        Signal::GND
+                    } else {
+                        let src = bit - k;
+                        if src < 8 { inp.val8.0[src] } else { sign }
+                    }
+                })
+            };
+
+            let lo4 = mux4_bus(cir, sel_lo, [shift_bus(7), shift_bus(6), shift_bus(5), shift_bus(4)]);
+            let hi4 = mux4_bus(cir, sel_lo, [shift_bus(3), shift_bus(2), shift_bus(1), shift_bus(0)]);
+            let raw_pv = mux2_bus(cir, sel2, lo4, hi4);
+            let pv_term = mux2_bus(cir, active, Bus::<16>::constant(0), raw_pv);
+            AttnShiftPvOnlyOut { pv_term }
+        }
+    }
+}
+
+silicon_module! {
     /// 1-Cycle Causal-Masked Signed 8-Bit Global Maximum & Delta Subtractor (`CausalMax4`)!
     ///
     /// Masks keys with `causal_mask[i] == 0` to `-128 (0x80)`, finds `s_max = max(ms0..ms3)` in

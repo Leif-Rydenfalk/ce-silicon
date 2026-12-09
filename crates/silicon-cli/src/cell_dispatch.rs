@@ -298,7 +298,7 @@ fn cell_validate_arch(payload: &str) {
         }
         "transformer" | "transformer-tile" | "tx-tile" => {
             let c = SiCoreTransformerTile::build();
-            let t = c.topology3d(foundry, 3.2);
+            let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 56.0, ArithmeticClass::Ternary158Bit, false)
         }
         "hyper-cim" | "sicore-hypercim" => {

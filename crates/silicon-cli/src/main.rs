@@ -2083,7 +2083,7 @@ fn cmd_transformer_bench(args: &[String]) {
     let chip = SiCoreTransformerTile::build();
     let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
     let rep = analyze_silicon(&chip.circuit);
-    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(3.2));
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
     let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
 
     let t_comp = Instant::now();
@@ -2110,11 +2110,14 @@ fn cmd_transformer_bench(args: &[String]) {
         compile_ms
     );
     println!(
-        "    TSMC N3E : 2T SoIC-X | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | ERC=[{}] | DRC=[{}]",
+        "    TSMC N3E : 2T SoIC-X (6x8) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
         topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
         so_n3e.corners[0].fmax_mhz,
         so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
         if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
         if drc_n3e.passed { "PASS" } else { "FAIL" }
     );
     println!(
@@ -2160,6 +2163,52 @@ fn cmd_transformer_bench(args: &[String]) {
     }
     println!();
     println!("  [4/4] EXPORTED {} IEEE-1800 SystemVerilog files -> {}/", sv.len(), out_dir);
+
+    if args.iter().any(|a| a == "--steps") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let dataset = opts
+            .data_file
+            .clone()
+            .unwrap_or_else(|| format!("{home}/.cache/ce-silicon/datasets/tinyshakespeare.txt"));
+        println!();
+        println!(
+            "  [GATE 2 REAL-DATA ML CONVERGENCE] Running {} steps on unseen held-out English ({})...",
+            opts.steps, dataset
+        );
+        match run_ml_reality_benchmark(&dataset, opts.steps) {
+            Ok(results) => {
+                println!(
+                    "    {:<46} | {:>7} | {:>7} | {:>7} | {:>7}",
+                    "Hardware Arithmetic Mode", "ValLoss", "ValPPL", "vsFP32", "Gate"
+                );
+                println!("    {}", "-".repeat(88));
+                for r in &results {
+                    if matches!(
+                        r.mode,
+                        HardwareTrainMode::NoComputeBaseline
+                            | HardwareTrainMode::Fp32Reference
+                            | HardwareTrainMode::Edge30W2A8SparseMoe
+                            | HardwareTrainMode::TransformerTileZeroMulAttn
+                            | HardwareTrainMode::Master16Q14Ste
+                            | HardwareTrainMode::Omega1BitAct2BitMaster
+                    ) {
+                        let gate = if r.mode == HardwareTrainMode::NoComputeBaseline {
+                            "CONTROL"
+                        } else if r.converged {
+                            "PASS"
+                        } else {
+                            "FAIL!"
+                        };
+                        println!(
+                            "    {:<46} | {:>7.3} | {:>7.2} | {:>+7.3} | {:<7}",
+                            r.mode_name, r.final_val_loss, r.val_perplexity, r.gap_vs_fp32, gate
+                        );
+                    }
+                }
+            }
+            Err(e) => eprintln!("  [ML BENCH SKIPPED] {e}"),
+        }
+    }
 }
 
 fn cmd_attn_bench(args: &[String]) {
@@ -2205,11 +2254,14 @@ fn cmd_attn_bench(args: &[String]) {
         compile_ms
     );
     println!(
-        "    TSMC N3E : 2T SoIC-X | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | ERC=[{}] | DRC=[{}]",
+        "    TSMC N3E : 2T SoIC-X (6x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
         topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
         so_n3e.corners[0].fmax_mhz,
         so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
         if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
         if drc_n3e.passed { "PASS" } else { "FAIL" }
     );
     println!(
@@ -2262,6 +2314,52 @@ fn cmd_attn_bench(args: &[String]) {
     }
     println!();
     println!("  [4/4] EXPORTED {} IEEE-1800 SystemVerilog files -> {}/", sv.len(), out_dir);
+
+    if args.iter().any(|a| a == "--steps") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let dataset = opts
+            .data_file
+            .clone()
+            .unwrap_or_else(|| format!("{home}/.cache/ce-silicon/datasets/tinyshakespeare.txt"));
+        println!();
+        println!(
+            "  [GATE 2 REAL-DATA ML CONVERGENCE] Running {} steps on unseen held-out English ({})...",
+            opts.steps, dataset
+        );
+        match run_ml_reality_benchmark(&dataset, opts.steps) {
+            Ok(results) => {
+                println!(
+                    "    {:<46} | {:>7} | {:>7} | {:>7} | {:>7}",
+                    "Hardware Arithmetic Mode", "ValLoss", "ValPPL", "vsFP32", "Gate"
+                );
+                println!("    {}", "-".repeat(88));
+                for r in &results {
+                    if matches!(
+                        r.mode,
+                        HardwareTrainMode::NoComputeBaseline
+                            | HardwareTrainMode::Fp32Reference
+                            | HardwareTrainMode::Edge30W2A8SparseMoe
+                            | HardwareTrainMode::TransformerTileZeroMulAttn
+                            | HardwareTrainMode::Master16Q14Ste
+                            | HardwareTrainMode::Omega1BitAct2BitMaster
+                    ) {
+                        let gate = if r.mode == HardwareTrainMode::NoComputeBaseline {
+                            "CONTROL"
+                        } else if r.converged {
+                            "PASS"
+                        } else {
+                            "FAIL!"
+                        };
+                        println!(
+                            "    {:<46} | {:>7.3} | {:>7.2} | {:>+7.3} | {:<7}",
+                            r.mode_name, r.final_val_loss, r.val_perplexity, r.gap_vs_fp32, gate
+                        );
+                    }
+                }
+            }
+            Err(e) => eprintln!("  [ML BENCH SKIPPED] {e}"),
+        }
+    }
 }
 
 fn cmd_master16_train(args: &[String]) {

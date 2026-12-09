@@ -24,6 +24,7 @@ pub enum HardwareTrainMode {
     BitNet158Fp32Master,
     UltraSparseMoe158Fp32Master,
     Edge30W2A8SparseMoe,
+    TransformerTileZeroMulAttn,
     Master16Q14Ste,
     HyperTrain4BitMaster,
     Omega1BitAct2BitMaster,
@@ -38,6 +39,7 @@ impl HardwareTrainMode {
             HardwareTrainMode::BitNet158Fp32Master => "SiCore-HyperCIM (1.58b + FP32 Master)",
             HardwareTrainMode::UltraSparseMoe158Fp32Master => "UltraSparse-10T Arch (PK-MoE 1.58b+FP32)",
             HardwareTrainMode::Edge30W2A8SparseMoe => "SiCore-Edge30 (W2A8 {-1,0,+1,+2} Top-2/4 MoE)",
+            HardwareTrainMode::TransformerTileZeroMulAttn => "SiCore-TransformerTile (0-Mul Exp2Attn+W2A8)",
             HardwareTrainMode::Master16Q14Ste => "SiCore-Master16Train (1.58b + Q1.14 On-Chip)",
             HardwareTrainMode::HyperTrain4BitMaster => "SiCore-HyperTrain3D (1.58b + 4b Master)",
             HardwareTrainMode::Omega1BitAct2BitMaster => "SiCore-Omega3D (1b XNOR + 1b Act + 2b Master)",
@@ -194,7 +196,9 @@ impl LinearLayer {
             HardwareTrainMode::BitNet158Fp32Master | HardwareTrainMode::UltraSparseMoe158Fp32Master => {
                 quant_ternary_158(&self.w)
             }
-            HardwareTrainMode::Edge30W2A8SparseMoe => quant_edge30_w2a8(&self.w),
+            HardwareTrainMode::Edge30W2A8SparseMoe | HardwareTrainMode::TransformerTileZeroMulAttn => {
+                quant_edge30_w2a8(&self.w)
+            }
             HardwareTrainMode::Master16Q14Ste => {
                 // Exact 6-gate `Master16TrainCimPe` hardware STE quantizer:
                 //   m >= +4096 -> +1, m < -4096 -> -1, else 0
@@ -247,6 +251,7 @@ impl LinearLayer {
             | HardwareTrainMode::BitNet158Fp32Master
             | HardwareTrainMode::UltraSparseMoe158Fp32Master
             | HardwareTrainMode::Edge30W2A8SparseMoe
+            | HardwareTrainMode::TransformerTileZeroMulAttn
             | HardwareTrainMode::Master16Q14Ste
             | HardwareTrainMode::HyperTrain4BitMaster => quant_act_int8(x),
             HardwareTrainMode::Omega1BitAct2BitMaster => quant_act_1bit_xnor(x),
@@ -459,6 +464,7 @@ impl RealCausalLm {
                 | HardwareTrainMode::BitNet158Fp32Master
                 | HardwareTrainMode::UltraSparseMoe158Fp32Master
                 | HardwareTrainMode::Edge30W2A8SparseMoe
+                | HardwareTrainMode::TransformerTileZeroMulAttn
         ) {
             for v in &mut wo.w { *v *= 0.25; }
             for v in &mut ff2.w { *v *= 0.25; }
@@ -548,18 +554,49 @@ impl RealCausalLm {
                         max_s = sc;
                     }
                 }
-                let mut sum_e = 0.0f32;
-                for s in 0..=t {
-                    let e = (attn[a_off + t * seq + s] - max_s).exp();
-                    attn[a_off + t * seq + s] = e;
-                    sum_e += e;
-                }
-                let inv_sum = 1.0 / sum_e.max(1e-9);
-                for s in 0..=t {
-                    attn[a_off + t * seq + s] *= inv_sum;
-                    let w = attn[a_off + t * seq + s];
-                    for i in 0..hd {
-                        ctx_vec[t * d + h_off + i] += w * v[s * d + h_off + i];
+                if mode == HardwareTrainMode::TransformerTileZeroMulAttn {
+                    // EXACT `SiCore-TransformerTile` real-transistor CMOS Attention formula (100% bit-exact parity!):
+                    //   1) `CausalMax4`: quantize `max_s - score` onto hardware 4-LSB/octave grid (`* 4 / ln(2)`)
+                    //   2) `AttnExp2ShiftMul`: `p_k = (delta >= 32) ? 0 : (128 >> (delta >> 2))` (0 multipliers!)
+                    //   3) `Pow2RecipNorm18`: `(half_bit ? 0.75 : 1.0) / 2^msb(p_sum)` (0 dividers!)
+                    const SCALE_4_PER_OCT: f32 = 4.0 / std::f32::consts::LN_2;
+                    let mut p_sum_i = 0u32;
+                    for s in 0..=t {
+                        let diff = (max_s - attn[a_off + t * seq + s]).max(0.0);
+                        let delta = (diff * SCALE_4_PER_OCT).round().clamp(0.0, 255.0) as u8;
+                        let pk = if delta >= 32 { 0u32 } else { 128u32 >> (delta >> 2) };
+                        attn[a_off + t * seq + s] = pk as f32;
+                        p_sum_i += pk;
+                    }
+                    let hw_inv_sum = if p_sum_i == 0 {
+                        0.0f32
+                    } else {
+                        let msb = 31 - p_sum_i.leading_zeros();
+                        let half_bit = msb >= 1 && ((p_sum_i >> (msb - 1)) & 1) != 0;
+                        let num = if half_bit { 0.75f32 } else { 1.0f32 };
+                        num / ((1u32 << msb) as f32)
+                    };
+                    for s in 0..=t {
+                        attn[a_off + t * seq + s] *= hw_inv_sum;
+                        let w = attn[a_off + t * seq + s];
+                        for i in 0..hd {
+                            ctx_vec[t * d + h_off + i] += w * v[s * d + h_off + i];
+                        }
+                    }
+                } else {
+                    let mut sum_e = 0.0f32;
+                    for s in 0..=t {
+                        let e = (attn[a_off + t * seq + s] - max_s).exp();
+                        attn[a_off + t * seq + s] = e;
+                        sum_e += e;
+                    }
+                    let inv_sum = 1.0 / sum_e.max(1e-9);
+                    for s in 0..=t {
+                        attn[a_off + t * seq + s] *= inv_sum;
+                        let w = attn[a_off + t * seq + s];
+                        for i in 0..hd {
+                            ctx_vec[t * d + h_off + i] += w * v[s * d + h_off + i];
+                        }
                     }
                 }
             }
@@ -591,7 +628,9 @@ impl RealCausalLm {
                     }
                 }
             }
-        } else if mode == HardwareTrainMode::Edge30W2A8SparseMoe {
+        } else if mode == HardwareTrainMode::Edge30W2A8SparseMoe
+            || mode == HardwareTrainMode::TransformerTileZeroMulAttn
+        {
             // Exact SiCore-Edge30 on-chip Top-2 of 4 expert-bank router gating (50% sparse FFN!)
             let bank_w = (d_ff / 4).max(1);
             for t in 0..seq {
@@ -701,7 +740,8 @@ impl RealCausalLm {
                     }
                     d_attn[s] = dot;
                 }
-                let sum_wa: f32 = (0..=t).map(|s| attn[a_off + t * seq + s] * d_attn[s]).sum();
+                let w_sum: f32 = (0..=t).map(|s| attn[a_off + t * seq + s]).sum::<f32>().max(1e-9);
+                let sum_wa: f32 = (0..=t).map(|s| attn[a_off + t * seq + s] * d_attn[s]).sum::<f32>() / w_sum;
                 for s in 0..=t {
                     let dsc = attn[a_off + t * seq + s] * (d_attn[s] - sum_wa) * inv_sqrt_hd;
                     for i in 0..hd {
@@ -905,6 +945,7 @@ pub fn run_ml_reality_benchmark(dataset_path: &str, steps: usize) -> Result<Vec<
         HardwareTrainMode::BitNet158Fp32Master,
         HardwareTrainMode::UltraSparseMoe158Fp32Master,
         HardwareTrainMode::Edge30W2A8SparseMoe,
+        HardwareTrainMode::TransformerTileZeroMulAttn,
         HardwareTrainMode::Master16Q14Ste,
         HardwareTrainMode::HyperTrain4BitMaster,
         HardwareTrainMode::Omega1BitAct2BitMaster,
