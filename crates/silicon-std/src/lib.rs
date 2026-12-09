@@ -8,6 +8,7 @@ pub mod l5_audio_codec;
 pub mod l5_cim;
 pub mod l5_cluster_optic;
 pub mod l5_domains;
+pub mod l5_dsp_radar;
 pub mod l5_edge30;
 pub mod l5_graph_gnn;
 pub mod l5_kvcompress;
@@ -42,6 +43,7 @@ pub mod prelude {
     pub use crate::l5_cim::*;
     pub use crate::l5_cluster_optic::*;
     pub use crate::l5_domains::*;
+    pub use crate::l5_dsp_radar::*;
     pub use crate::l5_edge30::*;
     pub use crate::l5_graph_gnn::*;
     pub use crate::l5_kvcompress::*;

@@ -8,7 +8,7 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
     SiCoreEdge30,
-    SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRagVectorTile,
+    SiCoreDspRadarTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRagVectorTile,
     SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
@@ -52,6 +52,7 @@ enum ActiveChip {
     RoboticsVla(SiCoreRoboticsVlaTile),
     RagVector(SiCoreRagVectorTile),
     GraphGnn(SiCoreGraphGnnTile),
+    DspRadar(SiCoreDspRadarTile),
 }
 
 struct SignOffWasmApp {
@@ -124,7 +125,8 @@ impl SignOffWasmApp {
             26 => ActiveChip::AudioCodec(SiCoreAudioCodecTile::build()),
             27 => ActiveChip::RoboticsVla(SiCoreRoboticsVlaTile::build()),
             28 => ActiveChip::RagVector(SiCoreRagVectorTile::build()),
-            _ => ActiveChip::GraphGnn(SiCoreGraphGnnTile::build()),
+            29 => ActiveChip::GraphGnn(SiCoreGraphGnnTile::build()),
+            _ => ActiveChip::DspRadar(SiCoreDspRadarTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -158,6 +160,7 @@ impl SignOffWasmApp {
             ActiveChip::RoboticsVla(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::RagVector(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::GraphGnn(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::DspRadar(d) => (&d.circuit, d.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -241,6 +244,7 @@ impl SignOffWasmApp {
             ActiveChip::RoboticsVla(r) => &r.circuit,
             ActiveChip::RagVector(g) => &g.circuit,
             ActiveChip::GraphGnn(g) => &g.circuit,
+            ActiveChip::DspRadar(d) => &d.circuit,
         }
     }
 
@@ -643,6 +647,22 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(gg.clk);
                 }
+                ActiveChip::DspRadar(dr) => {
+                    self.sim.set_input(dr.en, true);
+                    for k in 0..4 {
+                        self.sim.set_bus(dr.s_i[k], (s.wrapping_mul((k as u8) * 13 + 7)) as u64);
+                        self.sim.set_bus(dr.s_q[k], (s.wrapping_mul((k as u8) * 17 + 11) ^ 0x55) as u64);
+                        self.sim.set_bus(dr.coeff[k], ((s.wrapping_add(k as u8)) & 3) as u64);
+                        self.sim.set_bus(dr.ref_cells[k], (12 + ((s.wrapping_add(k as u8 * 5)) & 31)) as u64);
+                    }
+                    self.sim.set_bus(dr.sh_out, ((s >> 3) & 3) as u64);
+                    self.sim.set_bus(dr.alpha_sel, ((s >> 1) & 3) as u64);
+                    self.sim.set_bus(dr.noise_floor, 12);
+                    self.sim.set_input(dr.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(dr.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(dr.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -691,7 +711,8 @@ impl SignOffWasmApp {
             26 => 40.0, // SiCore-AudioCodecTile 0-Mul WHT-4 + RVQ Search4 + VAD/ZCR
             27 => 32.0, // SiCore-RoboticsVlaTile 0-Mul VLA Flow-Denoise + 1kHz PD + ISO Safety Guard
             28 => 64.0, // SiCore-RagVectorTile 0-Mul Binary Hamming + Top-2 Rerank + 3-Hash Bloom32
-            _ => 48.0,  // SiCore-GraphGnnTile 0-Mul EdgeGate + S4-Invariant Agg4 + NodeUpdateRes4
+            29 => 48.0, // SiCore-GraphGnnTile 0-Mul EdgeGate + S4-Invariant Agg4 + NodeUpdateRes4
+            _ => 56.0,  // SiCore-DspRadarTile 0-Mul 2xDopplerFIR4 + D4 IQ Envelope + CA-CFAR4
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1224,6 +1245,19 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_bus(gg.w_self, 1);
             sim.set_bus(gg.agg_mode, 1);
             sim.set_input(gg.relu_en, true);
+            sim.settle();
+        }
+        ActiveChip::DspRadar(dr) => {
+            sim.set_input(dr.clk, false);
+            sim.set_input(dr.rst_n, false);
+            sim.set_input(dr.en, false);
+            sim.set_input(dr.sram_we, false);
+            sim.settle();
+            sim.clock_tick(dr.clk);
+            sim.set_input(dr.rst_n, true);
+            sim.set_input(dr.en, true);
+            sim.set_bus(dr.alpha_sel, 2);
+            sim.set_bus(dr.noise_floor, 10);
             sim.settle();
         }
     }

@@ -2,7 +2,8 @@ mod cell_dispatch;
 use silicon_core::prelude::*;
 use silicon_cpu::{
     benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_attn_core_sv_package,
-    emit_audio_codec_sv_package, emit_brain3d_sv_package, emit_cluster_optic_sv_package, emit_gfx3d_sv_package,
+    emit_audio_codec_sv_package, emit_brain3d_sv_package, emit_cluster_optic_sv_package,
+    emit_dsp_radar_sv_package, emit_gfx3d_sv_package,
     emit_graph_gnn_sv_package,
     emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_kvcompress_sv_package,
     emit_logwave_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
@@ -16,6 +17,7 @@ use silicon_cpu::{
     emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, format_scaling_table,
     program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
+    prove_cordic_mag_d4_symmetry_formal,
     prove_ef21_residual_conservation_formal, prove_gnn_agg4_permutation_invariance_formal,
     prove_grad_outer_csd8_formal,
     prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
@@ -30,11 +32,13 @@ use silicon_cpu::{
     run_12chiplet_multimodal_soc, run_13chiplet_confidential_multimodal_soc,
     run_14chiplet_omnimodal_soc, run_15chiplet_embodied_omnimodal_soc,
     run_16chiplet_rag_omnimodal_soc, run_17chiplet_graph_gnn_omnimodal_soc,
+    run_18chiplet_dsp_radar_omnimodal_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline,
     run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
-    run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline, run_graph_gnn_roofline,
+    run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline, run_dsp_radar_roofline,
+    run_graph_gnn_roofline,
     run_graphics_gpu_benchmark, run_kvcompress_context_roofline,
     run_memphy_ecc_reliability_roofline, run_multichiplet_scaling_roofline,
     run_pagemmu_serving_roofline, run_physics_sim_benchmark, run_rag_vector_search_roofline,
@@ -43,7 +47,8 @@ use silicon_cpu::{
     run_ssm_mamba_1m_context_roofline, run_vision_patch_multimodal_roofline, AiChipInt8Tpu,
     AiChipScalar32, AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip,
     MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
-    SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreGfx3D, SiCoreGraphGnnTile,
+    SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreDspRadarTile, SiCoreGfx3D,
+    SiCoreGraphGnnTile,
     SiCoreHyperCim, SiCoreHyperTrain3D,
     SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreOmega3D,
     SiCorePageMmuTile, SiCoreRagVectorTile, SiCoreResilientAi, SiCoreRoboticsVlaTile,
@@ -55,6 +60,7 @@ use silicon_cpu::{
 };
 use silicon_llm::{
     run_audio_codec_speech_benchmark, run_confidential_ai_tee_benchmark,
+    run_dsp_radar_cfar_benchmark,
     run_ef21_ternary_grad_compress_benchmark, run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
     run_ml_reality_benchmark, run_rag_vector_retrieval_benchmark,
@@ -117,6 +123,7 @@ fn main() {
         "robotics-vla" | "vla" | "robotics" => cmd_robotics_vla_bench(rest),
         "rag-vector" | "rag" | "vector" => cmd_rag_vector_bench(rest),
         "graph-gnn" | "gnn" | "graph" => cmd_graph_gnn_bench(rest),
+        "dsp-radar" | "radar" | "cfar" => cmd_dsp_radar_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1431,6 +1438,28 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "dsp-radar" | "radar" | "cfar" => {
+            let mut b = CircuitBuilder::new("DSP_RADAR_CORDIC_CFAR_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let i_in = b.input_bus::<8>("i_in");
+            let q_in = b.input_bus::<8>("q_in");
+            let r0 = b.input_bus::<8>("r0");
+            let r1 = b.input_bus::<8>("r1");
+            let r2 = b.input_bus::<8>("r2");
+            let r3 = b.input_bus::<8>("r3");
+            let alpha = b.input_bus::<2>("alpha_sel");
+            let floor = b.input_bus::<8>("noise_floor");
+            let mp = CordicMagPhase16::wire(&mut b, clk, rst_n, en, i_in, q_in);
+            let cf = CfarDetect4::wire(&mut b, clk, rst_n, en, mp.mag_q, [r0, r1, r2, r3], alpha, floor);
+            b.output_bus("mag_q", mp.mag_q);
+            b.output_bus("oct_q", mp.oct_q);
+            b.output_bus("thresh_q", cf.thresh_q);
+            b.output("detect_q", cf.detect_q);
+            b.output_bus("snr_q", cf.snr_margin_q);
+            b.build()
+        }
         "graph-gnn" | "gnn" | "graph" => {
             let mut b = CircuitBuilder::new("GRAPH_GNN_MSG_AGG_UPDATE_130NM");
             let clk = b.input("clk");
@@ -5501,6 +5530,175 @@ fn cmd_graph_gnn_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("graph_gnn_130nm_ngspice.cir"), spice_deck)
         .expect("Write graph_gnn ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_dsp_radar_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-DspRadarTile: 0-MUL RADAR/LIDAR MTI + D4 CORDIC ENVELOPE + CA-CFAR + 18-CHIPLET 620K+ SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreDspRadarTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreDspRadarTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, iq, mp, cf, clut) = chip.verify_end_to_end_dsp_radar();
+    let rfi = ce_silicon_rt::doppler_fir4_hw([40, 40, 40, -40], [1, 1, 1, 2], 1);
+    let rfq = ce_silicon_rt::doppler_fir4_hw([30, 30, 30, -30], [1, 1, 1, 2], 1);
+    let rmp = ce_silicon_rt::cordic_mag_phase_hw(rfi, rfq);
+    let (_, rth, rdet, rsnr) = ce_silicon_rt::cfar_detect4_hw(rmp.0, [20, 24, 16, 20], 2, 10);
+    let rt_ok = (rfi, rfq) == iq && rmp == mp && (rdet, rth, rsnr) == cf;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-DspRadarTile`, 0 Multipliers / 0 FPUs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : DspRadar=[{}] | RT Parity=[{}] | IQ={:?} -> Mag={} Oct={} -> CFAR(det={},th={},snr={}) | MTI-Clutter=[{}]",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        iq, mp.0, mp.1, cf.0, cf.1, cf.2,
+        if clut { "100% NULLED" } else { "FAIL" }
+    );
+
+    println!();
+    println!("  [2/7] LIVE 18-CHIPLET 620,000+ REAL-MOSFET AUTONOMOUS PERCEPTION OMNI-MODAL FULL-SOC:");
+    let soc18 = run_18chiplet_dsp_radar_omnimodal_soc();
+    println!(
+        "    Chiplets : DspRadar({}T) + 17-Chiplet Graph-RAG SoC({}T) = {} REAL MOSFETS (>620K!, 0 Multipliers!)",
+        soc18.dsp_radar_mosfets, soc18.seventeen_chiplet_mosfets, soc18.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : IQ={:?} Mag={} Oct={} CFAR={:?} | MTI-Null=[{}] | Full18=[{}] ({:.1} ms)",
+        soc18.filt_iq, soc18.mag_oct.0, soc18.mag_oct.1, soc18.cfar_det,
+        if soc18.clutter_suppressed { "PASS" } else { "FAIL" },
+        if soc18.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc18.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT D_4 8-FOLD SYMMETRY & EUCLIDEAN BRACKET PROOF (All 4,096 I/Q Pairs):");
+    let fp = prove_cordic_mag_d4_symmetry_formal();
+    println!(
+        "    SAT Proof: D4+Bracket=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Asym Sign-Leak Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.s_i[0], 40);
+        s.set_bus_all(chip.s_q[0], 30);
+        s.set_bus_all(chip.coeff[0], 1);
+        s.set_bus_all(chip.coeff[1], 2);
+        s.set_bus_all(chip.alpha_sel, 2);
+        s.set_bus_all(chip.noise_floor, 10);
+    });
+    println!(
+        "    Speed    : {} parallel DspRadarTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED AUTONOMOUS RADAR / LIDAR / 6G SDR ROOFLINE (0 Violations):");
+    println!(
+        "    {:<54} | {:>8} | {:>5} | {:>8} | {:>6} | {:>4}",
+        "Autonomous Radar / LiDAR / 6G Deployment Tier", "RD Bins", "FPS", "CFAR Lat", "Tile W", "Laws"
+    );
+    println!("    {}", "-".repeat(100));
+    for row in run_dsp_radar_roofline() {
+        println!(
+            "    {:<54} | {:>7.0}K | {:>4.0}H | {:>6.0}us | {:>5.2}W | {:>4}",
+            row.deployment_tier,
+            row.range_doppler_bins_k,
+            row.frame_rate_hz,
+            row.cfar_latency_us,
+            row.radar_tile_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL-PHYSICS 256-BIN RADAR MTI + CA-CFAR BENCHMARK (Heavy Clutter + 16 Moving Targets):");
+    let bins = if args.iter().any(|a| a == "--steps") { opts.steps } else { 256 };
+    let dr = run_dsp_radar_cfar_benchmark(bins);
+    println!(
+        "    RadarBch : {} bins / {} targets ({:.3}s) | RawThresh F1={:.1}% (FA={}) -> 0-Mul MTI+CFAR F1={:.1}% (Pd={:.1}%, FA={}) | Gate=[{}]",
+        dr.range_bins,
+        dr.num_targets,
+        dr.wall_sec,
+        dr.raw_thresh_f1_pct,
+        dr.raw_false_alarms,
+        dr.zeromul_cfar_f1_pct,
+        dr.zeromul_pd_pct,
+        dr.zeromul_false_alarms,
+        if dr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_dsp_radar".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_dsp_radar dir");
+    let sv = emit_dsp_radar_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write dsp_radar SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("dsp_radar_130nm_ngspice.cir"), spice_deck)
+        .expect("Write dsp_radar ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }

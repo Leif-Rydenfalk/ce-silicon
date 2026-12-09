@@ -1208,6 +1208,49 @@ pub const fn node_update_res4_hw(
     if relu_en && clamped < 0 { 0 } else { clamped }
 }
 
+/// Hardware `DopplerFir4ZeroMul` (`SiCore-DspRadarTile`, 0-multiplier pulse compression / MTI!).
+#[inline(always)]
+pub const fn doppler_fir4_hw(s: [i8; 4], c: [u8; 4], sh_out: u8) -> i8 {
+    let mut acc: i16 = 0;
+    let mut i = 0;
+    while i < 4 {
+        let v = s[i] as i16;
+        acc += match c[i] & 3 { 0 => 0, 1 => v, 2 => -v, _ => v << 1 };
+        i += 1;
+    }
+    let sh = acc >> (sh_out & 3);
+    if sh > 127 { 127 } else if sh < -128 { -128 } else { sh as i8 }
+}
+
+/// Hardware `CordicMagPhase16` (`SiCore-DspRadarTile`, D_4-symmetric complex I/Q envelope & octant!).
+#[inline(always)]
+pub const fn cordic_mag_phase_hw(i_in: i8, q_in: i8) -> (u8, u8) {
+    let ax = if i_in == -128 { 127u16 } else if i_in < 0 { (-i_in) as u16 } else { i_in as u16 };
+    let ay = if q_in == -128 { 127u16 } else if q_in < 0 { (-q_in) as u16 } else { q_in as u16 };
+    let (hi, lo, q_gt_i) = if ay > ax { (ay, ax, 1u8) } else { (ax, ay, 0u8) };
+    let raw = hi + (lo >> 2) + (lo >> 3);
+    let mag = if raw > 255 { 255u8 } else { raw as u8 };
+    let oct = (((q_in < 0) as u8) << 2) | (((i_in < 0) as u8) << 1) | q_gt_i;
+    (mag, oct)
+}
+
+/// Hardware `CfarDetect4` (`SiCore-DspRadarTile`, 1-cycle 4-cell CA-CFAR detector!).
+#[inline(always)]
+pub const fn cfar_detect4_hw(cut: u8, refs: [u8; 4], alpha_sel: u8, noise_floor: u8) -> (u8, u8, bool, u8) {
+    let navg = (((refs[0] as u16) + (refs[1] as u16) + (refs[2] as u16) + (refs[3] as u16)) >> 2) as u16;
+    let sc = match alpha_sel & 3 {
+        0 => navg,
+        1 => navg + (navg >> 1),
+        2 => navg << 1,
+        _ => (navg << 1) + (navg >> 1),
+    };
+    let th_s = if sc > 255 { 255u8 } else { sc as u8 };
+    let th = if th_s >= noise_floor { th_s } else { noise_floor };
+    let det = cut >= th;
+    let snr = if det { cut - th } else { 0 };
+    (navg as u8, th, det, snr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,5 +1416,13 @@ mod tests {
         assert_eq!(gm, [48, 18, 0, 15]);
         assert_eq!(gnn_agg4_hw(gm, 0b1011), (81, 48, 25, 3));
         assert_eq!(node_update_res4_hw(12, 1, 81, 48, 25, 1, -4, true), 33);
+
+        // Verify SiCore-DspRadarTile runtime parity (DopplerFIR4 -> CordicMagPhase -> CA-CFAR)
+        let fi = doppler_fir4_hw([40, 40, 40, -40], [1, 1, 1, 2], 1);
+        let fq = doppler_fir4_hw([30, 30, 30, -30], [1, 1, 1, 2], 1);
+        assert_eq!((fi, fq), (80, 60));
+        let (mag, oct) = cordic_mag_phase_hw(fi, fq);
+        assert_eq!((mag, oct), (102, 0));
+        assert_eq!(cfar_detect4_hw(mag, [20, 24, 16, 20], 2, 10), (20, 40, true, 62));
     }
 }

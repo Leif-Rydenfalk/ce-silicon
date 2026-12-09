@@ -3687,3 +3687,170 @@ pub fn run_graph_gnn_classification_benchmark(num_nodes: usize) -> GraphGnnBench
         wall_sec: t0.elapsed().as_secs_f64(),
     }
 }
+
+/// Gate 2 Real-Physics Radar/LiDAR Range-Doppler Target Detection report (`SiCore-DspRadarTile`).
+#[derive(Clone, Debug)]
+pub struct DspRadarBenchReport {
+    pub range_bins: usize,
+    pub num_targets: usize,
+    pub raw_thresh_f1_pct: f64,
+    pub raw_false_alarms: usize,
+    pub zeromul_cfar_f1_pct: f64,
+    pub zeromul_pd_pct: f64,
+    pub zeromul_false_alarms: usize,
+    pub passed: bool,
+    pub wall_sec: f64,
+}
+
+/// Gate 2 Real-Physics Radar/LiDAR Range-Doppler Benchmark (`SiCore-DspRadarTile`, 0 Multipliers!):
+///
+/// Simulates a 256-range-bin × 4-pulse coherent I/Q radar return containing:
+/// - Heavy static ground/building clutter (`|C| ~ 55–85`) across 40% of range bins,
+/// - Receiver thermal Gaussian noise (`σ = 4.5`),
+/// - `16` real moving targets with Doppler phase reversal `[+A, -A, +A, -A]` buried inside clutter!
+///
+/// Compares **Raw Static Thresholding** (blinded by ground clutter -> high false-alarm rate) against
+/// the exact hardware zero-multiplier **`DopplerFir4ZeroMul (MTI [+1,-1,0,0]) -> CordicMagPhase16
+/// -> CfarDetect4`** pipeline!
+pub fn run_dsp_radar_cfar_benchmark(range_bins: usize) -> DspRadarBenchReport {
+    let t0 = Instant::now();
+    let n = range_bins.clamp(64, 1024);
+
+    let mut rng = 0x7764_AADAu64;
+    let next_u64 = |r: &mut u64| -> u64 {
+        *r ^= *r << 13;
+        *r ^= *r >> 7;
+        *r ^= *r << 17;
+        *r
+    };
+    let next_gauss = |r: &mut u64| -> f32 {
+        let mut s = 0.0f32;
+        for _ in 0..6 {
+            s += ((next_u64(r) & 0xFFFF) as f32) / 65536.0;
+        }
+        (s - 3.0) * 1.4142
+    };
+
+    // Place 16 well-separated moving targets across the range profile (spacing >= 12 bins so CFAR
+    // guard/reference cells don't overlap another target).
+    let mut is_target = vec![false; n];
+    let mut num_targets = 0usize;
+    let step = (n / 18).max(8);
+    let mut idx = step;
+    while idx + 4 < n && num_targets < 16 {
+        is_target[idx] = true;
+        num_targets += 1;
+        idx += step;
+    }
+
+    // Generate 4 coherent I/Q pulses per range bin: static clutter + moving target + thermal noise
+    let mut pulses_i = vec![[0i8; 4]; n];
+    let mut pulses_q = vec![[0i8; 4]; n];
+    for r in 0..n {
+        let has_clutter = (r % 5) < 2; // 40% of range bins have heavy static clutter!
+        let cl_i = if has_clutter {
+            50.0 + ((next_u64(&mut rng) % 25) as f32)
+        } else {
+            0.0
+        };
+        let cl_q = if has_clutter {
+            -40.0 - ((next_u64(&mut rng) % 20) as f32)
+        } else {
+            0.0
+        };
+        let (tgt_amp_i, tgt_amp_q) = if is_target[r] { (28.0, 22.0) } else { (0.0, 0.0) };
+        for p in 0..4 {
+            let doppler_sign = if (p & 1) == 0 { 1.0 } else { -1.0 };
+            let vi = cl_i + doppler_sign * tgt_amp_i + 3.5 * next_gauss(&mut rng);
+            let vq = cl_q + doppler_sign * tgt_amp_q + 3.5 * next_gauss(&mut rng);
+            pulses_i[r][p] = vi.round().clamp(-127.0, 127.0) as i8;
+            pulses_q[r][p] = vq.round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+
+    // Exact hardware zero-multiplier primitives:
+    let doppler_fir4_hw = |s: [i8; 4], c: [u8; 4], sh: u8| -> i8 {
+        let mut acc: i16 = 0;
+        for k in 0..4 {
+            let v = s[k] as i16;
+            acc += match c[k] & 3 { 0 => 0, 1 => v, 2 => -v, _ => v << 1 };
+        }
+        (acc >> (sh & 3)).clamp(-128, 127) as i8
+    };
+    let mag_hw = |ii: i8, qq: i8| -> u8 {
+        let ax = if ii == -128 { 127u16 } else { (ii as i16).unsigned_abs() };
+        let ay = if qq == -128 { 127u16 } else { (qq as i16).unsigned_abs() };
+        let (hi, lo) = if ay > ax { (ay, ax) } else { (ax, ay) };
+        (hi + (lo >> 2) + (lo >> 3)).min(255) as u8
+    };
+    let cfar4_hw = |cut: u8, refs: [u8; 4], alpha_sel: u8, floor: u8| -> bool {
+        let navg = (((refs[0] as u16) + (refs[1] as u16) + (refs[2] as u16) + (refs[3] as u16)) >> 2) as u16;
+        let sc = match alpha_sel & 3 {
+            0 => navg,
+            1 => navg + (navg >> 1),
+            2 => navg << 1,
+            _ => (navg << 1) + (navg >> 1),
+        };
+        let th = (sc.min(255) as u8).max(floor);
+        cut >= th
+    };
+
+    // 1. Baseline: Raw single-pulse envelope thresholding (no MTI clutter canceler)
+    let mut raw_tp = 0usize;
+    let mut raw_fp = 0usize;
+    for r in 0..n {
+        let det = mag_hw(pulses_i[r][0], pulses_q[r][0]) >= 32;
+        if det && is_target[r] { raw_tp += 1; }
+        if det && !is_target[r] { raw_fp += 1; }
+    }
+    let raw_f1 = if raw_tp == 0 {
+        0.0
+    } else {
+        (2.0 * raw_tp as f64) * 100.0 / ((num_targets + raw_tp + raw_fp) as f64)
+    };
+
+    // 2. Zero-Multiplier SiCore-DspRadarTile pipeline:
+    //    4-pulse Doppler MTI [+1, -1, +1, -1] (c=[1,2,1,2], sh=1 -> /2) nulls ALL static clutter
+    //    and coherently integrates moving targets by 2x -> CordicMagPhase16 -> CA-CFAR (2.5x, floor 30)!
+    let mut mti_mag = vec![0u8; n];
+    for r in 0..n {
+        let fi = doppler_fir4_hw(pulses_i[r], [1, 2, 1, 2], 1);
+        let fq = doppler_fir4_hw(pulses_q[r], [1, 2, 1, 2], 1);
+        mti_mag[r] = mag_hw(fi, fq);
+    }
+
+    let mut zm_tp = 0usize;
+    let mut zm_fp = 0usize;
+    for r in 0..n {
+        // 4 surrounding reference cells with 1-cell guard band on each side: [r-3, r-2, r+2, r+3]
+        let refs = [
+            mti_mag[(r + n - 3) % n],
+            mti_mag[(r + n - 2) % n],
+            mti_mag[(r + 2) % n],
+            mti_mag[(r + 3) % n],
+        ];
+        let det = cfar4_hw(mti_mag[r], refs, 3, 30); // alpha=2.5x, min floor=30
+        if det && is_target[r] { zm_tp += 1; }
+        if det && !is_target[r] { zm_fp += 1; }
+    }
+
+    let pd_pct = (zm_tp as f64) * 100.0 / (num_targets.max(1) as f64);
+    let zm_f1 = if zm_tp == 0 {
+        0.0
+    } else {
+        (2.0 * zm_tp as f64) * 100.0 / ((num_targets + zm_tp + zm_fp) as f64)
+    };
+    let passed = pd_pct >= 95.0 && zm_f1 >= 95.0 && zm_fp <= 1 && zm_f1 >= raw_f1 + 40.0;
+
+    DspRadarBenchReport {
+        range_bins: n,
+        num_targets,
+        raw_thresh_f1_pct: raw_f1,
+        raw_false_alarms: raw_fp,
+        zeromul_cfar_f1_pct: zm_f1,
+        zeromul_pd_pct: pd_pct,
+        zeromul_false_alarms: zm_fp,
+        passed,
+        wall_sec: t0.elapsed().as_secs_f64(),
+    }
+}
