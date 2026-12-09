@@ -10,10 +10,11 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     emit_attn_core_sv_package, emit_brain3d_sv_package, emit_edge30_sv_package,
     emit_gfx3d_sv_package, emit_hyper_cim_sv_package, emit_master16_train_sv_package,
-    emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package,
-    emit_transformer_tile_sv_package, prove_edge30_dual_mode_mul_formal,
-    run_edge30_kenya30_shootout, AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore,
-    SiCoreEdge30, SiCoreHyperCim, SiCoreMaster16Train, SiCoreResilientAi, SiCoreSparseRouter,
+    emit_rope_qk_sv_package, emit_simgrid_sv_package, emit_sparse_pod_tile_sv_package,
+    emit_sparse_router_sv_package, emit_transformer_tile_sv_package,
+    prove_edge30_dual_mode_mul_formal, prove_qk_csd_mul4x8_formal, run_edge30_kenya30_shootout,
+    AiChipInt8Tpu, SiCore64, SiCoreAi32, SiCoreAttnCore, SiCoreEdge30, SiCoreHyperCim,
+    SiCoreMaster16Train, SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSparseRouter,
     SiCoreTransformerTile,
 };
 use silicon_llm::{run_ml_reality_benchmark, HardwareTrainMode};
@@ -301,6 +302,11 @@ fn cell_validate_arch(payload: &str) {
             let t = c.topology3d(foundry, 2.0);
             (c.circuit, t, 56.0, ArithmeticClass::Ternary158Bit, false)
         }
+        "rope-qk" | "sicore-rope-qk" | "rope" => {
+            let c = SiCoreRoPEQKTile::build();
+            let t = c.topology3d(foundry, 2.0);
+            (c.circuit, t, 48.0, ArithmeticClass::Int4W4A8, false)
+        }
         "hyper-cim" | "sicore-hypercim" => {
             let c = SiCoreHyperCim::build();
             let t = c.topology3d(foundry, 2.0);
@@ -385,6 +391,13 @@ fn cell_validate_arch(payload: &str) {
                 && fp.fault_caught_report.counterexample.is_some(),
             fp.equiv_report.cnf_clauses,
             fp.equiv_report.decisions,
+        )
+    } else if matches!(arch.to_ascii_lowercase().as_str(), "rope-qk" | "sicore-rope-qk" | "rope") {
+        let fp = prove_qk_csd_mul4x8_formal();
+        (
+            fp.equiv_passed && fp.fault_caught,
+            fp.equiv_clauses,
+            fp.equiv_decisions as usize,
         )
     } else {
         (true, 0, 0)
@@ -506,6 +519,7 @@ fn cell_export_rtl(payload: &str) {
         "edge30" | "sicore-edge30" => emit_edge30_sv_package(),
         "attn-core" | "sicore-attn" | "attn" => emit_attn_core_sv_package(),
         "transformer" | "transformer-tile" | "tx-tile" => emit_transformer_tile_sv_package(),
+        "rope-qk" | "sicore-rope-qk" | "rope" => emit_rope_qk_sv_package(),
         "hyper-cim" | "sicore-hypercim" => emit_hyper_cim_sv_package(),
         "sicore-ai32" | "ai32" => emit_synthesizable_sv_package(),
         "sparse-router" => emit_sparse_router_sv_package(),
@@ -569,6 +583,20 @@ fn cell_tapeout_gds(payload: &str) {
     let arch = json_get_str(payload, "arch").unwrap_or_else(|| "edge30-pe".into());
     let out_file = json_get_str(payload, "out");
     let circuit: Circuit = match arch.to_ascii_lowercase().as_str() {
+        "rope-qk" | "rope-csd" => {
+            let mut b = CircuitBuilder::new("ROPE_CORDIC_QK_CSD_130NM");
+            let x_in = b.input_bus::<8>("x_in");
+            let y_in = b.input_bus::<8>("y_in");
+            let angle = b.input_bus::<5>("angle");
+            let k8 = b.input_bus::<8>("k8");
+            let rot = RopeCordicPair8::wire(&mut b, x_in, y_in, angle);
+            let q4 = Bus::new([rot.x_out.0[4], rot.x_out.0[5], rot.x_out.0[6], rot.x_out.0[7]]);
+            let prod = QkCsdMul4x8::wire(&mut b, q4, k8).prod12;
+            b.output_bus("rx_out", rot.x_out);
+            b.output_bus("ry_out", rot.y_out);
+            b.output_bus("qk_prod12", prod);
+            b.build()
+        }
         "norm-res" | "recip-norm" => {
             let mut b = CircuitBuilder::new("POW2_RECIP_NORM18_RES_130NM");
             let num18 = b.input_bus::<18>("num18");

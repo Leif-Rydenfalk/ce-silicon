@@ -25,6 +25,7 @@ pub enum HardwareTrainMode {
     UltraSparseMoe158Fp32Master,
     Edge30W2A8SparseMoe,
     TransformerTileZeroMulAttn,
+    RopeQkZeroMulFullAttn,
     Master16Q14Ste,
     HyperTrain4BitMaster,
     Omega1BitAct2BitMaster,
@@ -40,6 +41,7 @@ impl HardwareTrainMode {
             HardwareTrainMode::UltraSparseMoe158Fp32Master => "UltraSparse-10T Arch (PK-MoE 1.58b+FP32)",
             HardwareTrainMode::Edge30W2A8SparseMoe => "SiCore-Edge30 (W2A8 {-1,0,+1,+2} Top-2/4 MoE)",
             HardwareTrainMode::TransformerTileZeroMulAttn => "SiCore-TransformerTile (0-Mul Exp2Attn+W2A8)",
+            HardwareTrainMode::RopeQkZeroMulFullAttn => "SiCore-RoPEQK (0-Mul CORDIC RoPE+CSD QK+Exp2)",
             HardwareTrainMode::Master16Q14Ste => "SiCore-Master16Train (1.58b + Q1.14 On-Chip)",
             HardwareTrainMode::HyperTrain4BitMaster => "SiCore-HyperTrain3D (1.58b + 4b Master)",
             HardwareTrainMode::Omega1BitAct2BitMaster => "SiCore-Omega3D (1b XNOR + 1b Act + 2b Master)",
@@ -196,7 +198,9 @@ impl LinearLayer {
             HardwareTrainMode::BitNet158Fp32Master | HardwareTrainMode::UltraSparseMoe158Fp32Master => {
                 quant_ternary_158(&self.w)
             }
-            HardwareTrainMode::Edge30W2A8SparseMoe | HardwareTrainMode::TransformerTileZeroMulAttn => {
+            HardwareTrainMode::Edge30W2A8SparseMoe
+            | HardwareTrainMode::TransformerTileZeroMulAttn
+            | HardwareTrainMode::RopeQkZeroMulFullAttn => {
                 quant_edge30_w2a8(&self.w)
             }
             HardwareTrainMode::Master16Q14Ste => {
@@ -252,6 +256,7 @@ impl LinearLayer {
             | HardwareTrainMode::UltraSparseMoe158Fp32Master
             | HardwareTrainMode::Edge30W2A8SparseMoe
             | HardwareTrainMode::TransformerTileZeroMulAttn
+            | HardwareTrainMode::RopeQkZeroMulFullAttn
             | HardwareTrainMode::Master16Q14Ste
             | HardwareTrainMode::HyperTrain4BitMaster => quant_act_int8(x),
             HardwareTrainMode::Omega1BitAct2BitMaster => quant_act_1bit_xnor(x),
@@ -465,6 +470,7 @@ impl RealCausalLm {
                 | HardwareTrainMode::UltraSparseMoe158Fp32Master
                 | HardwareTrainMode::Edge30W2A8SparseMoe
                 | HardwareTrainMode::TransformerTileZeroMulAttn
+                | HardwareTrainMode::RopeQkZeroMulFullAttn
         ) {
             for v in &mut wo.w { *v *= 0.25; }
             for v in &mut ff2.w { *v *= 0.25; }
@@ -536,6 +542,54 @@ impl RealCausalLm {
         let n_heads = 4usize;
         let hd = d / n_heads;
         let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+
+        // For `RopeQkZeroMulFullAttn`, apply EXACT real-transistor `RopeCordicPair8` (3-stage
+        // shift-add CORDIC RoPE) + 4-bit CSD `Q` × INT8 `K` quantization directly to `(q, k)`!
+        let mut q_eff = q;
+        let mut k_eff = k;
+        let mut rope_angles: Vec<f32> = Vec::new();
+        if mode == HardwareTrainMode::RopeQkZeroMulFullAttn {
+            let pairs = hd / 2;
+            rope_angles = vec![0.0f32; seq * pairs];
+            let mut rope_codes = vec![0u8; seq * pairs];
+            for t in 0..seq {
+                for p in 0..pairs {
+                    let freq = 10_000.0f32.powf(-(2.0 * p as f32) / (hd as f32));
+                    let (code, ang) = silicon_cpu::rope_quantize_angle((t as f32) * freq);
+                    rope_codes[t * pairs + p] = code;
+                    rope_angles[t * pairs + p] = ang;
+                }
+            }
+            for h in 0..n_heads {
+                let h_off = h * hd;
+                for t in 0..seq {
+                    let base = t * d + h_off;
+                    // Per-head symmetric INT8 scale for exact `RopeCordicPair8` hardware bit-execution
+                    let q_max = q_eff[base..base + hd].iter().fold(1e-6f32, |m, &x| m.max(x.abs()));
+                    let k_max = k_eff[base..base + hd].iter().fold(1e-6f32, |m, &x| m.max(x.abs()));
+                    let q_s = q_max / 110.0;
+                    let k_s = k_max / 110.0;
+                    for p in 0..pairs {
+                        let code = rope_codes[t * pairs + p];
+                        let qi0 = (q_eff[base + 2 * p] / q_s).round().clamp(-127.0, 127.0) as i8;
+                        let qi1 = (q_eff[base + 2 * p + 1] / q_s).round().clamp(-127.0, 127.0) as i8;
+                        let (rq0, rq1) = silicon_cpu::ref_rope_cordic_pair8(qi0, qi1, code);
+                        // Exact `QkCsdMul4x8` 4-bit signed top-nibble CSD quantization (`[-8, +7]`) on Q!
+                        let q4_0 = ((rq0 as f32) / 16.0).round().clamp(-8.0, 7.0) * 16.0;
+                        let q4_1 = ((rq1 as f32) / 16.0).round().clamp(-8.0, 7.0) * 16.0;
+                        q_eff[base + 2 * p] = q4_0 * q_s;
+                        q_eff[base + 2 * p + 1] = q4_1 * q_s;
+
+                        let ki0 = (k_eff[base + 2 * p] / k_s).round().clamp(-127.0, 127.0) as i8;
+                        let ki1 = (k_eff[base + 2 * p + 1] / k_s).round().clamp(-127.0, 127.0) as i8;
+                        let (rk0, rk1) = silicon_cpu::ref_rope_cordic_pair8(ki0, ki1, code);
+                        k_eff[base + 2 * p] = (rk0 as f32) * k_s;
+                        k_eff[base + 2 * p + 1] = (rk1 as f32) * k_s;
+                    }
+                }
+            }
+        }
+
         let mut attn = vec![0.0f32; n_heads * seq * seq];
         let mut ctx_vec = vec![0.0f32; seq * d];
         for h in 0..n_heads {
@@ -546,7 +600,7 @@ impl RealCausalLm {
                 for s in 0..=t {
                     let mut dot = 0.0f32;
                     for i in 0..hd {
-                        dot += q[t * d + h_off + i] * k[s * d + h_off + i];
+                        dot += q_eff[t * d + h_off + i] * k_eff[s * d + h_off + i];
                     }
                     let sc = dot * inv_sqrt_hd;
                     attn[a_off + t * seq + s] = sc;
@@ -554,7 +608,9 @@ impl RealCausalLm {
                         max_s = sc;
                     }
                 }
-                if mode == HardwareTrainMode::TransformerTileZeroMulAttn {
+                if mode == HardwareTrainMode::TransformerTileZeroMulAttn
+                    || mode == HardwareTrainMode::RopeQkZeroMulFullAttn
+                {
                     // EXACT `SiCore-TransformerTile` real-transistor CMOS Attention formula (100% bit-exact parity!):
                     //   1) `CausalMax4`: quantize `max_s - score` onto hardware 4-LSB/octave grid (`* 4 / ln(2)`)
                     //   2) `AttnExp2ShiftMul`: `p_k = (delta >= 32) ? 0 : (128 >> (delta >> 2))` (0 multipliers!)
@@ -630,6 +686,7 @@ impl RealCausalLm {
             }
         } else if mode == HardwareTrainMode::Edge30W2A8SparseMoe
             || mode == HardwareTrainMode::TransformerTileZeroMulAttn
+            || mode == HardwareTrainMode::RopeQkZeroMulFullAttn
         {
             // Exact SiCore-Edge30 on-chip Top-2 of 4 expert-bank router gating (50% sparse FFN!)
             let bank_w = (d_ff / 4).max(1);
@@ -745,8 +802,32 @@ impl RealCausalLm {
                 for s in 0..=t {
                     let dsc = attn[a_off + t * seq + s] * (d_attn[s] - sum_wa) * inv_sqrt_hd;
                     for i in 0..hd {
-                        dq[t * d + h_off + i] += dsc * k[s * d + h_off + i];
-                        dk[s * d + h_off + i] += dsc * q[t * d + h_off + i];
+                        dq[t * d + h_off + i] += dsc * k_eff[s * d + h_off + i];
+                        dk[s * d + h_off + i] += dsc * q_eff[t * d + h_off + i];
+                    }
+                }
+            }
+        }
+
+        // Exact inverse RoPE rotation `R(-angle)` on `(dq, dk)` for `RopeQkZeroMulFullAttn`!
+        if mode == HardwareTrainMode::RopeQkZeroMulFullAttn {
+            let pairs = hd / 2;
+            for h in 0..n_heads {
+                let h_off = h * hd;
+                for t in 0..seq {
+                    let base = t * d + h_off;
+                    for p in 0..pairs {
+                        let ang = rope_angles[t * pairs + p];
+                        let (sn, cs) = ang.sin_cos();
+                        let gq0 = dq[base + 2 * p];
+                        let gq1 = dq[base + 2 * p + 1];
+                        dq[base + 2 * p] = gq0 * cs + gq1 * sn;
+                        dq[base + 2 * p + 1] = -gq0 * sn + gq1 * cs;
+
+                        let gk0 = dk[base + 2 * p];
+                        let gk1 = dk[base + 2 * p + 1];
+                        dk[base + 2 * p] = gk0 * cs + gk1 * sn;
+                        dk[base + 2 * p + 1] = -gk0 * sn + gk1 * cs;
                     }
                 }
             }
@@ -946,6 +1027,7 @@ pub fn run_ml_reality_benchmark(dataset_path: &str, steps: usize) -> Result<Vec<
         HardwareTrainMode::UltraSparseMoe158Fp32Master,
         HardwareTrainMode::Edge30W2A8SparseMoe,
         HardwareTrainMode::TransformerTileZeroMulAttn,
+        HardwareTrainMode::RopeQkZeroMulFullAttn,
         HardwareTrainMode::Master16Q14Ste,
         HardwareTrainMode::HyperTrain4BitMaster,
         HardwareTrainMode::Omega1BitAct2BitMaster,
