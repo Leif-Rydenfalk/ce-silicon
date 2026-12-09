@@ -7,10 +7,10 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreClusterOpticTile, SiCoreEdge30,
-    SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoPEQKTile, SiCoreSoCCtrlTile,
-    SiCoreSpecDecodeTile, SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile,
-    SiCoreVisionPatchTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile,
-    WavePipeChip,
+    SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoPEQKTile,
+    SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
+    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
+    SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
@@ -45,6 +45,7 @@ enum ActiveChip {
     SsmMamba(SiCoreSsmMambaTile),
     ClusterOptic(SiCoreClusterOpticTile),
     VisionPatch(SiCoreVisionPatchTile),
+    SecurityTee(SiCoreSecurityTeeTile),
 }
 
 struct SignOffWasmApp {
@@ -112,7 +113,8 @@ impl SignOffWasmApp {
             21 => ActiveChip::PageMmu(SiCorePageMmuTile::build()),
             22 => ActiveChip::SsmMamba(SiCoreSsmMambaTile::build()),
             23 => ActiveChip::ClusterOptic(SiCoreClusterOpticTile::build()),
-            _ => ActiveChip::VisionPatch(SiCoreVisionPatchTile::build()),
+            24 => ActiveChip::VisionPatch(SiCoreVisionPatchTile::build()),
+            _ => ActiveChip::SecurityTee(SiCoreSecurityTeeTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -141,6 +143,7 @@ impl SignOffWasmApp {
             ActiveChip::SsmMamba(s) => (&s.circuit, s.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::ClusterOptic(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::VisionPatch(v) => (&v.circuit, v.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::SecurityTee(s) => (&s.circuit, s.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -219,6 +222,7 @@ impl SignOffWasmApp {
             ActiveChip::SsmMamba(s) => &s.circuit,
             ActiveChip::ClusterOptic(c) => &c.circuit,
             ActiveChip::VisionPatch(v) => &v.circuit,
+            ActiveChip::SecurityTee(s) => &s.circuit,
         }
     }
 
@@ -545,6 +549,25 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(vp.clk);
                 }
+                ActiveChip::SecurityTee(st) => {
+                    let s16 = ((s as u16) << 8) | (s.wrapping_mul(37) as u16);
+                    self.sim.set_input(st.en, true);
+                    self.sim.set_input(st.loopback_en, true);
+                    self.sim.set_bus(st.pt_x, s16 as u64);
+                    self.sim.set_bus(st.pt_y, s16.rotate_left(5) as u64);
+                    self.sim.set_bus(st.k0, 0x1918);
+                    self.sim.set_bus(st.k1, 0x1110);
+                    self.sim.set_input(st.mac_step, true);
+                    self.sim.set_bus(st.mac_key, 0xCAFE);
+                    self.sim.set_input(st.req_valid, true);
+                    self.sim.set_bus(st.req_tenant, 0);
+                    self.sim.set_bus(st.req_addr, 0x40 | ((s & 15) as u64));
+                    self.sim.set_input(st.req_is_write, false);
+                    self.sim.set_input(st.kv_we, (s & 3) == 0);
+                    self.sim.set_bus(st.kv_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(st.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -588,7 +611,8 @@ impl SignOffWasmApp {
             21 => 32.0, // SiCore-PageMmuTile Radix Prefix CAM + Zero-Skip Compactor + Cont-Batch Sched
             22 => 48.0, // SiCore-SsmMambaTile 0-Mul Shift-Decay SSM + 4-Tap Conv1D + Hybrid Blend
             23 => 32.0, // SiCore-ClusterOpticTile EF21 8x Grad Compressor + RedScat4 + 4-VC Credit Flow
-            _ => 40.0,  // SiCore-VisionPatchTile 0-Mul 2x2 PatchConv + 2D-RoPE + SpatialPool2x2
+            24 => 40.0, // SiCore-VisionPatchTile 0-Mul 2x2 PatchConv + 2D-RoPE + SpatialPool2x2
+            _ => 32.0,  // SiCore-SecurityTeeTile Constant-Time Speck-32 ARX + ARX-MAC + 4-Tenant FW
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1020,6 +1044,29 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.clock_tick(vp.clk);
             sim.set_input(vp.rst_n, true);
             sim.set_input(vp.en, true);
+            sim.settle();
+        }
+        ActiveChip::SecurityTee(st) => {
+            sim.set_input(st.clk, false);
+            sim.set_input(st.rst_n, false);
+            sim.set_input(st.en, false);
+            sim.set_input(st.loopback_en, true);
+            sim.set_input(st.mac_clear, false);
+            sim.set_input(st.mac_step, false);
+            sim.set_input(st.verify_en, false);
+            sim.set_input(st.cfg_we, false);
+            sim.set_input(st.req_valid, false);
+            sim.set_input(st.kv_we, false);
+            sim.settle();
+            sim.clock_tick(st.clk);
+            sim.set_input(st.rst_n, true);
+            sim.set_input(st.cfg_we, true);
+            sim.set_bus(st.cfg_tenant, 0);
+            sim.set_bus(st.cfg_base, 0x40);
+            sim.set_bus(st.cfg_mask, 0xF0);
+            sim.set_input(st.cfg_wperm, false);
+            sim.clock_tick(st.clk);
+            sim.set_input(st.cfg_we, false);
             sim.settle();
         }
     }

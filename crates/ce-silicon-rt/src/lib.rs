@@ -956,6 +956,33 @@ pub const fn spatial_pool2x2_hw(t: [i8; 4], sal_thresh: u8) -> (i8, i8, u8, bool
     (max_v, avg_v, sal, sal >= sal_thresh)
 }
 
+/// Hardware `SpeckArxEnc2Pipe` (`SiCore-SecurityTeeTile`, constant-time 0-mul ARX cipher!).
+#[inline(always)]
+pub const fn speck32_enc2_hw(x: u16, y: u16, k0: u16, k1: u16) -> (u16, u16) {
+    let x1 = x.rotate_right(7).wrapping_add(y) ^ k0;
+    let y1 = y.rotate_left(2) ^ x1;
+    let x2 = x1.rotate_right(7).wrapping_add(y1) ^ k1;
+    let y2 = y1.rotate_left(2) ^ x2;
+    (x2, y2)
+}
+
+/// Hardware `SpeckArxDec2Pipe` (`SiCore-SecurityTeeTile`, exact ARX bijection!).
+#[inline(always)]
+pub const fn speck32_dec2_hw(x: u16, y: u16, k0: u16, k1: u16) -> (u16, u16) {
+    let y1 = (y ^ x).rotate_right(2);
+    let x1 = (x ^ k1).wrapping_sub(y1).rotate_left(7);
+    let y0 = (y1 ^ x1).rotate_right(2);
+    let x0 = (x1 ^ k0).wrapping_sub(y0).rotate_left(7);
+    (x0, y0)
+}
+
+/// Hardware `ArxAuthMac16` step (`SiCore-SecurityTeeTile`, bijective rolling keyed 16-bit MAC!).
+#[inline(always)]
+pub const fn arx_mac16_step_hw(tag_prev: u16, ct_x: u16, ct_y: u16, mac_key: u16) -> u16 {
+    let mx = (tag_prev ^ ct_x).rotate_right(7).wrapping_add(ct_y) ^ mac_key;
+    mx ^ ct_y.rotate_left(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,5 +1104,11 @@ mod tests {
         assert_eq!(rope2d_axial_hw(62, -26, 1), (66, 28));
         assert_eq!(rope2d_axial_hw(48, -32, 3), (-12, 60));
         assert_eq!(spatial_pool2x2_hw([66, 28, -12, 60], 30), (66, 35, 41, true));
+
+        // Verify SiCore-SecurityTeeTile runtime parity (Speck-32 Enc/Dec + ARX MAC)
+        let (cx, cy) = speck32_enc2_hw(0x6574, 0x694C, 0x1918, 0x1110);
+        assert_eq!(speck32_dec2_hw(cx, cy, 0x1918, 0x1110), (0x6574, 0x694C));
+        let tag = arx_mac16_step_hw(0, cx, cy, 0xCAFE);
+        assert_ne!(tag, arx_mac16_step_hw(0, cx ^ 1, cy, 0xCAFE));
     }
 }
