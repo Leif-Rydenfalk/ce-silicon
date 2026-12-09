@@ -7,32 +7,35 @@ use silicon_cpu::{
     emit_master16_train_sv_package, emit_memphy_sv_package, emit_omega3d_sv_package,
     emit_pagemmu_sv_package, emit_rope_qk_sv_package, emit_simgrid_sv_package,
     emit_soc_ctrl_sv_package, emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package,
-    emit_specdecode_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
-    emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package, emit_zeromul_norm_sv_package,
-    emit_zeromul_train_sv_package, format_scaling_table, program_collatz,
-    program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
+    emit_specdecode_sv_package, emit_ssm_mamba_sv_package, emit_tokengen_sv_package,
+    emit_transformer_tile_sv_package, emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package,
+    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, format_scaling_table,
+    program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
     prove_grad_outer_csd8_formal, prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
-    prove_qk_csd_mul4x8_formal, prove_sat_res_add8_formal, prove_spec_prefix_commit4_formal,
-    prove_temp_jitter_argmax_formal, prove_tile_barrier_deadlock_free_formal,
-    prove_zero_skip_pack4_formal, run_1000x_ai_shootout, run_3d_checkerboard_brain_sim,
-    run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
-    run_9chiplet_full_soc_cmos_pipeline, run_beat_intel_fault_shootout, run_bitwidth_scaling_bench,
-    run_cache_noc_ablation, run_chained_3tile_cmos_llm_pipeline, run_graphics_gpu_benchmark,
+    prove_qk_csd_mul4x8_formal, prove_sat_res_add8_formal, prove_shift_decay_ssm_formal,
+    prove_spec_prefix_commit4_formal, prove_temp_jitter_argmax_formal,
+    prove_tile_barrier_deadlock_free_formal, prove_zero_skip_pack4_formal,
+    run_1000x_ai_shootout, run_10chiplet_hybrid_ssm_transformer_soc,
+    run_3d_checkerboard_brain_sim, run_7chiplet_full_soc_cmos_pipeline,
+    run_8chiplet_full_soc_with_ecc_bitflips, run_9chiplet_full_soc_cmos_pipeline,
+    run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
+    run_chained_3tile_cmos_llm_pipeline, run_graphics_gpu_benchmark,
     run_kvcompress_context_roofline, run_memphy_ecc_reliability_roofline,
     run_multichiplet_scaling_roofline, run_pagemmu_serving_roofline, run_physics_sim_benchmark,
-    run_specdecode_roofline, AiChipInt8Tpu, AiChipScalar32, AiChipWave3D, Brain3DCheckerboard,
-    Brain3DCheckerboardV2, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D,
-    SiCore16, SiCore64, SiCore8, SiCoreAi32, SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim,
-    SiCoreHyperTrain3D, SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile,
-    SiCoreOmega3D, SiCorePageMmuTile, SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSimGrid3D,
-    SiCoreSoCCtrlTile, SiCoreSparsePodTile, SiCoreSparseRouter, SiCoreSpecDecodeTile,
-    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreXnorPop, SiCoreZeroMulFabric4,
-    SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
+    run_specdecode_roofline, run_ssm_mamba_1m_context_roofline, AiChipInt8Tpu, AiChipScalar32,
+    AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip, MiniGpu64,
+    MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
+    SiCoreAttnCore, SiCoreGfx3D, SiCoreHyperCim, SiCoreHyperTrain3D, SiCoreKvCompressTile,
+    SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreOmega3D, SiCorePageMmuTile,
+    SiCoreResilientAi, SiCoreRoPEQKTile, SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile,
+    SiCoreSparseRouter, SiCoreSpecDecodeTile, SiCoreSsmMambaTile, SiCoreTokenGenTile,
+    SiCoreTransformerTile, SiCoreXnorPop, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
+    SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_llm::{
-    run_imperfect_silicon_llm_experiment, run_ml_reality_benchmark,
-    run_real_100m_streaming_benchmark, run_workload_driven_chip_design,
+    run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
+    run_ml_reality_benchmark, run_real_100m_streaming_benchmark, run_workload_driven_chip_design,
     run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
     train_and_verify_on_silicon_with_data, HardwareTrainMode, DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
 };
@@ -83,6 +86,7 @@ fn main() {
         "soc-ctrl" | "full-soc" | "socctrl" => cmd_soc_ctrl_bench(rest),
         "memphy" | "mem-phy" | "mem-ecc" | "ucie" => cmd_memphy_bench(rest),
         "pagemmu" | "page-mmu" | "radix" => cmd_pagemmu_bench(rest),
+        "ssm-mamba" | "mamba" | "ssm" => cmd_ssm_mamba_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1397,6 +1401,26 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "ssm-mamba" | "mamba" | "ssm" => {
+            let mut b = CircuitBuilder::new("SSM_SHIFT_DECAY_CONV1D_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("step_en");
+            let x = b.input_bus::<8>("x_in");
+            let w0 = b.input_bus::<2>("w0");
+            let w1 = b.input_bus::<2>("w1");
+            let w2 = b.input_bus::<2>("w2");
+            let w3 = b.input_bus::<2>("w3");
+            let dk = b.input_bus::<2>("decay_k");
+            let bc = b.input_bus::<2>("b_code");
+            let cc = b.input_bus::<2>("c_code");
+            let cv = DepthwiseConv1d4::wire(&mut b, clk, rst_n, en, x, w0, w1, w2, w3);
+            let ssm = ShiftDecaySsmLane::wire(&mut b, clk, rst_n, en, cv.conv_out, dk, bc, cc);
+            b.output_bus("conv_out", cv.conv_out);
+            b.output_bus("h_q", ssm.h_q);
+            b.output_bus("y_out", ssm.y_out);
+            b.build()
+        }
         "page-mmu" | "pagemmu" | "zeroskip-cam" => {
             let mut b = CircuitBuilder::new("PAGEMMU_ZEROSKIP_CAM_130NM");
             let clk = b.input("clk");
@@ -3907,6 +3931,182 @@ fn cmd_pagemmu_bench(args: &[String]) {
         .expect("Write pagemmu ngspice deck");
     println!();
     println!("  [6/6] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_ssm_mamba_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-SsmMambaTile: ZERO-MUL SHIFT-DECAY SSM (MAMBA-2) + CONV1D + 10-CHIPLET 425K SOC + REAL ML");
+
+    let t_build = Instant::now();
+    let chip = SiCoreSsmMambaTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreSsmMambaTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, cv, sy, hyb, hq) = chip.verify_end_to_end_ssm_mamba();
+    let rt_cv0 = ce_silicon_rt::depthwise_conv1d4_hw([96, 0, 0, 0], [2, 1, 3, 1]);
+    let (rt_h0, rt_y0) = ce_silicon_rt::shift_decay_ssm_step_hw(0, rt_cv0, 3, 2, 2);
+    let rt_ok = rt_cv0 == 48 && rt_h0 == 96 && rt_y0 == 12 && ce_silicon_rt::hybrid_blend8_hw(12, 68, 2) == 40;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-SsmMambaTile`, 0 Multipliers / 0 exp() / O(1) State):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : SsmMamba=[{}] | RT Parity=[{}] | Conv={:?} -> SSM={:?} -> Hybrid={:?} | h_q={:?}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        cv, sy, hyb, hq
+    );
+
+    println!();
+    println!("  [2/7] LIVE 10-CHIPLET 425K+ REAL-MOSFET HYBRID SSM-TRANSFORMER FULL-SOC (ALL 10 CHIPLETS LIVE!):");
+    let soc10 = run_10chiplet_hybrid_ssm_transformer_soc();
+    println!(
+        "    Chiplets : SsmMamba({}T) + 9-Chiplet ZeroMul SoC({}T) = {} REAL MOSFETS (0 Multipliers!)",
+        soc10.ssm_mamba_mosfets, soc10.nine_chiplet_mosfets, soc10.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : Conv={:?} -> SSM={:?} -> Hybrid={:?} | State={:?} | Full10=[{}] ({:.1} ms)",
+        soc10.conv_vec,
+        soc10.ssm_vec,
+        soc10.hybrid_vec,
+        soc10.state_h_q,
+        if soc10.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc10.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT PROOF (`ShiftDecaySsmLane` Dyadic Decay + Saturation, All 1,024 States):");
+    let fp = prove_shift_decay_ssm_formal();
+    println!(
+        "    SAT Proof: Equiv=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Bad-Decay Mutant Caught=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.step_en, true);
+        s.set_bus_all(chip.x_in[0], 96);
+        s.set_bus_all(chip.decay_k[0], 3);
+        s.set_bus_all(chip.b_code[0], 2);
+        s.set_bus_all(chip.c_code[0], 2);
+    });
+    println!(
+        "    Speed    : {} parallel SsmMambaTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED 128K-1M INFINITE-CONTEXT 7:1 HYBRID SSM-TRANSFORMER ROOFLINE (0 Violations):");
+    println!(
+        "    {:<24} | {:>6} | {:>9} | {:>9} | {:>7} | {:>9} | {:>10} | {:>4}",
+        "Model / Pod", "Ctx", "FP16 KV", "7:1+4bKV", "MemCut", "FP16 t/s", "Hybrid t/s", "Laws"
+    );
+    println!("    {}", "-".repeat(97));
+    for row in run_ssm_mamba_1m_context_roofline() {
+        println!(
+            "    {:<24} | {:>5}K | {:>7.2}GB | {:>7.2}GB | {:>6.1}x | {:>7.1}/s | {:>8.1}/s | {:>4}",
+            row.model_and_pod,
+            row.context_k,
+            row.fp16_attn_kv_gb,
+            row.hybrid_7to1_4b_gb,
+            row.mem_cut_x,
+            row.fp16_tok_s,
+            row.hybrid_tok_s,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL-DATA `tinyshakespeare.txt` HELD-OUT ENGLISH ML VALIDATION (Shift-Decay 1-2^-k SSM + Conv1D + W2A8):");
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let dataset = opts
+        .data_file
+        .clone()
+        .unwrap_or_else(|| format!("{home}/.cache/ce-silicon/datasets/tinyshakespeare.txt"));
+    let ml_steps = if args.iter().any(|a| a == "--steps") { opts.steps } else { 600 };
+    match run_hybrid_ssm_mamba_tinyshakespeare_benchmark(&dataset, ml_steps) {
+        Ok(r) => {
+            println!(
+                "    ML Gate  : {} params | {} steps ({:.2}s) | InitVal {:.3} -> Unseen ValLoss {:.3} (PPL {:.2}) | Converged=[{}]",
+                r.params,
+                r.train_steps,
+                r.wall_sec,
+                r.init_val_loss,
+                r.final_val_loss,
+                r.val_perplexity,
+                if r.converged { "PASS" } else { "FAIL" }
+            );
+            println!("    Sample   : \"{}\"", r.sample_text);
+        }
+        Err(e) => println!("    [ML BENCH SKIPPED] {e}"),
+    }
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_ssm_mamba".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_ssm_mamba dir");
+    let sv = emit_ssm_mamba_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write ssm_mamba SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("ssm_mamba_130nm_ngspice.cir"), spice_deck)
+        .expect("Write ssm_mamba ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }
 
 fn cmd_attn_bench(args: &[String]) {

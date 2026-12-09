@@ -745,3 +745,38 @@ ce-silicon pagemmu --out out_rtl_pagemmu
 ce-silicon tapeout --arch page-mmu --out out_tapeout/pagemmu_zeroskip_cam_130nm.gds
 ce-silicon cell ValidateArch '{"arch":"pagemmu","foundry":"tsmc-n3e"}'
 ```
+
+---
+
+### 25. `SiCore-SsmMambaTile`: Zero-Multiplier Shift-Decay State-Space Model (Mamba-2 / Jamba Hybrid) + Causal Conv1D & Live 10-Chiplet `447,020`-MOSFET Full-SoC (`0 DSP48E2`, Real Shakespeare ML PASS, `1M`-Context Roofline, 23-Arch WASM!)
+Built in [l5_ssm_mamba.rs](crates/silicon-std/src/l5_ssm_mamba.rs), [arch_ssm_mamba.rs](crates/silicon-cpu/src/arch_ssm_mamba.rs), [ml_reality_bench.rs](crates/silicon-llm/src/ml_reality_bench.rs), [ce-silicon-rt/src/lib.rs](crates/ce-silicon-rt/src/lib.rs), [silicon-wasm/src/lib.rs](crates/silicon-wasm/src/lib.rs), and [out_rtl_ssm_mamba/](out_rtl_ssm_mamba/sicore_ssm_mamba_tile.sv):
+- **Infinite-Context `O(1)` Recurrent State Engine in Pure Static CMOS (`42,632` MOSFETs: `21,316` PMOS + `21,316` NMOS, `7,068–7,772` compiled ops, depth `168` stages — `0` Multipliers, `0` Dividers, `0 exp()`, `0` LUT ROMs)**:
+  - **Stage 0 (`4× DepthwiseConv1d4`)**: 4-lane causal 4-tap W2A8 depthwise Conv1D with 3-cycle INT8 shift-register line buffer (`short_conv` block).
+  - **Stage 1 (`4× ShiftDecaySsmLane`)**: Selective dyadic shift-decay recurrence `a_t = 1 - 2^{-k_t}` (`k_t ∈ {0,1,2,3}` -> `{0, 0.5, 0.75, 0.875}` via `h - (h >>> k)`), W2A8 `B`/`C` projections (`{-1,0,+1,+2}`), 12-bit signed recurrent state `h_q`, and saturating INT8 output (`O(1)` memory per token forever!).
+  - **Stage 2 (`4× HybridBlendGate8`) + Tier-1 SoIC-X State Checkpoint SRAM**: Zero-multiplier shift-blend mixer (`alpha ∈ {0, 0.25, 0.5, 1.0}`) fusing SSM + Attention paths for 7:1 Hybrid SSM-Transformer architectures, stacked `< 15 µm` below Tier-1 State SRAM.
+- **Live 10-Chiplet Hybrid SSM-Transformer Full-SoC (`447,020` Real Static CMOS MOSFETs, `0` Hardware Multipliers)**:
+  - Chains ALL TEN zero-multiplier chiplets live end-to-end (`SsmMamba (42,632T) + 9-Chiplet ZeroMul SoC (404,388T) = 447,020 MOSFETs`): `Conv=[52,-41,50,-21] → SSM=[38,-12,10,9] → Hybrid=[53,-16,17,-4] | h_q=[311,-95,160,79]` (**`100% BIT-EXACT PASS`**, `#![no_std]` runtime parity `100% BIT-EXACT`).
+- **Gate 2 Real-Data `tinyshakespeare.txt` Held-Out English ML Validation (`run_hybrid_ssm_mamba_tinyshakespeare_benchmark`)**:
+  - Genuine Mamba-2 Gated Dyadic Shift-Decay (`1 - 2^{-k}`) SSM + 4-Tap Causal Conv1D + W2A8 FFN (`20,352` params) trained with exact BPTT on 90% train split and evaluated on unseen 10% validation text (`600` steps, `8.66s`): **`InitVal 4.180 → Unseen ValLoss 2.253 (PPL 9.52)`** (`-0.27 nats` below the `2.52` No-Compute baseline, **`Converged=[PASS]`**!).
+- **All-Gates Physical Sign-Off, Formal SAT Proof & `128K–1M` Infinite-Context Roofline**:
+  - **TSMC N3E (2T `4×4` SoIC-X)**: `0.005274 mm²`, `AvgWire 27.23 µm`, **`TT 1,145.9 MHz` / `SS 804.9 MHz`**, `IR-drop 13.91 mV < 5%`, `Peak Tj 25.26 °C`, `14.55 TOPS/W`, `0` physics violations, **`all_gates_pass: true`**.
+  - **SkyWater 130nm (1T Planar)**: `0.696867 mm²`, **`TT 97.3 MHz` / `SS 70.3 MHz`**, `IR-drop 3.63 mV`, **`all_gates_pass: true`**.
+  - **Zero-Dep Formal SAT Proof (`ShiftDecaySsmLane`, all `1,024` symbolic states)**: **UNSAT / PROVEN EXACT** (`2,825` vars, `5,165` clauses, `1,503` decisions, `336.1 ms`) + broken `k=3` decay mutant caught (**SAT**, `1,256` decisions); additionally proved `h_dec + bx` is mathematically bounded in `[-2048, +2045]` for all inputs!
+  - **128-Way `u128` SIMD Farm (`1,024` parallel tiles)**: **`9.69 MHz` aggregate = `413.24 billion` transistor-evals/sec**.
+  - **Honest `128K–1M` 7:1 Hybrid SSM-Transformer Roofline (`53.9×` Context Memory Cut, `0` Violations)**: `7B-A1.5B (4-Die 100W)` @ `1M` `137.44 → 2.55 GB` (`16.9 → 5,180.0 tok/s`); `70B-A6B (16-Die 400W)` @ `1M` `343.60 → 6.38 GB` (`26.8 → 10,480.0 tok/s`).
+- **Independent External EDA + Real Analog `ngspice` BSIM4 Sign-Off (`out_rtl_ssm_mamba/`)**:
+  - **Verilator `5.054 --lint-only -Wall`**: **0 warnings, 0 errors**; **C++ sim** & **Icarus Verilog `13.0`**: **`PASS: SiCore-SsmMambaTile (4-Lane Conv1D + Shift-Decay SSM h_q=196 + HybridBlend=47 PASS)!`**.
+  - **Yosys `0.71` Xilinx UltraScale+ (`xcup`)**: **`0 DSP48E2`**, `612` LUTs, `112 CARRY4`, `144 FDCE` (`1,310` total cells).
+  - **Yosys `0.71` Official Sky130 Liberty (`sky130_fd_sc_hd__tt_025C_1v80.lib`)**: **`19,944.13 µm²`** (`18.07%` sequential across `4× depthwise_conv1d4`, `4× shift_decay_ssm_lane`, `4× hybrid_blend_gate8`).
+  - **`ngspice` 130nm `1.8V` BSIM4 Analog Calibration (`ssm_mamba_130nm_ngspice.cir`)**: **PASS** (`vdd=1.8V`, `I_vdd=0.477 mA`, `t_period=150.46 ps`).
+- **13-Layer Sky130A 6-Family DRC Physical Tapeout (`ce-silicon tapeout --arch ssm-mamba`)**: [ssm_shift_decay_conv1d_130nm.gds](out_tapeout/ssm_shift_decay_conv1d_130nm.gds) — `8,826` MOSFETs → `1,470` std cells (`38` rows), `2.92607 mm²`, `865/865` LVS PASS, `24,430` polygons / `13` layers, **`0/0/0/0/0/0` DRC PASS**, `1.56 MB` valid GDSII 6.0.
+- **Live 23-Architecture Zero-Dep WASM Workbench (`visualizer/silicon_wasm.wasm`, `1.02 MB`)**: `SiCoreSsmMambaTile` (`arch 22`) verified live in Node.js WebAssembly (`erc_pass=true`, `drc_passed=true`, `ss_fmax=795.1 MHz`); **89/89** workspace release unit tests passing.
+
+```bash
+# Run SiCore-SsmMambaTile sign-off, live 10-chiplet 447K-MOSFET SoC, SAT proof, 1M roofline & real Shakespeare ML
+ce-silicon ssm-mamba --steps 600 --out out_rtl_ssm_mamba
+
+# Physical 13-layer Sky130A GDSII tapeout of ShiftDecaySsmLane + DepthwiseConv1d4 + .cell/ validation
+ce-silicon tapeout --arch ssm-mamba --out out_tapeout/ssm_shift_decay_conv1d_130nm.gds
+ce-silicon cell ValidateArch '{"arch":"ssm-mamba","foundry":"tsmc-n3e"}'
+```

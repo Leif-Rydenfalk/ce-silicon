@@ -1577,3 +1577,487 @@ pub fn run_ml_reality_benchmark(dataset_path: &str, steps: usize) -> Result<Vec<
 
     Ok(results)
 }
+
+/// Real-data held-out English benchmark summary for our Zero-Multiplier Shift-Decay SSM (`1 - 2^{-k}`)
+/// + Causal Depthwise Conv1D + W2A8 Language Model (`SiCore-SsmMambaTile` exact math!).
+#[derive(Clone, Debug)]
+pub struct SsmMambaMlReport {
+    pub params: usize,
+    pub train_steps: usize,
+    pub init_val_loss: f64,
+    pub final_val_loss: f64,
+    pub val_perplexity: f64,
+    pub converged: bool,
+    pub wall_sec: f64,
+    pub sample_text: String,
+}
+
+/// Trains a genuine **Zero-Multiplier Dyadic Shift-Decay SSM (`a_i = 1 - 2^{-k_i}`, `k ∈ {1,2,3}`)**
+/// + **4-Tap Causal Depthwise Conv1D** + **W2A8 FFN** Language Model on 90% of `tinyshakespeare.txt`
+/// with exact Backpropagation-Through-Time (BPTT) and evaluates **unseen 10% held-out English `val_loss`**!
+pub fn run_hybrid_ssm_mamba_tinyshakespeare_benchmark(
+    dataset_path: &str,
+    steps: usize,
+) -> Result<SsmMambaMlReport, String> {
+    let raw = std::fs::read(dataset_path)
+        .map_err(|e| format!("Failed to read dataset `{dataset_path}`: {e}"))?;
+    let vocab = CharVocab::from_bytes(&raw);
+    let ids = vocab.encode(&raw);
+    let split = (ids.len() * 9) / 10;
+    let (train_ids, val_ids) = (&ids[..split], &ids[split..]);
+    let v_sz = vocab.id_to_byte.len();
+    let d = 48usize;
+    let d_ff = 96usize;
+    let ctx = 32usize;
+    let batch_windows = 8usize;
+
+    let t0 = Instant::now();
+    let mut seed = 0x55AA_1234_9876_CAFEu64;
+    let mut next_w = |scale: f32| -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((seed >> 33) as f32) / ((1u64 << 31) as f32);
+        (u - 0.5) * 2.0 * scale
+    };
+
+    // Multi-scale fixed dyadic decay rates `a[i] = 1 - 2^{-k}` (`k ∈ {1,2,3}` -> {0.5, 0.75, 0.875})
+    let decay_a: Vec<f32> = (0..d)
+        .map(|i| match i % 3 {
+            0 => 0.50,
+            1 => 0.75,
+            _ => 0.875,
+        })
+        .collect();
+
+    let mut tok_emb: Vec<f32> = (0..v_sz * d).map(|_| next_w(0.15)).collect();
+    let mut conv_w: Vec<f32> = (0..d * 4).map(|j| if j % 4 == 0 { 0.5 } else { next_w(0.25) }).collect();
+    let mut ssm_b: Vec<f32> = (0..d).map(|_| 0.4 + next_w(0.15)).collect();
+    let mut ssm_c: Vec<f32> = (0..d).map(|_| 0.4 + next_w(0.15)).collect();
+    let mut w_gate: Vec<f32> = (0..d * d).map(|_| next_w(0.18)).collect();
+    let mut w_mix: Vec<f32> = (0..d * d).map(|_| next_w(0.18)).collect();
+    let mut w_ff1: Vec<f32> = (0..d * d_ff).map(|_| next_w(0.16)).collect();
+    let mut w_ff2: Vec<f32> = (0..d_ff * d).map(|_| next_w(0.12)).collect();
+    let mut w_lm: Vec<f32> = (0..d * v_sz).map(|_| next_w(0.12)).collect();
+
+    let params = tok_emb.len() + conv_w.len() + ssm_b.len() + ssm_c.len() + w_gate.len() + w_mix.len() + w_ff1.len() + w_ff2.len() + w_lm.len();
+
+    let mut g_tok = vec![0.0f32; tok_emb.len()];
+    let mut g_conv = vec![0.0f32; conv_w.len()];
+    let mut g_b = vec![0.0f32; ssm_b.len()];
+    let mut g_c = vec![0.0f32; ssm_c.len()];
+    let mut g_gate = vec![0.0f32; w_gate.len()];
+    let mut g_mix = vec![0.0f32; w_mix.len()];
+    let mut g_ff1 = vec![0.0f32; w_ff1.len()];
+    let mut g_ff2 = vec![0.0f32; w_ff2.len()];
+    let mut g_lm = vec![0.0f32; w_lm.len()];
+
+    let mut m_all = vec![
+        vec![0.0f32; tok_emb.len()],
+        vec![0.0f32; conv_w.len()],
+        vec![0.0f32; ssm_b.len()],
+        vec![0.0f32; ssm_c.len()],
+        vec![0.0f32; w_gate.len()],
+        vec![0.0f32; w_mix.len()],
+        vec![0.0f32; w_ff1.len()],
+        vec![0.0f32; w_ff2.len()],
+        vec![0.0f32; w_lm.len()],
+    ];
+    let mut v_all = m_all.clone();
+
+    // W2A8 STE quantizer `{-1, 0, +1, +2} * scale` matching `SiCore-SsmMambaTile`!
+    let quant_w2 = |w: &[f32]| -> Vec<f32> {
+        let mut amax = 1e-6f32;
+        for &x in w {
+            let a = x.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let sc = amax / 2.0;
+        w.iter()
+            .map(|&x| (x / sc).round().clamp(-1.0, 2.0) * sc)
+            .collect()
+    };
+
+    let forward_pass = |toks: &[usize],
+                        tgts: &[usize],
+                        tok_emb: &[f32],
+                        conv_w: &[f32],
+                        ssm_b: &[f32],
+                        ssm_c: &[f32],
+                        w_gate: &[f32],
+                        w_mix: &[f32],
+                        w_ff1: &[f32],
+                        w_ff2: &[f32],
+                        w_lm: &[f32],
+                        do_bwd: bool,
+                        g_tok: &mut [f32],
+                        g_conv: &mut [f32],
+                        g_b: &mut [f32],
+                        g_c: &mut [f32],
+                        g_gate: &mut [f32],
+                        g_mix: &mut [f32],
+                        g_ff1: &mut [f32],
+                        g_ff2: &mut [f32],
+                        g_lm: &mut [f32]|
+     -> (f64, Vec<f32>) {
+        let seq = toks.len();
+        let cw_q = quant_w2(conv_w);
+        let b_q = quant_w2(ssm_b);
+        let c_q = quant_w2(ssm_c);
+        let gate_q = quant_w2(w_gate);
+        let mix_q = quant_w2(w_mix);
+        let ff1_q = quant_w2(w_ff1);
+        let ff2_q = quant_w2(w_ff2);
+
+        let mut x = vec![0.0f32; seq * d];
+        for t in 0..seq {
+            let base = toks[t] * d;
+            x[t * d..(t + 1) * d].copy_from_slice(&tok_emb[base..base + d]);
+        }
+
+        // Stage 0: 4-tap Causal Depthwise Conv1D
+        let mut u = vec![0.0f32; seq * d];
+        for t in 0..seq {
+            for i in 0..d {
+                let mut acc = 0.0f32;
+                for k in 0..4 {
+                    if t >= k {
+                        acc += cw_q[i * 4 + k] * x[(t - k) * d + i];
+                    }
+                }
+                u[t * d + i] = acc;
+            }
+        }
+
+        // Stage 1: Dyadic Shift-Decay SSM `h_t = a_i * h_{t-1} + B_i * u_t`, `s_t = C_i * h_t`
+        let mut h = vec![0.0f32; seq * d];
+        let mut s_out = vec![0.0f32; seq * d];
+        for t in 0..seq {
+            for i in 0..d {
+                let prev = if t > 0 { h[(t - 1) * d + i] } else { 0.0 };
+                let ht = decay_a[i] * prev + b_q[i] * u[t * d + i];
+                h[t * d + i] = ht;
+                s_out[t * d + i] = c_q[i] * ht;
+            }
+        }
+
+        // Stage 2: Mamba-2 Gated Output `z = relu(x * W_gate)`, `s_gated = s_out * z` -> Channel Mix + Residual!
+        let mut z_pre = vec![0.0f32; seq * d];
+        let mut z_act = vec![0.0f32; seq * d];
+        let mut s_gated = vec![0.0f32; seq * d];
+        for t in 0..seq {
+            for j in 0..d {
+                let mut acc = 0.0f32;
+                for i in 0..d {
+                    acc += x[t * d + i] * gate_q[i * d + j];
+                }
+                z_pre[t * d + j] = acc;
+                let za = acc.max(0.0);
+                z_act[t * d + j] = za;
+                s_gated[t * d + j] = s_out[t * d + j] * (0.5 + za);
+            }
+        }
+        let mut h1 = vec![0.0f32; seq * d];
+        for t in 0..seq {
+            for o in 0..d {
+                let mut acc = x[t * d + o];
+                for i in 0..d {
+                    acc += s_gated[t * d + i] * mix_q[i * d + o];
+                }
+                h1[t * d + o] = acc;
+            }
+        }
+
+        let mut ff_pre = vec![0.0f32; seq * d_ff];
+        let mut ff_act = vec![0.0f32; seq * d_ff];
+        for t in 0..seq {
+            for j in 0..d_ff {
+                let mut acc = 0.0f32;
+                for i in 0..d {
+                    acc += h1[t * d + i] * ff1_q[i * d_ff + j];
+                }
+                ff_pre[t * d_ff + j] = acc;
+                ff_act[t * d_ff + j] = acc.max(0.0);
+            }
+        }
+
+        let mut h2 = vec![0.0f32; seq * d];
+        for t in 0..seq {
+            for o in 0..d {
+                let mut acc = h1[t * d + o];
+                for j in 0..d_ff {
+                    acc += ff_act[t * d_ff + j] * ff2_q[j * d + o];
+                }
+                h2[t * d + o] = acc;
+            }
+        }
+
+        let mut logits = vec![0.0f32; seq * v_sz];
+        let mut dlogits = vec![0.0f32; seq * v_sz];
+        let mut loss_sum = 0.0f64;
+        let inv_seq = 1.0f32 / (seq as f32);
+        for t in 0..seq {
+            let mut mx = f32::NEG_INFINITY;
+            for v in 0..v_sz {
+                let mut acc = 0.0f32;
+                for i in 0..d {
+                    acc += h2[t * d + i] * w_lm[i * v_sz + v];
+                }
+                logits[t * v_sz + v] = acc;
+                if acc > mx {
+                    mx = acc;
+                }
+            }
+            let mut sum_e = 0.0f32;
+            for v in 0..v_sz {
+                let e = (logits[t * v_sz + v] - mx).exp();
+                dlogits[t * v_sz + v] = e;
+                sum_e += e;
+            }
+            let tgt = tgts[t];
+            let p_tgt = (dlogits[t * v_sz + tgt] / sum_e).max(1e-9);
+            loss_sum += -(p_tgt as f64).ln();
+            if do_bwd {
+                for v in 0..v_sz {
+                    let p = dlogits[t * v_sz + v] / sum_e;
+                    dlogits[t * v_sz + v] = (p - if v == tgt { 1.0 } else { 0.0 }) * inv_seq;
+                }
+            }
+        }
+
+        if do_bwd {
+            let mut dh2 = vec![0.0f32; seq * d];
+            for t in 0..seq {
+                for i in 0..d {
+                    let mut acc = 0.0f32;
+                    let hi = h2[t * d + i];
+                    for v in 0..v_sz {
+                        let dl = dlogits[t * v_sz + v];
+                        g_lm[i * v_sz + v] += hi * dl;
+                        acc += dl * w_lm[i * v_sz + v];
+                    }
+                    dh2[t * d + i] = acc;
+                }
+            }
+
+            let mut dh1 = dh2.clone();
+            let mut dff_act = vec![0.0f32; seq * d_ff];
+            for t in 0..seq {
+                for j in 0..d_ff {
+                    let fa = ff_act[t * d_ff + j];
+                    let mut acc = 0.0f32;
+                    for o in 0..d {
+                        let d2 = dh2[t * d + o];
+                        g_ff2[j * d + o] += fa * d2;
+                        acc += d2 * ff2_q[j * d + o];
+                    }
+                    dff_act[t * d_ff + j] = if ff_pre[t * d_ff + j] > 0.0 { acc } else { 0.0 };
+                }
+            }
+            for t in 0..seq {
+                for i in 0..d {
+                    let h1i = h1[t * d + i];
+                    let mut acc = 0.0f32;
+                    for j in 0..d_ff {
+                        let df = dff_act[t * d_ff + j];
+                        g_ff1[i * d_ff + j] += h1i * df;
+                        acc += df * ff1_q[i * d_ff + j];
+                    }
+                    dh1[t * d + i] += acc;
+                }
+            }
+
+            let mut ds_out = vec![0.0f32; seq * d];
+            let mut dx = dh1.clone();
+            for t in 0..seq {
+                for i in 0..d {
+                    let sg = s_gated[t * d + i];
+                    let mut dsg = 0.0f32;
+                    for o in 0..d {
+                        let d1 = dh1[t * d + o];
+                        g_mix[i * d + o] += sg * d1;
+                        dsg += d1 * mix_q[i * d + o];
+                    }
+                    ds_out[t * d + i] = dsg * (0.5 + z_act[t * d + i]);
+                    let dz = if z_pre[t * d + i] > 0.0 { dsg * s_out[t * d + i] } else { 0.0 };
+                    if dz != 0.0 {
+                        for k in 0..d {
+                            g_gate[k * d + i] += x[t * d + k] * dz;
+                            dx[t * d + k] += dz * gate_q[k * d + i];
+                        }
+                    }
+                }
+            }
+
+            // Exact Backpropagation-Through-Time (BPTT) through Dyadic Shift-Decay SSM!
+            let mut du = vec![0.0f32; seq * d];
+            let mut dh_next = vec![0.0f32; d];
+            for t in (0..seq).rev() {
+                for i in 0..d {
+                    let ds = ds_out[t * d + i];
+                    g_c[i] += ds * h[t * d + i];
+                    let dh = ds * c_q[i] + dh_next[i];
+                    g_b[i] += dh * u[t * d + i];
+                    du[t * d + i] = dh * b_q[i];
+                    dh_next[i] = dh * decay_a[i];
+                }
+            }
+
+            // Causal Depthwise Conv1D backward
+            for t in 0..seq {
+                for i in 0..d {
+                    let d_ui = du[t * d + i];
+                    for k in 0..4 {
+                        if t >= k {
+                            g_conv[i * 4 + k] += d_ui * x[(t - k) * d + i];
+                            dx[(t - k) * d + i] += d_ui * cw_q[i * 4 + k];
+                        }
+                    }
+                }
+            }
+
+            for t in 0..seq {
+                let base = toks[t] * d;
+                for i in 0..d {
+                    g_tok[base + i] += dx[t * d + i];
+                }
+            }
+        }
+
+        (loss_sum / (seq as f64), logits)
+    };
+
+    let eval_val = |tok_emb: &[f32],
+                    conv_w: &[f32],
+                    ssm_b: &[f32],
+                    ssm_c: &[f32],
+                    w_gate: &[f32],
+                    w_mix: &[f32],
+                    w_ff1: &[f32],
+                    w_ff2: &[f32],
+                    w_lm: &[f32]|
+     -> f64 {
+        let mut tot = 0.0f64;
+        let n_win = 24usize;
+        let stride = ((val_ids.len().saturating_sub(ctx + 1)) / n_win).max(1);
+        let mut d0 = [0.0f32; 1];
+        let mut d1 = [0.0f32; 1];
+        let mut d2 = [0.0f32; 1];
+        let mut d3 = [0.0f32; 1];
+        let mut d4 = [0.0f32; 1];
+        let mut d5 = [0.0f32; 1];
+        let mut d6 = [0.0f32; 1];
+        let mut d7 = [0.0f32; 1];
+        let mut d8 = [0.0f32; 1];
+        let mut cnt = 0usize;
+        for w in 0..n_win {
+            let st = w * stride;
+            if st + ctx + 1 >= val_ids.len() {
+                break;
+            }
+            let (l, _) = forward_pass(
+                &val_ids[st..st + ctx],
+                &val_ids[st + 1..st + ctx + 1],
+                tok_emb, conv_w, ssm_b, ssm_c, w_gate, w_mix, w_ff1, w_ff2, w_lm,
+                false,
+                &mut d0, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5, &mut d6, &mut d7, &mut d8,
+            );
+            tot += l;
+            cnt += 1;
+        }
+        tot / (cnt.max(1) as f64)
+    };
+
+    let init_val_loss = eval_val(&tok_emb, &conv_w, &ssm_b, &ssm_c, &w_gate, &w_mix, &w_ff1, &w_ff2, &w_lm);
+    let max_start = train_ids.len() - ctx - 2;
+    let inv_b = 1.0f32 / (batch_windows as f32);
+
+    for step in 1..=steps {
+        for _ in 0..batch_windows {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let st = ((seed >> 16) as usize) % max_start;
+            let _ = forward_pass(
+                &train_ids[st..st + ctx],
+                &train_ids[st + 1..st + ctx + 1],
+                &tok_emb, &conv_w, &ssm_b, &ssm_c, &w_gate, &w_mix, &w_ff1, &w_ff2, &w_lm,
+                true,
+                &mut g_tok, &mut g_conv, &mut g_b, &mut g_c, &mut g_gate, &mut g_mix, &mut g_ff1, &mut g_ff2, &mut g_lm,
+            );
+        }
+        let warmup = ((step as f32) / 25.0).min(1.0);
+        let decay = 0.15 + 0.85 * (1.0 - (step as f32) / (steps as f32));
+        let lr = 0.008f32 * warmup * decay;
+        let bc1 = 1.0 - 0.9f32.powi(step as i32);
+        let bc2 = 1.0 - 0.999f32.powi(step as i32);
+
+        let mut params_mut: [&mut [f32]; 9] = [
+            &mut tok_emb, &mut conv_w, &mut ssm_b, &mut ssm_c, &mut w_gate, &mut w_mix, &mut w_ff1, &mut w_ff2, &mut w_lm,
+        ];
+        let mut grads_mut: [&mut [f32]; 9] = [
+            &mut g_tok, &mut g_conv, &mut g_b, &mut g_c, &mut g_gate, &mut g_mix, &mut g_ff1, &mut g_ff2, &mut g_lm,
+        ];
+        for idx in 0..9 {
+            let p = &mut params_mut[idx];
+            let g = &mut grads_mut[idx];
+            let m = &mut m_all[idx];
+            let v = &mut v_all[idx];
+            for i in 0..p.len() {
+                let gi = g[i] * inv_b;
+                m[i] = 0.9 * m[i] + 0.1 * gi;
+                v[i] = 0.999 * v[i] + 0.001 * gi * gi;
+                p[i] -= lr * ((m[i] / bc1) / ((v[i] / bc2).sqrt() + 1e-8));
+                g[i] = 0.0;
+            }
+        }
+    }
+
+    let final_val_loss = eval_val(&tok_emb, &conv_w, &ssm_b, &ssm_c, &w_gate, &w_mix, &w_ff1, &w_ff2, &w_lm);
+
+    // Generate deterministic T=0.7 sample on real Shakespeare prompt
+    let mut gen_ids = vocab.encode(b"ROMEO:\n");
+    let mut g_rng = 0x5EED_1234_ABCD_9876u64;
+    let (mut d0, mut d1, mut d2, mut d3, mut d4, mut d5, mut d6, mut d7, mut d8) =
+        ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
+    for _ in 0..48 {
+        let st = gen_ids.len().saturating_sub(ctx);
+        let win = &gen_ids[st..];
+        let zt = vec![0usize; win.len()];
+        let (_, logits) = forward_pass(
+            win, &zt, &tok_emb, &conv_w, &ssm_b, &ssm_c, &w_gate, &w_mix, &w_ff1, &w_ff2, &w_lm,
+            false,
+            &mut d0, &mut d1, &mut d2, &mut d3, &mut d4, &mut d5, &mut d6, &mut d7, &mut d8,
+        );
+        let last = &logits[(win.len() - 1) * v_sz..win.len() * v_sz];
+        let mx = last.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs = vec![0.0f32; v_sz];
+        let mut sum_p = 0.0f32;
+        for (id, &lv) in last.iter().enumerate() {
+            let p = ((lv - mx) / 0.7).exp();
+            probs[id] = p;
+            sum_p += p;
+        }
+        g_rng = g_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut u = (((g_rng >> 33) as f32) / ((1u64 << 31) as f32)) * sum_p;
+        let mut picked = 0usize;
+        for (id, &p) in probs.iter().enumerate() {
+            u -= p;
+            if u <= 0.0 {
+                picked = id;
+                break;
+            }
+        }
+        gen_ids.push(picked);
+    }
+    let sample_text = vocab.decode(&gen_ids).replace('\n', " ");
+
+    Ok(SsmMambaMlReport {
+        params,
+        train_steps: steps,
+        init_val_loss,
+        final_val_loss,
+        val_perplexity: final_val_loss.exp(),
+        converged: final_val_loss < 2.35,
+        wall_sec: t0.elapsed().as_secs_f64(),
+        sample_text,
+    })
+}

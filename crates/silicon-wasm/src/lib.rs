@@ -8,8 +8,8 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreEdge30, SiCoreKvCompressTile,
     SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRoPEQKTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile,
-    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
-    SiCoreZeroMulTrainTile, WavePipeChip,
+    SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreZeroMulFabric4,
+    SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
 use std::cell::RefCell;
@@ -41,6 +41,7 @@ enum ActiveChip {
     SoCCtrl(SiCoreSoCCtrlTile),
     MemPhy(SiCoreMemPhyTile),
     PageMmu(SiCorePageMmuTile),
+    SsmMamba(SiCoreSsmMambaTile),
 }
 
 struct SignOffWasmApp {
@@ -105,7 +106,8 @@ impl SignOffWasmApp {
             18 => ActiveChip::KvCompress(SiCoreKvCompressTile::build()),
             19 => ActiveChip::SoCCtrl(SiCoreSoCCtrlTile::build()),
             20 => ActiveChip::MemPhy(SiCoreMemPhyTile::build()),
-            _ => ActiveChip::PageMmu(SiCorePageMmuTile::build()),
+            21 => ActiveChip::PageMmu(SiCorePageMmuTile::build()),
+            _ => ActiveChip::SsmMamba(SiCoreSsmMambaTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -131,6 +133,7 @@ impl SignOffWasmApp {
             ActiveChip::SoCCtrl(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::MemPhy(m) => (&m.circuit, m.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::PageMmu(p) => (&p.circuit, p.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::SsmMamba(s) => (&s.circuit, s.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -206,6 +209,7 @@ impl SignOffWasmApp {
             ActiveChip::SoCCtrl(c) => &c.circuit,
             ActiveChip::MemPhy(m) => &m.circuit,
             ActiveChip::PageMmu(p) => &p.circuit,
+            ActiveChip::SsmMamba(s) => &s.circuit,
         }
     }
 
@@ -483,6 +487,18 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(pm.clk);
                 }
+                ActiveChip::SsmMamba(sm) => {
+                    for i in 0..4 {
+                        self.sim.set_bus(sm.x_in[i], s.wrapping_add((i as u8) * 19) as u64);
+                        self.sim.set_bus(sm.attn_in[i], s.wrapping_mul((i as u8) + 2) as u64);
+                    }
+                    self.sim.set_input(sm.step_en, true);
+                    self.sim.set_bus(sm.alpha_sel, (s & 3) as u64);
+                    self.sim.set_input(sm.st_we, (s & 3) == 0);
+                    self.sim.set_bus(sm.st_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(sm.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -523,7 +539,8 @@ impl SignOffWasmApp {
             18 => 32.0, // SiCore-KvCompressTile 4-Bit Shift-Scale KV Quant + H2O Sink Evict
             19 => 16.0, // SiCore-SoCCtrlTile Autonomous CmdFIFO + 2D DMA + Fault-Tolerant Barrier + TMR
             20 => 24.0, // SiCore-MemPhyTile SEC-DED ECC + UCIe CRC-8 + 4-Bank HBM/LPDDR Row Scheduler
-            _ => 32.0,  // SiCore-PageMmuTile Radix Prefix CAM + Zero-Skip Compactor + Cont-Batch Sched
+            21 => 32.0, // SiCore-PageMmuTile Radix Prefix CAM + Zero-Skip Compactor + Cont-Batch Sched
+            _ => 48.0,  // SiCore-SsmMambaTile 0-Mul Shift-Decay SSM + 4-Tap Conv1D + Hybrid Blend
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -912,6 +929,22 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.settle();
             sim.clock_tick(pm.clk);
             sim.set_input(pm.rst_n, true);
+            sim.settle();
+        }
+        ActiveChip::SsmMamba(sm) => {
+            sim.set_input(sm.clk, false);
+            sim.set_input(sm.rst_n, false);
+            sim.set_input(sm.step_en, false);
+            sim.set_input(sm.st_we, false);
+            for i in 0..4 {
+                sim.set_bus(sm.conv_w[i], [2, 1, 3, 1][i]);
+                sim.set_bus(sm.decay_k[i], [3, 2, 1, 3][i]);
+                sim.set_bus(sm.b_code[i], 2);
+                sim.set_bus(sm.c_code[i], 2);
+            }
+            sim.settle();
+            sim.clock_tick(sm.clk);
+            sim.set_input(sm.rst_n, true);
             sim.settle();
         }
     }

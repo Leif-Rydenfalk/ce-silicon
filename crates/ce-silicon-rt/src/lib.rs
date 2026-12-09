@@ -813,6 +813,60 @@ pub const fn radix_prefix_cam4_hw(
     (false, 0, 0)
 }
 
+/// Hardware `ShiftDecaySsmLane` (`SiCore-SsmMambaTile`, 0 multipliers!):
+/// `h_next = sat12((h - (h >>> k)) + B*x)`, `y = sat8((C*h_next) >>> 4)`.
+#[inline(always)]
+pub const fn shift_decay_ssm_step_hw(
+    h_prev: i16,
+    x_in: i8,
+    decay_k: u8,
+    b_code: u8,
+    c_code: u8,
+) -> (i16, i8) {
+    let h = ((h_prev << 4) >> 4) as i16;
+    let h_dec = match decay_k & 3 {
+        0 => 0,
+        1 => h - (h >> 1),
+        2 => h - (h >> 2),
+        _ => h - (h >> 3),
+    };
+    let bw = match b_code & 3 { 0 => 0, 1 => 1, 2 => 2, _ => -1 };
+    let cw = match c_code & 3 { 0 => 0, 1 => 1, 2 => 2, _ => -1 };
+    let sum = h_dec + bw * (x_in as i16);
+    let h_next = if sum > 2047 { 2047 } else if sum < -2048 { -2048 } else { sum };
+    let ch = (cw * h_next) >> 4;
+    let y = if ch > 127 { 127 } else if ch < -128 { -128 } else { ch as i8 };
+    (h_next, y)
+}
+
+/// Hardware `DepthwiseConv1d4` (`SiCore-SsmMambaTile`, 0 multipliers!).
+#[inline(always)]
+pub const fn depthwise_conv1d4_hw(x: [i8; 4], w_codes: [u8; 4]) -> i8 {
+    let mut acc: i16 = 0;
+    let mut i = 0;
+    while i < 4 {
+        let w = match w_codes[i] & 3 { 0 => 0, 1 => 1, 2 => 2, _ => -1 };
+        acc += w * (x[i] as i16);
+        i += 1;
+    }
+    let q = acc >> 2;
+    if q > 127 { 127 } else if q < -128 { -128 } else { q as i8 }
+}
+
+/// Hardware `HybridBlendGate8` (`SiCore-SsmMambaTile`, 0 multipliers!).
+#[inline(always)]
+pub const fn hybrid_blend8_hw(ssm: i8, attn: i8, alpha_sel: u8) -> i8 {
+    let s = ssm as i16;
+    let a = attn as i16;
+    let out = match alpha_sel & 3 {
+        0 => s,
+        1 => (s - (s >> 2)) + (a >> 2),
+        2 => (s >> 1) + (a >> 1),
+        _ => a,
+    };
+    if out > 127 { 127 } else if out < -128 { -128 } else { out as i8 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,5 +974,8 @@ mod tests {
             radix_prefix_cam4_hw(0b0010, [0, 0xA7, 0, 0], [0, 0x2A, 0, 0], 0xA7),
             (true, 1, 0x2A)
         );
+        assert_eq!(depthwise_conv1d4_hw([96, 0, 0, 0], [2, 1, 3, 1]), 48);
+        assert_eq!(shift_decay_ssm_step_hw(0, 48, 3, 2, 2), (96, 12));
+        assert_eq!(hybrid_blend8_hw(12, 68, 2), 40);
     }
 }
