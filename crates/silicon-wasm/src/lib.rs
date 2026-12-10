@@ -8,7 +8,7 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
     SiCoreCompressLzTile, SiCoreEdge30,
-    SiCoreDspRadarTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile,
+    SiCoreDspRadarTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreQuantumQecTile, SiCoreRagVectorTile,
     SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSqlOlapsTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVideoCodecTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
@@ -61,6 +61,7 @@ enum ActiveChip {
     RoboticsSlam(SiCoreRoboticsSlamTile),
     NetPacket(SiCoreNetPacketTile),
     SqlOlap(SiCoreSqlOlapsTile),
+    QuantumQec(SiCoreQuantumQecTile),
 }
 
 struct SignOffWasmApp {
@@ -142,7 +143,8 @@ impl SignOffWasmApp {
             35 => ActiveChip::CompressLz(SiCoreCompressLzTile::build()),
             36 => ActiveChip::RoboticsSlam(SiCoreRoboticsSlamTile::build()),
             37 => ActiveChip::NetPacket(SiCoreNetPacketTile::build()),
-            _ => ActiveChip::SqlOlap(SiCoreSqlOlapsTile::build()),
+            38 => ActiveChip::SqlOlap(SiCoreSqlOlapsTile::build()),
+            _ => ActiveChip::QuantumQec(SiCoreQuantumQecTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -185,6 +187,7 @@ impl SignOffWasmApp {
             ActiveChip::RoboticsSlam(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::NetPacket(n) => (&n.circuit, n.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::SqlOlap(q) => (&q.circuit, q.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::QuantumQec(q) => (&q.circuit, q.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -277,6 +280,7 @@ impl SignOffWasmApp {
             ActiveChip::RoboticsSlam(r) => &r.circuit,
             ActiveChip::NetPacket(n) => &n.circuit,
             ActiveChip::SqlOlap(q) => &q.circuit,
+            ActiveChip::QuantumQec(q) => &q.circuit,
         }
     }
 
@@ -820,6 +824,25 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(sq.clk);
                 }
+                ActiveChip::QuantumQec(qq) => {
+                    self.sim.set_input(qq.en, true);
+                    let q0_err = 1u64 << ((s as u32) % 9);
+                    let q1_err = 1u64 << (((s as u32) + 4) % 9);
+                    self.sim.set_bus(qq.q0_data_x, q0_err);
+                    self.sim.set_bus(qq.q0_data_z, q1_err);
+                    self.sim.set_bus(qq.q1_data_x, q1_err);
+                    self.sim.set_bus(qq.q1_data_z, q0_err);
+                    let sz0 = (s & 0xF) as u64;
+                    self.sim.set_bus(qq.q0_sz_r1, sz0);
+                    self.sim.set_bus(qq.q0_sz_r2, sz0);
+                    self.sim.set_bus(qq.q1_sz_r1, sz0 ^ 3);
+                    self.sim.set_bus(qq.q1_sz_r2, sz0 ^ 3);
+                    self.sim.set_input(qq.q0_t_meas, (s & 1) != 0);
+                    self.sim.set_input(qq.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(qq.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(qq.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -877,7 +900,8 @@ impl SignOffWasmApp {
             35 => 48.0, // SiCore-CompressLzTile 0-Mul LZ77 Match4 + Delta-ZigZag4 + CRC16-GF2
             36 => 56.0, // SiCore-RoboticsSlamTile 0-Mul BRIEF8 + ORB Hamming4 + RANSAC4
             37 => 64.0, // SiCore-NetPacketTile 0-Mul 800GbE TCAM LPM4 + RFC1071 CSUM + TokenBucket
-            _ => 56.0,  // SiCore-SqlOlapsTile 0-Mul SQL Filter4 + BitonicSort4 + GroupByAgg4
+            38 => 56.0, // SiCore-SqlOlapsTile 0-Mul SQL Filter4 + BitonicSort4 + GroupByAgg4
+            _ => 64.0,  // SiCore-QuantumQecTile 0-Mul Dual [[9,1,3]] Surface-Code QEC + Lattice Surgery
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1585,6 +1609,17 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_bus(sq.pred_lo, 40);
             sim.set_bus(sq.pred_hi, 150);
             sim.set_input(sq.en, true);
+            sim.settle();
+        }
+        ActiveChip::QuantumQec(qq) => {
+            sim.set_input(qq.clk, false);
+            sim.set_input(qq.rst_n, false);
+            sim.set_input(qq.en, false);
+            sim.set_input(qq.sram_we, false);
+            sim.settle();
+            sim.clock_tick(qq.clk);
+            sim.set_input(qq.rst_n, true);
+            sim.set_input(qq.en, true);
             sim.settle();
         }
     }

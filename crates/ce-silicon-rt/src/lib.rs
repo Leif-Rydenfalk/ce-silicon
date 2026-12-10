@@ -1693,6 +1693,59 @@ pub const fn group_by_agg4_hw(v: [u8; 4], mask: u8) -> (u16, u8, u8) {
     (sum, mx, cnt)
 }
 
+/// Hardware `SurfaceStabilizer9` (`SiCore-QuantumQecTile`, `[[9,1,3]]` rotated surface code!).
+#[inline(always)]
+pub const fn surface_stabilizer9_hw(data_x: u16, data_z: u16) -> (u8, u8) {
+    let sz = ((((data_x >> 0) ^ (data_x >> 1) ^ (data_x >> 3) ^ (data_x >> 4)) & 1) as u8)
+        | (((((data_x >> 4) ^ (data_x >> 5) ^ (data_x >> 7) ^ (data_x >> 8)) & 1) as u8) << 1)
+        | (((((data_x >> 1) ^ (data_x >> 2)) & 1) as u8) << 2)
+        | (((((data_x >> 6) ^ (data_x >> 7)) & 1) as u8) << 3);
+    let sx = ((((data_z >> 1) ^ (data_z >> 2) ^ (data_z >> 4) ^ (data_z >> 5)) & 1) as u8)
+        | (((((data_z >> 3) ^ (data_z >> 4) ^ (data_z >> 6) ^ (data_z >> 7)) & 1) as u8) << 1)
+        | (((((data_z >> 0) ^ (data_z >> 3)) & 1) as u8) << 2)
+        | (((((data_z >> 5) ^ (data_z >> 8)) & 1) as u8) << 3);
+    (sz, sx)
+}
+
+/// Hardware `MwpmSurfaceDec9` (`SiCore-QuantumQecTile`, 3-round MAJ3 + exact MWPM!).
+#[inline(always)]
+pub const fn mwpm_dec9_hw(sz0: u8, sz1: u8, sz2: u8, sx0: u8, sx1: u8, sx2: u8) -> (u16, u16, bool) {
+    let sz = ((sz0 & sz1) | (sz1 & sz2) | (sz0 & sz2)) & 0xF;
+    let sx = ((sx0 & sx1) | (sx1 & sx2) | (sx0 & sx2)) & 0xF;
+    let cx: u16 = match sz {
+        0 => 0, 1 => 1 << 0, 2 => 1 << 5, 3 => 1 << 4, 4 => 1 << 2, 5 => 1 << 1,
+        6 => (1 << 2) | (1 << 5), 7 => (1 << 2) | (1 << 4), 8 => 1 << 6,
+        9 => (1 << 0) | (1 << 6), 10 => 1 << 7, 11 => (1 << 0) | (1 << 7),
+        12 => (1 << 2) | (1 << 6), 13 => (1 << 1) | (1 << 6), 14 => (1 << 2) | (1 << 7),
+        _ => (1 << 1) | (1 << 7),
+    };
+    let cz: u16 = match sx {
+        0 => 0, 1 => 1 << 1, 2 => 1 << 6, 3 => 1 << 4, 4 => 1 << 0,
+        5 => (1 << 0) | (1 << 1), 6 => 1 << 3, 7 => (1 << 1) | (1 << 3),
+        8 => 1 << 8, 9 => 1 << 5, 10 => (1 << 6) | (1 << 8),
+        11 => (1 << 4) | (1 << 8), 12 => (1 << 0) | (1 << 8), 13 => (1 << 0) | (1 << 5),
+        14 => (1 << 3) | (1 << 8), _ => (1 << 3) | (1 << 5),
+    };
+    (cx, cz, cx.count_ones() >= 2 || cz.count_ones() >= 2)
+}
+
+/// Hardware `PauliFrameTrack9` (`SiCore-QuantumQecTile`, zero-latency Pauli-frame + Lattice Surgery ZZ!).
+#[inline(always)]
+pub const fn pauli_frame_step_hw(
+    fx: u16,
+    fz: u16,
+    cx: u16,
+    cz: u16,
+    t_meas: bool,
+    peer_lz: bool,
+) -> (u16, u16, bool, bool, bool, bool) {
+    let nfx = (fx ^ cx) & 0x1FF;
+    let nfz = (fz ^ cz) & 0x1FF;
+    let lz = (((nfx >> 0) ^ (nfx >> 3) ^ (nfx >> 6)) & 1) != 0;
+    let lx = (((nfz >> 0) ^ (nfz >> 1) ^ (nfz >> 2)) & 1) != 0;
+    (nfx, nfz, lz, lx, lz ^ t_meas, lz ^ peer_lz)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1929,5 +1982,11 @@ mod tests {
         assert_eq!(sql_filter_scan4_hw([140, 45, 220, 80], 40, 150), (0b1011, 3));
         assert_eq!(bitonic_sort4_hw([140, 45, 220, 80]), [45, 80, 140, 220]);
         assert_eq!(group_by_agg4_hw([50, 120, 200, 90], 0b1011), (260, 120, 3));
+
+        // Verify SiCore-QuantumQecTile runtime parity ([[9,1,3]] Stabilizer + MAJ3 MWPM + PauliFrame)
+        let (sz, sx) = surface_stabilizer9_hw(1 << 0, 1 << 5);
+        assert_eq!((sz, sx), (0b0001, 0b1001));
+        assert_eq!(mwpm_dec9_hw(sz, sz, sz ^ 0xF, sx, sx, sx ^ 0xF), (1 << 0, 1 << 5, false));
+        assert_eq!(pauli_frame_step_hw(0, 0, 1 << 0, 1 << 5, true, false), (1 << 0, 1 << 5, true, false, false, true));
     }
 }
