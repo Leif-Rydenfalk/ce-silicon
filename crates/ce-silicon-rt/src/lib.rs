@@ -1511,6 +1511,55 @@ pub const fn ema_spread_step_hw(
     (ema, ema.saturating_sub(half_spread as u16), ema.saturating_add(half_spread as u16))
 }
 
+/// Hardware `LzMatchEngine4` (`SiCore-CompressLzTile`, 4-slot nearest-distance LZ77 matcher!).
+#[inline(always)]
+pub const fn lz_match4_hw(dict: [u16; 4], valid_mask: u8, sym_in: u16) -> (bool, u8, u16) {
+    if ((valid_mask & 1) != 0) && dict[0] == sym_in { (true, 0, sym_in) }
+    else if (((valid_mask >> 1) & 1) != 0) && dict[1] == sym_in { (true, 1, sym_in) }
+    else if (((valid_mask >> 2) & 1) != 0) && dict[2] == sym_in { (true, 2, sym_in) }
+    else if (((valid_mask >> 3) & 1) != 0) && dict[3] == sym_in { (true, 3, sym_in) }
+    else { (false, 0, sym_in) }
+}
+
+/// Hardware `VarintDeltaEncode4` (`SiCore-CompressLzTile`, bijective 8-bit Delta + ZigZag!).
+#[inline(always)]
+pub const fn zigzag_delta_enc8_hw(cur: u8, prev: u8) -> u8 {
+    let d = cur.wrapping_sub(prev) as i8;
+    let sm = if d < 0 { 0xFFu8 } else { 0x00u8 };
+    ((d as u8) << 1) ^ sm
+}
+
+/// Hardware inverse ZigZag + Delta decoder (`SiCore-CompressLzTile`).
+#[inline(always)]
+pub const fn zigzag_delta_dec8_hw(zz: u8, prev: u8) -> u8 {
+    let sm = if (zz & 1) != 0 { 0xFFu8 } else { 0x00u8 };
+    prev.wrapping_add((zz >> 1) ^ sm)
+}
+
+/// Hardware 4-lane `VarintDeltaEncode4` (`SiCore-CompressLzTile`).
+#[inline(always)]
+pub const fn varint_delta4_hw(x: [u8; 4], prev0: u8) -> ([u8; 4], u8, u8) {
+    let z0 = zigzag_delta_enc8_hw(x[0], prev0);
+    let z1 = zigzag_delta_enc8_hw(x[1], x[0]);
+    let z2 = zigzag_delta_enc8_hw(x[2], x[1]);
+    let z3 = zigzag_delta_enc8_hw(x[3], x[2]);
+    let zm = ((z0 == 0) as u8) | (((z1 == 0) as u8) << 1) | (((z2 == 0) as u8) << 2) | (((z3 == 0) as u8) << 3);
+    let sc = ((z0 < 16) as u8) + ((z1 < 16) as u8) + ((z2 < 16) as u8) + ((z3 < 16) as u8);
+    ([z0, z1, z2, z3], zm, sc)
+}
+
+/// Hardware `Crc16StreamEngine` (`SiCore-CompressLzTile`, 1-byte GF(2) CRC-16-CCITT 0x1021!).
+#[inline(always)]
+pub const fn crc16_ccitt_byte_hw(mut crc: u16, byte: u8) -> u16 {
+    crc ^= (byte as u16) << 8;
+    let mut i = 0;
+    while i < 8 {
+        crc = if (crc & 0x8000) != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        i += 1;
+    }
+    crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1717,5 +1766,13 @@ mod tests {
         assert_eq!(risk_guard_hw(10030, 9900, 10200, 45, 100, 10, false, 200, true), (true, 0, 55));
         assert_eq!(risk_guard_hw(10030, 9900, 10200, 45, 100, 10, false, 200, false), (false, 0b100, 10));
         assert_eq!(ema_spread_step_hw(10000, 10040, 1, 5, false), (10010, 10005, 10015));
+
+        // Verify SiCore-CompressLzTile runtime parity (LzMatch4 + VarintDelta4 + CRC-16-CCITT)
+        assert_eq!(lz_match4_hw([0x4142, 0xCAFE, 0xCAFE, 0x1234], 0xF, 0xCAFE), (true, 1, 0xCAFE));
+        assert_eq!(varint_delta4_hw([100, 100, 99, 102], 100), ([0, 0, 1, 6], 0b0011, 4));
+        assert_eq!(zigzag_delta_dec8_hw(zigzag_delta_enc8_hw(99, 100), 100), 99);
+        let c1 = crc16_ccitt_byte_hw(0xFFFF, 0x41);
+        assert_eq!(c1, 0xB915);
+        assert_eq!(crc16_ccitt_byte_hw(c1, 0x42), 0x4B74);
     }
 }

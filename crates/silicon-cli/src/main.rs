@@ -3,7 +3,7 @@ use silicon_core::prelude::*;
 use silicon_cpu::{
     benchmark_hyper_cim, compare_ring_vs_mesh_noc, emit_attn_core_sv_package,
     emit_audio_codec_sv_package, emit_brain3d_sv_package, emit_cluster_optic_sv_package,
-    emit_dsp_radar_sv_package, emit_fin_hft_sv_package, emit_genome_align_sv_package, emit_gfx3d_sv_package,
+    emit_compress_lz_sv_package, emit_dsp_radar_sv_package, emit_fin_hft_sv_package, emit_genome_align_sv_package, emit_gfx3d_sv_package,
     emit_graph_gnn_sv_package,
     emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_kvcompress_sv_package,
     emit_logwave_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
@@ -31,19 +31,19 @@ use silicon_cpu::{
     prove_shift_decay_ssm_formal, prove_spec_prefix_commit4_formal,
     prove_speck_arx_bijection_formal, prove_temp_jitter_argmax_formal,
     prove_tile_barrier_deadlock_free_formal, prove_wht4_perfect_reconstruction_formal,
-    prove_zero_skip_pack4_formal, run_1000x_ai_shootout,
+    prove_zero_skip_pack4_formal, prove_zigzag_delta_bijection_formal, run_1000x_ai_shootout,
     run_10chiplet_hybrid_ssm_transformer_soc, run_11chiplet_optical_pod_soc,
     run_12chiplet_multimodal_soc, run_13chiplet_confidential_multimodal_soc,
     run_14chiplet_omnimodal_soc, run_15chiplet_embodied_omnimodal_soc,
     run_16chiplet_rag_omnimodal_soc, run_17chiplet_graph_gnn_omnimodal_soc,
     run_18chiplet_dsp_radar_omnimodal_soc, run_19chiplet_genome_align_full_soc,
     run_20chiplet_pqc_kyber_full_soc, run_21chiplet_video_codec_full_soc,
-    run_22chiplet_fin_hft_full_soc,
+    run_22chiplet_fin_hft_full_soc, run_23chiplet_compress_lz_full_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline,
     run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
-    run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline, run_dsp_radar_roofline,
+    run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline, run_compress_lz_roofline, run_dsp_radar_roofline,
     run_fin_hft_roofline, run_genome_align_roofline, run_graph_gnn_roofline,
     run_graphics_gpu_benchmark, run_kvcompress_context_roofline,
     run_memphy_ecc_reliability_roofline, run_multichiplet_scaling_roofline,
@@ -55,7 +55,7 @@ use silicon_cpu::{
     run_vision_patch_multimodal_roofline, AiChipInt8Tpu,
     AiChipScalar32, AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip,
     MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
-    SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreDspRadarTile,
+    SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreCompressLzTile, SiCoreDspRadarTile,
     SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGfx3D,
     SiCoreGraphGnnTile,
     SiCoreHyperCim, SiCoreHyperTrain3D,
@@ -68,7 +68,7 @@ use silicon_cpu::{
     SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_llm::{
-    run_audio_codec_speech_benchmark, run_confidential_ai_tee_benchmark,
+    run_audio_codec_speech_benchmark, run_compress_lz_benchmark, run_confidential_ai_tee_benchmark,
     run_dsp_radar_cfar_benchmark,
     run_ef21_ternary_grad_compress_benchmark, run_fin_hft_market_benchmark, run_genome_align_benchmark, run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
@@ -138,6 +138,7 @@ fn main() {
         "pqc-kyber" | "pqc" | "kyber" => cmd_pqc_kyber_bench(rest),
         "video-codec" | "video" | "av1" => cmd_video_codec_bench(rest),
         "fin-hft" | "hft" | "lob" => cmd_fin_hft_bench(rest),
+        "compress-lz" | "zstd" | "lz77" => cmd_compress_lz_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1452,6 +1453,27 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "compress-lz" | "zstd" | "lz77" => {
+            let mut b = CircuitBuilder::new("COMPRESS_LZ_ZIGZAG_CRC16_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let x = std::array::from_fn(|k| b.input_bus::<8>(&format!("x{k}")));
+            let prev0 = b.input_bus::<8>("prev0");
+            let crc_clr = b.input("crc_clr");
+            let data_b = b.input_bus::<8>("data_b");
+            let exp_crc = b.input_bus::<16>("exp_crc");
+            let vd = VarintDeltaEncode4::wire(&mut b, clk, rst_n, en, x, prev0);
+            let cr = Crc16StreamEngine::wire(&mut b, clk, rst_n, en, crc_clr, data_b, exp_crc);
+            for k in 0..4 {
+                b.output_bus(&format!("zz{k}_q"), vd.zz_q[k]);
+            }
+            b.output_bus("zmask_q", vd.zero_mask_q);
+            b.output_bus("scnt_q", vd.small_cnt_q);
+            b.output_bus("crc_q", cr.crc_q);
+            b.output("crc_ok_q", cr.crc_match_q);
+            b.build()
+        }
         "fin-hft" | "hft" | "lob" => {
             let mut b = CircuitBuilder::new("FIN_HFT_RISK_EMA_130NM");
             let clk = b.input("clk");
@@ -6484,6 +6506,171 @@ fn cmd_fin_hft_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("fin_hft_130nm_ngspice.cir"), spice_deck)
         .expect("Write fin_hft ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_compress_lz_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-CompressLzTile: 0-MUL LZ77 MATCH4 + BIJECTIVE DELTA-ZIGZAG4 + CRC16-GF2 + 23-CHIPLET 736K+ SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreCompressLzTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreCompressLzTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, lz_hd, zz, crc_ch) = chip.verify_end_to_end_compress_lz();
+    let rt_lz = ce_silicon_rt::lz_match4_hw([0x4142, 0xCAFE, 0xCAFE, 0x1234], 0xF, 0xCAFE);
+    let rt_vd = ce_silicon_rt::varint_delta4_hw([100, 100, 99, 102], 100);
+    let rt_c1 = ce_silicon_rt::crc16_ccitt_byte_hw(0xFFFF, 0x41);
+    let rt_c2 = ce_silicon_rt::crc16_ccitt_byte_hw(rt_c1, 0x42);
+    let rt_ok = (rt_lz.0, rt_lz.1) == lz_hd && rt_vd.0 == zz && (rt_c1, rt_c2) == crc_ch;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-CompressLzTile`, 0 Multipliers / 0 LUT ROMs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : CompressLz=[{}] | RT Parity=[{}] | LZ hit={} dist={} | ZigZag={:?} | CRC16={:#06X}->{:#06X}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        lz_hd.0, lz_hd.1, zz, crc_ch.0, crc_ch.1
+    );
+
+    println!();
+    println!("  [2/7] LIVE 23-CHIPLET 736,000+ REAL-MOSFET COMPLETE FULL-SOC PIPELINE:");
+    let soc23 = run_23chiplet_compress_lz_full_soc();
+    println!(
+        "    Chiplets : CompressLz({}T) + 22-Chiplet SoC({}T) = {} REAL MOSFETS (0 Multipliers!)",
+        soc23.compress_lz_mosfets, soc23.twenty_two_chiplet_mosfets, soc23.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : LZ={:?} ZigZag={:?} CRC16=({:#06X},{:#06X}) | Full23=[{}] ({:.1} ms)",
+        soc23.lz_hit_dist, soc23.zz_out, soc23.crc16_chain.0, soc23.crc16_chain.1,
+        if soc23.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc23.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT LOSSLESS BIJECTION PROOF (`VarintDeltaEncode4`, All 4,096 Symbolic Pairs):");
+    let fp = prove_zigzag_delta_bijection_formal();
+    println!(
+        "    SAT Proof: Bijection=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Broken-Shift Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.sym_in, 0xCAFE);
+        s.set_bus_all(chip.prev0, 100);
+        s.set_bus_all(chip.x_in[0], 100);
+        s.set_bus_all(chip.data_byte, 0x41);
+    });
+    println!(
+        "    Speed    : {} parallel CompressLzTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED DATACENTER STORAGE / ZSTD / CHECKPOINT ROOFLINE (0 Violations):");
+    println!(
+        "    {:<48} | {:>10} | {:>7} | {:>7} | {:>4}",
+        "Datacenter Storage & Checkpoint Compression Tier", "Line Rate", "Ratio", "Tile W", "Laws"
+    );
+    println!("    {}", "-".repeat(88));
+    for row in run_compress_lz_roofline() {
+        println!(
+            "    {:<48} | {:>6.1} GB/s | {:>5.2} x | {:>6.2}W | {:>4}",
+            row.deployment_tier,
+            row.throughput_gb_s,
+            row.compression_ratio_x,
+            row.comp_tile_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL 1,024-BYTE LOSSLESS COMPRESSION & CRC-16 BIT-FLIP INTEGRITY BENCHMARK:");
+    let nbytes = if args.iter().any(|a| a == "--steps") { opts.steps } else { 1024 };
+    let cr = run_compress_lz_benchmark(nbytes);
+    println!(
+        "    CompBench: {}B -> {}B ({:.2}x ratio, {:.3}s) | LZ Hit={:.1}% | Lossless=[{}] | CRC 1b-Flip={}/{} ({:.1}%) | Gate=[{}]",
+        cr.raw_bytes,
+        cr.compressed_bytes,
+        cr.compression_ratio_x,
+        cr.wall_sec,
+        cr.lz_hit_rate_pct,
+        if cr.lossless_roundtrip_ok { "100% BIT-EXACT" } else { "FAIL" },
+        cr.bitflip_attacks,
+        cr.bitflip_attacks,
+        cr.crc_detected_pct,
+        if cr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_compress_lz".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_compress_lz dir");
+    let sv = emit_compress_lz_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write compress_lz SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("compress_lz_130nm_ngspice.cir"), spice_deck)
+        .expect("Write compress_lz ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }

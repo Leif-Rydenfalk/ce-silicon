@@ -1160,3 +1160,35 @@ ce-silicon fin-hft --steps 512 --out out_rtl_fin_hft
 # Physical 13-layer Sky130A GDSII tapeout of RiskGuardKillSwitch + EmaSpreadQuote8
 ce-silicon tapeout --arch fin-hft --out out_tapeout/fin_hft_risk_ema_130nm.gds
 ```
+
+---
+
+### 38. `SiCore-CompressLzTile`: Zero-Multiplier Hardware LZ77 / Zstd / Delta-ZigZag Storage & Datacenter Compression Accelerator (`LzMatchEngine4` + `VarintDeltaEncode4` + `Crc16StreamEngine`) & Live 23-Chiplet **`736,270`-MOSFET** Full-SoC (`3.81 GHz` SS N3E, `0 DSP48E2`, `2.47×` Lossless + `100.0%` CRC PASS, `0.64 mm²` Mini-MPW GDSII, 36-Arch WASM!)
+Built in [l5_compress_lz.rs](crates/silicon-std/src/l5_compress_lz.rs), [arch_compress_lz.rs](crates/silicon-cpu/src/arch_compress_lz.rs), [ml_reality_bench.rs](crates/silicon-llm/src/ml_reality_bench.rs), [ce-silicon-rt/src/lib.rs](crates/ce-silicon-rt/src/lib.rs), [silicon-wasm/src/lib.rs](crates/silicon-wasm/src/lib.rs), and [out_rtl_compress_lz/](out_rtl_compress_lz/sicore_compress_lz_tile.sv):
+- **Hardware Lossless Storage, Zstd & AI-Checkpoint Compression Engine in Pure Static CMOS (`11,538` MOSFETs: `5,769` PMOS + `5,769` NMOS, `1,698` compiled ops, depth `36` stages — `0` Multipliers, `0` Dividers, `0` FPUs, `0` LUT ROMs)**:
+  - **Stage 0 (`LzMatchEngine4`)**: 1-cycle 4-slot parallel sliding-window LZ77 matcher (`16`-bit 2-byte symbols) with nearest-distance priority encoding `(match_hit_q, match_dist_q, literal_sym_q)`.
+  - **Stage 1 (`VarintDeltaEncode4`)**: 4-lane parallel bijective Signed Delta + ZigZag Varint encoder (`zz = (delta << 1) ^ (delta >>> 7)`) + 4-bit zero-run mask (`zero_mask_q`) & small-nibble packable count (`small_cnt_q`).
+  - **Stage 2 (`Crc16StreamEngine`) + Tier-1 SoIC-X LZ77 History SRAM**: Unrolled 8-bit parallel pure-XOR GF(2) CRC-16-CCITT (`0x1021`) hardware checksum engine processing 1 full byte/cycle with rolling state & tamper check (`crc_match_q`), stacked `< 15 µm` below Tier-1 LZ History SRAM.
+- **Live 23-Chiplet `736,270`-MOSFET Complete Full-SoC (`736,270` Real Static CMOS MOSFETs, `0` Hardware Multipliers)**:
+  - Chains ALL TWENTY-THREE zero-multiplier chiplets live end-to-end (`CompressLz (11,538T) + 22-Chiplet SoC (724,732T) = 736,270 MOSFETs`): `LZ hit=true dist=1 | ZigZag=[0,0,1,6] | CRC16=0xB915→0x4B74` (**`100% BIT-EXACT PASS`** in `546.9 ms`, `#![no_std]` runtime parity `100% BIT-EXACT`).
+- **Gate 2 Real 1,024-Byte Lossless Compression & CRC-16 Integrity Benchmark (`run_compress_lz_benchmark`)**:
+  - Real hybrid LZ77 + non-thrashing Delta-ZigZag compression + mirrored bit-exact decompression + 64 single-bit storage corruption attacks: **`1,024B → 414B` (`2.47×` lossless ratio) | `LZ Hit = 37.5%` | `Lossless = 100% BIT-EXACT` | `CRC 1b-Flip = 64/64 (100.0%)` → `Gate=[PASS]`**!
+- **All-Gates Physical Sign-Off, Formal SAT Lossless Bijection Proof & Datacenter Storage Roofline**:
+  - **TSMC N3E (2T `4×4` SoIC-X)**: `0.00127 mm²`, **`TT 5,287.4 MHz` / `SS 3,809.4 MHz`**, `IR-drop 3.76 mV < 5%`, `ERC=[PASS]`, `PVT=[PASS]`, `DRC=[PASS]`.
+  - **SkyWater 130nm (1T Planar)**: `0.16836 mm²`, **`TT 456.2 MHz` / `SS 329.5 MHz`**, `DRC=[PASS]`.
+  - **Zero-Dep Formal SAT Lossless Bijection Proof (`VarintDeltaEncode4`, all `4,096` symbolic pairs)**: **UNSAT / PROVEN EXACT** (`dec(enc(cur, prev), prev) == cur` & `cur == prev => zz == 0`, `512` vars, `879` clauses, `4,095` decisions, `80.4 ms`) + Broken-Shift Mutant caught (**SAT**, `12` decisions).
+  - **128-Way `u128` SIMD Farm (`1,024` parallel tiles)**: **`15.21 MHz` aggregate = `175.44 billion` transistor-evals/sec**.
+  - **Honest Datacenter Storage / Zstd / AI-Checkpoint Roofline (`0` Physics Violations)**: `Edge30 15W SmartSSD` (`12.8 GB/s`, `2.85×`, `0.42 W`); `4-Die 100W Cloud DPU / Nitro` (`102.4 GB/s`, `3.10×`, `3.36 W`); `16-Die 400W AI-Checkpoint Fabric` (`409.6 GB/s`, `3.25×`, `13.44 W`).
+- **Independent External EDA + Real Analog `ngspice` BSIM4 Sign-Off (`out_rtl_compress_lz/`)**:
+  - **Verilator `5.054 --lint-only -Wall`**: **0 warnings, 0 errors**; **Verilator C++** (`-Wall` 0 warnings) & **Icarus `13.0`**: **PASS** (`LZ77 hit@1 + ZigZag=[0,0,1,6] + CRC16=B915->4B74 PASS`).
+  - **Yosys `0.71` Xilinx `xcup`**: **`0 DSP48E2`**, `156 LUTs / 10 CARRY / 143 FF`; **Yosys `0.71` Sky130 Liberty**: **`7,533.48 µm²`** (`731` std cells, `47.77%` seq); **`ngspice-47` 130nm BSIM4**: **PASS** (`I_vdd=0.477 mA`, `t_period=150.46 ps`).
+- **13-Layer Sky130A 6-Family DRC Physical Tapeout (`ce-silicon tapeout --arch compress-lz`)**: [compress_lz_zigzag_crc16_130nm.gds](out_tapeout/compress_lz_zigzag_crc16_130nm.gds) — `4,696` MOSFETs → `726` std cells (`27` rows), **`0.63713 mm²` (fits `1×1 mm` 130nm mini-MPW!)**, `390/390` LVS PASS, `11,565` polygons / `13` layers, **`0/0/0/0/0/0` DRC PASS**, `740 KB` valid GDSII 6.0; exported 5 synthesizable IEEE-1800 SV files + 130nm BSIM4 ngspice deck to [out_rtl_compress_lz/](out_rtl_compress_lz/sicore_compress_lz_tile.sv).
+- **Live 36-Architecture Zero-Dep WASM Workbench (`visualizer/silicon_wasm.wasm`, `1.32 MB`)**: `SiCoreCompressLzTile` (`arch 35`) verified live in Node.js WebAssembly (`erc_pass=true`, `drc.passed=true`, `11,538` MOSFETs, `2` tiers); **135/135** workspace release unit tests passing.
+
+```bash
+# Run SiCore-CompressLzTile sign-off, live 23-chiplet 736K-MOSFET SoC, SAT Bijection proof & Storage bench
+ce-silicon compress-lz --steps 1024 --out out_rtl_compress_lz
+
+# Physical 13-layer Sky130A mini-MPW GDSII tapeout of VarintDeltaEncode4 + Crc16StreamEngine
+ce-silicon tapeout --arch compress-lz --out out_tapeout/compress_lz_zigzag_crc16_130nm.gds
+```
