@@ -1,4 +1,5 @@
-// Pure-RTL Zero-Multiplier 4-Landmark ORB Binary Hamming Matcher + Lowe's Ratio Test
+// Pure-RTL Zero-Multiplier 4-Landmark ORB Binary Hamming Matcher + Lowe's Ratio Test v2
+// Balanced 2x4-bit LUT popcount + 1-level 6-pair parallel Top-2 tournament (0 iverilog sorry!)
 module orb_hamming_match4 (
     input  logic       clk,
     input  logic       rst_n,
@@ -14,41 +15,50 @@ module orb_hamming_match4 (
     output logic       ratio_pass_q
 );
     logic [7:0] bank [0:3];
-    logic [3:0] d0, d1, d2, d3;
-    logic [1:0] w01_id, w23_id, best_id_c;
-    logic [3:0] w01_d, l01_d, w23_d, l23_d, best1_c, best2_c;
-    logic       ratio_c;
+    wire  [3:0] d [0:3];
 
-    function automatic logic [3:0] pop8(input logic [7:0] v);
-        begin
-            pop8 = {3'd0, v[0]} + {3'd0, v[1]} + {3'd0, v[2]} + {3'd0, v[3]}
-                 + {3'd0, v[4]} + {3'd0, v[5]} + {3'd0, v[6]} + {3'd0, v[7]};
+    genvar k;
+    generate
+        for (k = 0; k < 4; k = k + 1) begin : g_pop
+            wire [7:0] x  = bank[k] ^ query_desc;
+            // Balanced 2x4-bit exact LUT popcount
+            wire p0a = x[0] ^ x[1]; wire g0a = x[0] & x[1];
+            wire p1a = x[2] ^ x[3]; wire g1a = x[2] & x[3];
+            wire [2:0] pa = {g0a & g1a, (g0a ^ g1a) | (p0a & p1a), p0a ^ p1a};
+
+            wire p0b = x[4] ^ x[5]; wire g0b = x[4] & x[5];
+            wire p1b = x[6] ^ x[7]; wire g1b = x[6] & x[7];
+            wire [2:0] pb = {g0b & g1b, (g0b ^ g1b) | (p0b & p1b), p0b ^ p1b};
+
+            assign d[k] = {1'b0, pa} + {1'b0, pb};
         end
-    endfunction
+    endgenerate
 
-    always_comb begin
-        d0 = pop8(bank[0] ^ query_desc);
-        d1 = pop8(bank[1] ^ query_desc);
-        d2 = pop8(bank[2] ^ query_desc);
-        d3 = pop8(bank[3] ^ query_desc);
+    // 1-level 6-pair parallel comparator matrix (strict lower-index tie-break: d[i] <= d[j])
+    wire le01 = (d[0] <= d[1]);
+    wire le02 = (d[0] <= d[2]);
+    wire le03 = (d[0] <= d[3]);
+    wire le12 = (d[1] <= d[2]);
+    wire le13 = (d[1] <= d[3]);
+    wire le23 = (d[2] <= d[3]);
 
-        if (d0 <= d1) begin w01_id = 2'd0; w01_d = d0; l01_d = d1; end
-        else          begin w01_id = 2'd1; w01_d = d1; l01_d = d0; end
+    // Exact one-hot Top-1 winner
+    wire w0 =  le01 &  le02 &  le03;
+    wire w1 = ~le01 &  le12 &  le13;
+    wire w2 = ~le02 & ~le12 &  le23;
+    wire w3 = ~le03 & ~le13 & ~le23;
 
-        if (d2 <= d3) begin w23_id = 2'd2; w23_d = d2; l23_d = d3; end
-        else          begin w23_id = 2'd3; w23_d = d3; l23_d = d2; end
+    wire [1:0] best_id_c = {(w2 | w3), (w1 | w3)};
+    wire [3:0] best1_c   = ({4{w0}} & d[0]) | ({4{w1}} & d[1]) | ({4{w2}} & d[2]) | ({4{w3}} & d[3]);
 
-        if (w01_d <= w23_d) begin
-            best_id_c = w01_id;
-            best1_c   = w01_d;
-            best2_c   = (w23_d <= l01_d) ? w23_d : l01_d;
-        end else begin
-            best_id_c = w23_id;
-            best1_c   = w23_d;
-            best2_c   = (w01_d <= l23_d) ? w01_d : l23_d;
-        end
-        ratio_c = ({1'b0, best1_c} + {2'd0, ratio_margin}) <= {1'b0, best2_c};
-    end
+    // Exact 3-way min of the remaining 3 elements (using the SAME 6 precomputed pair bits!)
+    wire [3:0] r0_min = ( le12 &  le13) ? d[1] : ((~le12 &  le23) ? d[2] : d[3]); // when w0
+    wire [3:0] r1_min = ( le02 &  le03) ? d[0] : ((~le02 &  le23) ? d[2] : d[3]); // when w1
+    wire [3:0] r2_min = ( le01 &  le03) ? d[0] : ((~le01 &  le13) ? d[1] : d[3]); // when w2
+    wire [3:0] r3_min = ( le01 &  le02) ? d[0] : ((~le01 &  le12) ? d[1] : d[2]); // when w3
+    wire [3:0] best2_c = ({4{w0}} & r0_min) | ({4{w1}} & r1_min) | ({4{w2}} & r2_min) | ({4{w3}} & r3_min);
+
+    wire ratio_c = ({1'b0, best1_c} + {2'd0, ratio_margin}) <= {1'b0, best2_c};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

@@ -510,23 +510,30 @@ module brief_desc_gen8 (
     output logic [7:0] desc_q,
     output logic       contrast_ok_q
 );
-    logic [7:0] desc_c;
-    logic [7:0] d0, d1;
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic [8:0] sum9;
-    /* verilator lint_on UNUSEDSIGNAL */
-    logic       cok_c;
+    // Parallel signed/unsigned dual-diff for lanes 0 and 1 (carry-out = pa >= pb!)
+    wire [8:0] sub0_ab = {1'b0, pa0} + {1'b0, ~pb0} + 9'd1;
+    wire [7:0] sub0_ba = pb0 - pa0;
+    wire       ge0     = sub0_ab[8];
+    wire [7:0] d0      = ge0 ? sub0_ab[7:0] : sub0_ba;
 
-    always_comb begin
-        desc_c = {
-            (pa7 >= pb7), (pa6 >= pb6), (pa5 >= pb5), (pa4 >= pb4),
-            (pa3 >= pb3), (pa2 >= pb2), (pa1 >= pb1), (pa0 >= pb0)
-        };
-        d0    = (pa0 >= pb0) ? (pa0 - pb0) : (pb0 - pa0);
-        d1    = (pa1 >= pb1) ? (pa1 - pb1) : (pb1 - pa1);
-        sum9  = {1'b0, d0} + {1'b0, d1};
-        cok_c = (sum9[8:1] >= contrast_thresh);
-    end
+    wire [8:0] sub1_ab = {1'b0, pa1} + {1'b0, ~pb1} + 9'd1;
+    wire [7:0] sub1_ba = pb1 - pa1;
+    wire       ge1     = sub1_ab[8];
+    wire [7:0] d1      = ge1 ? sub1_ab[7:0] : sub1_ba;
+
+    wire [7:0] desc_c = {
+        (pa7 >= pb7), (pa6 >= pb6), (pa5 >= pb5), (pa4 >= pb4),
+        (pa3 >= pb3), (pa2 >= pb2), ge1, ge0
+    };
+
+    // 4+4 CSel for sum9 = d0 + d1 (only sum9[8:1] needed)
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [4:0] s_lo = {1'b0, d0[3:0]} + {1'b0, d1[3:0]};
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [4:0] s_h0 = {1'b0, d0[7:4]} + {1'b0, d1[7:4]};
+    wire [4:0] s_h1 = {1'b0, d0[7:4]} + {1'b0, d1[7:4]} + 5'd1;
+    wire [7:0] avg8 = {(s_lo[4] ? s_h1 : s_h0), s_lo[3:1]};
+    wire       cok_c = (avg8 >= contrast_thresh);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -544,7 +551,8 @@ endmodule
 
     files.insert(
         "orb_hamming_match4.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier 4-Landmark ORB Binary Hamming Matcher + Lowe's Ratio Test
+        r#"// Pure-RTL Zero-Multiplier 4-Landmark ORB Binary Hamming Matcher + Lowe's Ratio Test v2
+// Balanced 2x4-bit LUT popcount + 1-level 6-pair parallel Top-2 tournament (0 iverilog sorry!)
 module orb_hamming_match4 (
     input  logic       clk,
     input  logic       rst_n,
@@ -560,41 +568,50 @@ module orb_hamming_match4 (
     output logic       ratio_pass_q
 );
     logic [7:0] bank [0:3];
-    logic [3:0] d0, d1, d2, d3;
-    logic [1:0] w01_id, w23_id, best_id_c;
-    logic [3:0] w01_d, l01_d, w23_d, l23_d, best1_c, best2_c;
-    logic       ratio_c;
+    wire  [3:0] d [0:3];
 
-    function automatic logic [3:0] pop8(input logic [7:0] v);
-        begin
-            pop8 = {3'd0, v[0]} + {3'd0, v[1]} + {3'd0, v[2]} + {3'd0, v[3]}
-                 + {3'd0, v[4]} + {3'd0, v[5]} + {3'd0, v[6]} + {3'd0, v[7]};
+    genvar k;
+    generate
+        for (k = 0; k < 4; k = k + 1) begin : g_pop
+            wire [7:0] x  = bank[k] ^ query_desc;
+            // Balanced 2x4-bit exact LUT popcount
+            wire p0a = x[0] ^ x[1]; wire g0a = x[0] & x[1];
+            wire p1a = x[2] ^ x[3]; wire g1a = x[2] & x[3];
+            wire [2:0] pa = {g0a & g1a, (g0a ^ g1a) | (p0a & p1a), p0a ^ p1a};
+
+            wire p0b = x[4] ^ x[5]; wire g0b = x[4] & x[5];
+            wire p1b = x[6] ^ x[7]; wire g1b = x[6] & x[7];
+            wire [2:0] pb = {g0b & g1b, (g0b ^ g1b) | (p0b & p1b), p0b ^ p1b};
+
+            assign d[k] = {1'b0, pa} + {1'b0, pb};
         end
-    endfunction
+    endgenerate
 
-    always_comb begin
-        d0 = pop8(bank[0] ^ query_desc);
-        d1 = pop8(bank[1] ^ query_desc);
-        d2 = pop8(bank[2] ^ query_desc);
-        d3 = pop8(bank[3] ^ query_desc);
+    // 1-level 6-pair parallel comparator matrix (strict lower-index tie-break: d[i] <= d[j])
+    wire le01 = (d[0] <= d[1]);
+    wire le02 = (d[0] <= d[2]);
+    wire le03 = (d[0] <= d[3]);
+    wire le12 = (d[1] <= d[2]);
+    wire le13 = (d[1] <= d[3]);
+    wire le23 = (d[2] <= d[3]);
 
-        if (d0 <= d1) begin w01_id = 2'd0; w01_d = d0; l01_d = d1; end
-        else          begin w01_id = 2'd1; w01_d = d1; l01_d = d0; end
+    // Exact one-hot Top-1 winner
+    wire w0 =  le01 &  le02 &  le03;
+    wire w1 = ~le01 &  le12 &  le13;
+    wire w2 = ~le02 & ~le12 &  le23;
+    wire w3 = ~le03 & ~le13 & ~le23;
 
-        if (d2 <= d3) begin w23_id = 2'd2; w23_d = d2; l23_d = d3; end
-        else          begin w23_id = 2'd3; w23_d = d3; l23_d = d2; end
+    wire [1:0] best_id_c = {(w2 | w3), (w1 | w3)};
+    wire [3:0] best1_c   = ({4{w0}} & d[0]) | ({4{w1}} & d[1]) | ({4{w2}} & d[2]) | ({4{w3}} & d[3]);
 
-        if (w01_d <= w23_d) begin
-            best_id_c = w01_id;
-            best1_c   = w01_d;
-            best2_c   = (w23_d <= l01_d) ? w23_d : l01_d;
-        end else begin
-            best_id_c = w23_id;
-            best1_c   = w23_d;
-            best2_c   = (w01_d <= l23_d) ? w01_d : l23_d;
-        end
-        ratio_c = ({1'b0, best1_c} + {2'd0, ratio_margin}) <= {1'b0, best2_c};
-    end
+    // Exact 3-way min of the remaining 3 elements (using the SAME 6 precomputed pair bits!)
+    wire [3:0] r0_min = ( le12 &  le13) ? d[1] : ((~le12 &  le23) ? d[2] : d[3]); // when w0
+    wire [3:0] r1_min = ( le02 &  le03) ? d[0] : ((~le02 &  le23) ? d[2] : d[3]); // when w1
+    wire [3:0] r2_min = ( le01 &  le03) ? d[0] : ((~le01 &  le13) ? d[1] : d[3]); // when w2
+    wire [3:0] r3_min = ( le01 &  le02) ? d[0] : ((~le01 &  le12) ? d[1] : d[2]); // when w3
+    wire [3:0] best2_c = ({4{w0}} & r0_min) | ({4{w1}} & r1_min) | ({4{w2}} & r2_min) | ({4{w3}} & r3_min);
+
+    wire ratio_c = ({1'b0, best1_c} + {2'd0, ratio_margin}) <= {1'b0, best2_c};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -620,7 +637,9 @@ endmodule
 
     files.insert(
         "ransac_inlier_vote4.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier 4-Correspondence RANSAC Geometric Consensus Engine
+        r#"// Pure-RTL Zero-Multiplier 4-Correspondence RANSAC Geometric Consensus Engine v2
+// Exact L1-Diamond Identity: |dx-hx|+|dy-hy|<=tol <=> (hx+hy)-tol <= dx+dy <= (hx+hy)+tol AND (hx-hy)-tol <= dx-dy <= (hx-hy)+tol!
+// Zero abs_diff, zero negators, shared 3:2 CSA hypothesis bounds + 2-level 4-bit LUT popcount!
 module ransac_inlier_vote4 (
     input  logic              clk,
     input  logic              rst_n,
@@ -633,26 +652,58 @@ module ransac_inlier_vote4 (
     output logic        [2:0] inlier_cnt_q,
     output logic              pose_valid_q
 );
-    function automatic logic [8:0] abs_diff_s8(input logic signed [7:0] a, input logic signed [7:0] c);
-        logic signed [8:0] d;
-        begin
-            d = {a[7], a} - {c[7], c};
-            abs_diff_s8 = d[8] ? (-d) : d;
+    // Shared 10-bit signed hypothesis bounds (computed ONCE across all 4 correspondences!)
+    wire signed [9:0] hx10  = {{2{hx[7]}}, hx};
+    wire signed [9:0] hy10  = {{2{hy[7]}}, hy};
+    wire signed [9:0] tol10 = {2'b00, tol};
+
+    // 3:2 CSA for (hx + hy + tol), (hx + hy - tol), (hx - hy + tol), (hx - hy - tol)
+    wire [9:0] h_hy_n = ~hy10;
+    wire [9:0] h_tl_n = ~tol10;
+
+    wire [9:0] s_pp = hx10 ^ hy10 ^ tol10;
+    wire [9:0] c_pp = {((hx10[8:0] & hy10[8:0]) | (hx10[8:0] & tol10[8:0]) | (hy10[8:0] & tol10[8:0])), 1'b0};
+    wire signed [9:0] h_sum_hi = $signed(s_pp + c_pp);
+
+    wire [9:0] s_pm = hx10 ^ hy10 ^ h_tl_n;
+    wire [9:0] c_pm = {((hx10[8:0] & hy10[8:0]) | (hx10[8:0] & h_tl_n[8:0]) | (hy10[8:0] & h_tl_n[8:0])), 1'b1};
+    wire signed [9:0] h_sum_lo = $signed(s_pm + c_pm);
+
+    wire [9:0] s_mp = hx10 ^ h_hy_n ^ tol10;
+    wire [9:0] c_mp = {((hx10[8:0] & h_hy_n[8:0]) | (hx10[8:0] & tol10[8:0]) | (h_hy_n[8:0] & tol10[8:0])), 1'b1};
+    wire signed [9:0] h_dif_hi = $signed(s_mp + c_mp);
+
+    // Exact two's-complement identity: hx - hy - tol === ~(hy + tol + ~hx) (zero +2 adder!)
+    wire [9:0] h_hx_n = ~hx10;
+    wire [9:0] s_mm = hy10 ^ tol10 ^ h_hx_n;
+    wire [9:0] c_mm = {((hy10[8:0] & tol10[8:0]) | (hy10[8:0] & h_hx_n[8:0]) | (tol10[8:0] & h_hx_n[8:0])), 1'b0};
+    wire signed [9:0] h_dif_lo = $signed(~(s_mm + c_mm));
+
+    wire signed [7:0] dx_v [0:3];
+    wire signed [7:0] dy_v [0:3];
+    assign dx_v[0] = dx0; assign dy_v[0] = dy0;
+    assign dx_v[1] = dx1; assign dy_v[1] = dy1;
+    assign dx_v[2] = dx2; assign dy_v[2] = dy2;
+    assign dx_v[3] = dx3; assign dy_v[3] = dy3;
+
+    wire [3:0] mask_c;
+    genvar k;
+    generate
+        for (k = 0; k < 4; k = k + 1) begin : g_corr
+            wire signed [9:0] x10 = {{2{dx_v[k][7]}}, dx_v[k]};
+            wire signed [9:0] y10 = {{2{dy_v[k][7]}}, dy_v[k]};
+            wire signed [9:0] p10 = x10 + y10;
+            wire signed [9:0] q10 = x10 - y10;
+            assign mask_c[k] = (p10 <= h_sum_hi) & (p10 >= h_sum_lo)
+                             & (q10 <= h_dif_hi) & (q10 >= h_dif_lo);
         end
-    endfunction
+    endgenerate
 
-    logic [3:0] mask_c;
-    logic [2:0] cnt_c;
-    logic [9:0] e0, e1, e2, e3;
-
-    always_comb begin
-        e0 = {1'b0, abs_diff_s8(dx0, hx)} + {1'b0, abs_diff_s8(dy0, hy)};
-        e1 = {1'b0, abs_diff_s8(dx1, hx)} + {1'b0, abs_diff_s8(dy1, hy)};
-        e2 = {1'b0, abs_diff_s8(dx2, hx)} + {1'b0, abs_diff_s8(dy2, hy)};
-        e3 = {1'b0, abs_diff_s8(dx3, hx)} + {1'b0, abs_diff_s8(dy3, hy)};
-        mask_c = {(e3 <= {2'd0, tol}), (e2 <= {2'd0, tol}), (e1 <= {2'd0, tol}), (e0 <= {2'd0, tol})};
-        cnt_c  = {2'd0, mask_c[0]} + {2'd0, mask_c[1]} + {2'd0, mask_c[2]} + {2'd0, mask_c[3]};
-    end
+    // Exact 2-level 4-bit LUT popcount + 2-gate >= 3 check
+    wire p0 = mask_c[0] ^ mask_c[1]; wire g0 = mask_c[0] & mask_c[1];
+    wire p1 = mask_c[2] ^ mask_c[3]; wire g1 = mask_c[2] & mask_c[3];
+    wire [2:0] cnt_c = {g0 & g1, (g0 ^ g1) | (p0 & p1), p0 ^ p1};
+    wire       pv_c  = cnt_c[2] | (cnt_c[1] & cnt_c[0]);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -662,7 +713,7 @@ module ransac_inlier_vote4 (
         end else if (en) begin
             inlier_mask_q <= mask_c;
             inlier_cnt_q  <= cnt_c;
-            pose_valid_q  <= (cnt_c >= 3'd3);
+            pose_valid_q  <= pv_c;
         end
     end
 endmodule
