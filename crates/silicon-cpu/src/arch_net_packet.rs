@@ -514,22 +514,20 @@ module tcam_lpm_route4 (
     logic [15:0] masks    [0:3];
     logic [1:0]  nhops    [0:3];
     logic [3:0]  valid_b;
-    logic [3:0]  m;
-    logic        hit_c;
-    logic [1:0]  nh_c, rule_c;
 
-    always_comb begin
-        m[0] = valid_b[0] && (((dst_ip ^ prefixes[0]) & masks[0]) == 16'd0);
-        m[1] = valid_b[1] && (((dst_ip ^ prefixes[1]) & masks[1]) == 16'd0);
-        m[2] = valid_b[2] && (((dst_ip ^ prefixes[2]) & masks[2]) == 16'd0);
-        m[3] = valid_b[3] && (((dst_ip ^ prefixes[3]) & masks[3]) == 16'd0);
-        hit_c = |m;
-        if (m[0])      begin nh_c = nhops[0]; rule_c = 2'd0; end
-        else if (m[1]) begin nh_c = nhops[1]; rule_c = 2'd1; end
-        else if (m[2]) begin nh_c = nhops[2]; rule_c = 2'd2; end
-        else if (m[3]) begin nh_c = nhops[3]; rule_c = 2'd3; end
-        else           begin nh_c = 2'd0;     rule_c = 2'd0; end
-    end
+    wire [3:0] m = {
+        valid_b[3] & ~(|((dst_ip ^ prefixes[3]) & masks[3])),
+        valid_b[2] & ~(|((dst_ip ^ prefixes[2]) & masks[2])),
+        valid_b[1] & ~(|((dst_ip ^ prefixes[1]) & masks[1])),
+        valid_b[0] & ~(|((dst_ip ^ prefixes[0]) & masks[0]))
+    };
+    wire       hit_c  = |m;
+    wire       s0     = m[0];
+    wire       s1     = ~m[0] & m[1];
+    wire       s2     = ~m[0] & ~m[1] & m[2];
+    wire       s3     = ~m[0] & ~m[1] & ~m[2] & m[3];
+    wire [1:0] rule_c = {(s2 | s3), (s1 | s3)};
+    wire [1:0] nh_c   = ({2{s0}} & nhops[0]) | ({2{s1}} & nhops[1]) | ({2{s2}} & nhops[2]) | ({2{s3}} & nhops[3]);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -561,7 +559,8 @@ endmodule
 
     files.insert(
         "ipv4_csum_verify4.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier RFC 1071 Ones'-Complement IPv4/UDP Checksum Engine
+        r#"// Pure-RTL Zero-Multiplier RFC 1071 Ones'-Complement IPv4/UDP Checksum Engine v2
+// End-Around-Carry (EAC) 4:2 CSA + single speculative 4+4+4+4 Carry-Select EAC adder (replaces 4 serial 16-bit adders!)
 module ipv4_csum_verify4 (
     input  logic        clk,
     input  logic        rst_n,
@@ -570,29 +569,52 @@ module ipv4_csum_verify4 (
     output logic [15:0] csum_q,
     output logic        hdr_valid_q
 );
-    function automatic logic [15:0] ones_add16(input logic [15:0] a, input logic [15:0] c);
-        logic [16:0] s;
-        begin
-            s = {1'b0, a} + {1'b0, c};
-            ones_add16 = s[15:0] + {15'd0, s[16]};
-        end
-    endfunction
+    // 4:2 End-Around-Carry CSA (bit-15 carry wraps directly to bit 0 mod 2^16-1!)
+    wire [15:0] s1     = w0 ^ w1 ^ w2;
+    wire [15:0] raw_c1 = (w0 & w1) | (w0 & w2) | (w1 & w2);
+    wire [15:0] c1     = {raw_c1[14:0], raw_c1[15]};
 
-    logic [15:0] s01, s23, tot;
+    wire [15:0] s2     = s1 ^ c1 ^ w3;
+    wire [15:0] raw_c2 = (s1 & c1) | (s1 & w3) | (c1 & w3);
+    wire [15:0] c2     = {raw_c2[14:0], raw_c2[15]};
 
-    always_comb begin
-        s01 = ones_add16(w0, w1);
-        s23 = ones_add16(w2, w3);
-        tot = ones_add16(s01, s23);
-    end
+    // Single speculative 4+4+4+4 Carry-Select adder computing BOTH (s2+c2+0) and (s2+c2+1) in parallel!
+    wire [4:0] b0_0 = {1'b0, s2[3:0]}   + {1'b0, c2[3:0]};
+    wire [4:0] b0_1 = {1'b0, s2[3:0]}   + {1'b0, c2[3:0]}   + 5'd1;
+    wire [4:0] b1_0 = {1'b0, s2[7:4]}   + {1'b0, c2[7:4]};
+    wire [4:0] b1_1 = {1'b0, s2[7:4]}   + {1'b0, c2[7:4]}   + 5'd1;
+    wire [4:0] b2_0 = {1'b0, s2[11:8]}  + {1'b0, c2[11:8]};
+    wire [4:0] b2_1 = {1'b0, s2[11:8]}  + {1'b0, c2[11:8]}  + 5'd1;
+    wire [4:0] b3_0 = {1'b0, s2[15:12]} + {1'b0, c2[15:12]};
+    wire [4:0] b3_1 = {1'b0, s2[15:12]} + {1'b0, c2[15:12]} + 5'd1;
+
+    // 2-level parallel carry chain for cin=0 (determines EAC wrap) and cin=1
+    wire c4_0  = b0_0[4];
+    wire c8_0  = c4_0  ? b1_1[4] : b1_0[4];
+    wire c12_0 = c8_0  ? b2_1[4] : b2_0[4];
+    wire eac   = c12_0 ? b3_1[4] : b3_0[4];
+
+    wire c4_1  = b0_1[4];
+    wire c8_1  = c4_1  ? b1_1[4] : b1_0[4];
+    wire c12_1 = c8_1  ? b2_1[4] : b2_0[4];
+
+    // Select final nibbles with EAC folded in O(1)!
+    wire [3:0] n0 = eac ? b0_1[3:0] : b0_0[3:0];
+    wire [3:0] n1 = (eac ? c4_1  : c4_0)  ? b1_1[3:0] : b1_0[3:0];
+    wire [3:0] n2 = (eac ? c8_1  : c8_0)  ? b2_1[3:0] : b2_0[3:0];
+    wire [3:0] n3 = (eac ? c12_1 : c12_0) ? b3_1[3:0] : b3_0[3:0];
+
+    wire [15:0] tot   = {n3, n2, n1, n0};
+    wire [15:0] csum  = ~tot;
+    wire        valid = &tot;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             csum_q      <= 16'd0;
             hdr_valid_q <= 1'b0;
         end else if (en) begin
-            csum_q      <= ~tot;
-            hdr_valid_q <= (tot == 16'hFFFF);
+            csum_q      <= csum;
+            hdr_valid_q <= valid;
         end
     end
 endmodule
@@ -602,7 +624,8 @@ endmodule
 
     files.insert(
         "token_bucket_policer.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier Hardware QoS / DDoS Token-Bucket Rate Limiter
+        r#"// Pure-RTL Zero-Multiplier Hardware QoS / DDoS Token-Bucket Rate Limiter v2
+// Parallel speculative (tokens+refill-pkt_len) || (burst_cap-pkt_len) + 3:2 CSA!
 module token_bucket_policer (
     input  logic       clk,
     input  logic       rst_n,
@@ -614,17 +637,29 @@ module token_bucket_policer (
     output logic       admit_q,
     output logic [7:0] tokens_q
 );
-    logic [8:0] sum9;
-    logic [7:0] avail, tok_next;
-    logic       can_admit, admit_c;
+    wire [8:0] sum9    = {1'b0, tokens_q} + {1'b0, refill};
+    wire       use_cap = (sum9 >= {1'b0, burst_cap});
 
-    always_comb begin
-        sum9      = {1'b0, tokens_q} + {1'b0, refill};
-        avail     = (sum9 >= {1'b0, burst_cap}) ? burst_cap : sum9[7:0];
-        can_admit = (avail >= pkt_len);
-        tok_next  = tb_init_en ? burst_cap : (can_admit ? (avail - pkt_len) : avail);
-        admit_c   = tb_init_en | can_admit;
-    end
+    // Speculative branch A: burst_cap - pkt_len (runs in parallel with sum9!)
+    wire [8:0] cap_sub = {1'b0, burst_cap} + {1'b0, ~pkt_len} + 9'd1;
+    wire       cap_ge  = cap_sub[8];
+
+    // Speculative branch B: (tokens_q + refill) - pkt_len via 3:2 CSA
+    wire [9:0] t10     = {2'b00, tokens_q};
+    wire [9:0] r10     = {2'b00, refill};
+    wire [9:0] p_inv10 = {2'b11, ~pkt_len};
+    wire [9:0] s1      = t10 ^ r10 ^ p_inv10;
+    wire [9:0] c1      = {((t10[8:0] & r10[8:0]) | (t10[8:0] & p_inv10[8:0]) | (r10[8:0] & p_inv10[8:0])), 1'b1};
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [9:0] sum_sub = s1 + c1;
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire       sum_ge  = ~sum_sub[9];
+
+    wire       can_admit = use_cap ? cap_ge : sum_ge;
+    wire [7:0] avail     = use_cap ? burst_cap : sum9[7:0];
+    wire [7:0] after_sub = use_cap ? cap_sub[7:0] : sum_sub[7:0];
+    wire [7:0] tok_next  = tb_init_en ? burst_cap : (can_admit ? after_sub : avail);
+    wire       admit_c   = tb_init_en | can_admit;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

@@ -1,4 +1,4 @@
-// Pure-RTL Zero-Multiplier 4-Rule Hardware TCAM Longest-Prefix-Match Router (0 DSP48E2)
+// Pure-RTL Zero-Multiplier 4-Rule Hardware TCAM Longest-Prefix-Match Router v2 (O(1) priority encoder, 0 DSP48E2)
 module tcam_lpm_route4 (
     input  logic        clk,
     input  logic        rst_n,
@@ -18,22 +18,20 @@ module tcam_lpm_route4 (
     logic [15:0] masks    [0:3];
     logic [1:0]  nhops    [0:3];
     logic [3:0]  valid_b;
-    logic [3:0]  m;
-    logic        hit_c;
-    logic [1:0]  nh_c, rule_c;
 
-    always_comb begin
-        m[0] = valid_b[0] && (((dst_ip ^ prefixes[0]) & masks[0]) == 16'd0);
-        m[1] = valid_b[1] && (((dst_ip ^ prefixes[1]) & masks[1]) == 16'd0);
-        m[2] = valid_b[2] && (((dst_ip ^ prefixes[2]) & masks[2]) == 16'd0);
-        m[3] = valid_b[3] && (((dst_ip ^ prefixes[3]) & masks[3]) == 16'd0);
-        hit_c = |m;
-        if (m[0])      begin nh_c = nhops[0]; rule_c = 2'd0; end
-        else if (m[1]) begin nh_c = nhops[1]; rule_c = 2'd1; end
-        else if (m[2]) begin nh_c = nhops[2]; rule_c = 2'd2; end
-        else if (m[3]) begin nh_c = nhops[3]; rule_c = 2'd3; end
-        else           begin nh_c = 2'd0;     rule_c = 2'd0; end
-    end
+    wire [3:0] m = {
+        valid_b[3] & ~(|((dst_ip ^ prefixes[3]) & masks[3])),
+        valid_b[2] & ~(|((dst_ip ^ prefixes[2]) & masks[2])),
+        valid_b[1] & ~(|((dst_ip ^ prefixes[1]) & masks[1])),
+        valid_b[0] & ~(|((dst_ip ^ prefixes[0]) & masks[0]))
+    };
+    wire       hit_c  = |m;
+    wire       s0     = m[0];
+    wire       s1     = ~m[0] & m[1];
+    wire       s2     = ~m[0] & ~m[1] & m[2];
+    wire       s3     = ~m[0] & ~m[1] & ~m[2] & m[3];
+    wire [1:0] rule_c = {(s2 | s3), (s1 | s3)};
+    wire [1:0] nh_c   = ({2{s0}} & nhops[0]) | ({2{s1}} & nhops[1]) | ({2{s2}} & nhops[2]) | ({2{s3}} & nhops[3]);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
