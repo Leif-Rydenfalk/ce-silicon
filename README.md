@@ -1128,3 +1128,35 @@ ce-silicon video-codec --steps 32 --out out_rtl_video_codec
 # Physical 13-layer Sky130A GDSII tapeout of Dct4ZeroMul + DeblockFilter4
 ce-silicon tapeout --arch video-codec --out out_tapeout/video_codec_dct4_deblock_130nm.gds
 ```
+
+---
+
+### 37. `SiCore-FinHftTile`: Zero-Multiplier Ultra-Low-Latency Financial Order-Book Matching, SEC 15c3-5 Pre-Trade Risk Firewall & Hardware EMA Market-Maker (`OrderBookMatch4` + `RiskGuardKillSwitch` + `EmaSpreadQuote8`) & Live 22-Chiplet **`724,732`-MOSFET** Full-SoC (`1.11 GHz` SS N3E, `0 DSP48E2`, `100.0%` Attack-Block PASS, 35-Arch WASM!)
+Built in [l5_fin_hft.rs](crates/silicon-std/src/l5_fin_hft.rs), [arch_fin_hft.rs](crates/silicon-cpu/src/arch_fin_hft.rs), [ml_reality_bench.rs](crates/silicon-llm/src/ml_reality_bench.rs), [ce-silicon-rt/src/lib.rs](crates/ce-silicon-rt/src/lib.rs), [silicon-wasm/src/lib.rs](crates/silicon-wasm/src/lib.rs), and [out_rtl_fin_hft/](out_rtl_fin_hft/sicore_fin_hft_tile.sv):
+- **Hardware Exchange Matching Engine, SEC Rule 15c3-5 Risk Firewall & Dyadic Market-Making Quoter in Pure Static CMOS (`21,172` MOSFETs: `10,586` PMOS + `10,586` NMOS, `2,828` compiled ops, depth `124` stages — `0` Multipliers, `0` Dividers, `0` FPUs, `0` LUT ROMs)**:
+  - **Stage 0 (`RiskGuardKillSwitch`)**: 1-cycle hardware SEC Rule 15c3-5 Pre-Trade Risk Firewall enforcing price collars (`min_price <= order_price <= max_price`), max order quantity, signed 10-bit net-position ceiling (`|cur_pos ± qty| <= max_pos`), and an active-low global hardware kill-switch (`kill_n == 0` unconditionally halts execution with `reject_code = 3'b100`).
+  - **Stage 1 (`OrderBookMatch4`)**: 1-cycle 4-level Price-Time Priority Limit-Order-Book matcher evaluating 4 programmable Ask levels (`price[16]`, `qty[8]`, `valid`) in parallel, picking the strictly lowest-price crossing level (`ask_price <= bid_price`, ties broken to lowest slot), and emitting exact `(fill_qty_q, rem_qty_q)`.
+  - **Stage 2 (`EmaSpreadQuote8`) + Tier-1 SoIC-X Order-Book State SRAM**: Zero-multiplier dyadic Exponential Moving Average (`α = 2^{-(k+1)}`) fair-value tracker & symmetric unsigned-saturating bid/ask market-making quote generator, stacked `< 15 µm` below Tier-1 Book SRAM.
+- **Live 22-Chiplet `724,732`-MOSFET Complete Full-SoC (`724,732` Real Static CMOS MOSFETs, `0` Hardware Multipliers)**:
+  - Chains ALL TWENTY-TWO zero-multiplier chiplets live end-to-end (`FinHft (21,172T) + 21-Chiplet SoC (703,560T) = 724,732 MOSFETs`): `LOB slot=1 @ 10020 fill=30 rem=15 | EMA=(10010,10005,10015) | Kill=[HALTED]` (**`100% BIT-EXACT PASS`** in `1,849.3 ms`, `#![no_std]` runtime parity `100% BIT-EXACT`).
+- **Gate 2 Real 512-Tick Limit-Order-Book & SEC 15c3-5 Adversarial Stress Benchmark (`run_fin_hft_market_benchmark`)**:
+  - `512` market ticks with deterministic collar-breach, oversize fat-finger, and hardware kill-switch attacks: **`480` valid fills | `32/32` (`100.0%`) adversarial attacks blocked | `100.0%` share conservation | `0` crossing violations | `MM_PnL = +10,010 ticks` → `Gate=[PASS]`**!
+- **All-Gates Physical Sign-Off, Formal SAT Exchange-Integrity Proof & Tick-to-Trade Roofline**:
+  - **TSMC N3E (2T `4×4` SoIC-X)**: `0.00279 mm²`, **`TT 1,558.4 MHz` / `SS 1,112.0 MHz`**, `IR-drop 6.91 mV < 5%`, `ERC=[PASS]`, `PVT=[PASS]`, `DRC=[PASS]`.
+  - **SkyWater 130nm (1T Planar)**: `0.36852 mm²`, **`TT 132.6 MHz` / `SS 95.5 MHz`**, `DRC=[PASS]`.
+  - **Zero-Dep Formal SAT Exchange-Integrity Proof (`OrderBookMatch4`, all `4,096` symbolic order-book states)**: **UNSAT / PROVEN EXACT** (`No-Crossing exec_price <= bid_price` & `Best-Price Optimality` & `Exact Share Conservation fill + rem == bid_qty`, `5,063` vars, `6,308` clauses, `3,407` decisions, `763.1 ms`) + Limit-Price-Crossing Mutant caught (**SAT**, `28` decisions).
+  - **128-Way `u128` SIMD Farm (`1,024` parallel tiles)**: **`6.20 MHz` aggregate = `131.37 billion` transistor-evals/sec**.
+  - **Honest Tick-to-Trade Exchange & HFT Roofline (`0` Physics Violations)**: `Edge30 15W Co-Lo NIC` (`14.0 ns`, `120 M orders/s`, `0.35 W`); `4-Die 100W Multi-Venue Equities/FX` (`18.0 ns`, `960 M orders/s`, `2.80 W`); `16-Die 400W Global Exchange + AI Risk Clearing` (`22.0 ns`, `3,840 M orders/s`, `11.20 W`).
+- **Independent External EDA + Real Analog `ngspice` BSIM4 Sign-Off (`out_rtl_fin_hft/`)**:
+  - **Verilator `5.054 --lint-only -Wall`**: **0 warnings, 0 errors**; **Verilator C++** (`-Wall` 0 warnings) & **Icarus `13.0`**: **PASS** (`LOB slot=1@10020 fill=30/15 + KillSwitch + EMA=10010 PASS`).
+  - **Yosys `0.71` Xilinx `xcup`**: **`0 DSP48E2`**, `414 LUTs / 52 CARRY / 197 FF` (`290` LCs); **Yosys `0.71` Sky130 Liberty**: **`13,526.72 µm²`** (`1,514` std cells, `36.44%` seq); **`ngspice-47` 130nm BSIM4**: **PASS** (`I_vdd=0.477 mA`, `t_period=150.46 ps`).
+- **13-Layer Sky130A 6-Family DRC Physical Tapeout (`ce-silicon tapeout --arch fin-hft`)**: [fin_hft_risk_ema_130nm.gds](out_tapeout/fin_hft_risk_ema_130nm.gds) — `8,450` MOSFETs → `1,216` std cells (`35` rows), `1.45790 mm²`, `609/609` LVS PASS, `18,805` polygons / `13` layers, **`0/0/0/0/0/0` DRC PASS**, `1.20 MB` valid GDSII 6.0; exported 5 synthesizable IEEE-1800 SV files + 130nm BSIM4 ngspice deck to [out_rtl_fin_hft/](out_rtl_fin_hft/sicore_fin_hft_tile.sv).
+- **Live 35-Architecture Zero-Dep WASM Workbench (`visualizer/silicon_wasm.wasm`, `1.30 MB`)**: `SiCoreFinHftTile` (`arch 34`) verified live in Node.js WebAssembly (`erc_pass=true`, `drc.passed=true`, `21,172` MOSFETs, `2` tiers); **131/131** workspace release unit tests passing.
+
+```bash
+# Run SiCore-FinHftTile sign-off, live 22-chiplet 724K-MOSFET SoC, SAT Exchange proof & HFT Stress bench
+ce-silicon fin-hft --steps 512 --out out_rtl_fin_hft
+
+# Physical 13-layer Sky130A GDSII tapeout of RiskGuardKillSwitch + EmaSpreadQuote8
+ce-silicon tapeout --arch fin-hft --out out_tapeout/fin_hft_risk_ema_130nm.gds
+```

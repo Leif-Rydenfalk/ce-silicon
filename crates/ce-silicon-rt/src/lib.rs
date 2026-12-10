@@ -1441,6 +1441,76 @@ pub const fn deblock_filter4_hw(p1: u8, p0: u8, q0: u8, q1: u8, beta: u8) -> (u8
     (po, qo, true)
 }
 
+/// Hardware `OrderBookMatch4` (`SiCore-FinHftTile`, 4-level price-time priority LOB matcher!).
+#[inline(always)]
+pub const fn order_book_match4_hw(
+    ask_price: [u16; 4],
+    ask_qty: [u8; 4],
+    ask_valid: u8,
+    bid_price: u16,
+    bid_qty: u8,
+) -> (bool, u8, u16, u8, u8) {
+    let e0 = ((ask_valid & 1) != 0) && ask_price[0] <= bid_price;
+    let e1 = (((ask_valid >> 1) & 1) != 0) && ask_price[1] <= bid_price;
+    let e2 = (((ask_valid >> 2) & 1) != 0) && ask_price[2] <= bid_price;
+    let e3 = (((ask_valid >> 3) & 1) != 0) && ask_price[3] <= bid_price;
+    let (v01, s01, p01, q01) = if e0 && (!e1 || ask_price[0] <= ask_price[1]) {
+        (true, 0u8, ask_price[0], ask_qty[0])
+    } else if e1 { (true, 1u8, ask_price[1], ask_qty[1]) } else { (false, 0, 0, 0) };
+    let (v23, s23, p23, q23) = if e2 && (!e3 || ask_price[2] <= ask_price[3]) {
+        (true, 2u8, ask_price[2], ask_qty[2])
+    } else if e3 { (true, 3u8, ask_price[3], ask_qty[3]) } else { (false, 2, 0, 0) };
+    let (mv, sl, ep, aq) = if v01 && (!v23 || p01 <= p23) {
+        (true, s01, p01, q01)
+    } else if v23 { (true, s23, p23, q23) } else { (false, 0, 0, 0) };
+    if !mv { return (false, 0, 0, 0, bid_qty); }
+    let fill = if bid_qty <= aq { bid_qty } else { aq };
+    (true, sl, ep, fill, bid_qty - fill)
+}
+
+/// Hardware `RiskGuardKillSwitch` (`SiCore-FinHftTile`, SEC 15c3-5 pre-trade risk firewall!).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub const fn risk_guard_hw(
+    order_price: u16,
+    min_price: u16,
+    max_price: u16,
+    order_qty: u8,
+    max_order_qty: u8,
+    cur_pos: i16,
+    is_sell: bool,
+    max_pos: u16,
+    kill_n: bool,
+) -> (bool, u8, i16) {
+    let cp = ((cur_pos << 6) >> 6) as i32;
+    let cv = order_price < min_price || order_price > max_price;
+    let cand = cp + if is_sell { -(order_qty as i32) } else { order_qty as i32 };
+    let ac = if cand < 0 { (-cand) as u32 } else { cand as u32 };
+    let sv = order_qty > max_order_qty || ac > ((max_pos & 0x1FF) as u32);
+    let kv = !kill_n;
+    let allow = !cv && !sv && !kv;
+    let code = (cv as u8) | ((sv as u8) << 1) | ((kv as u8) << 2);
+    (allow, code, if allow { cand as i16 } else { cp as i16 })
+}
+
+/// Hardware `EmaSpreadQuote8` (`SiCore-FinHftTile`, zero-multiplier EMA fair-value & quote!).
+#[inline(always)]
+pub const fn ema_spread_step_hw(
+    ema_prev: u16,
+    mid_price: u16,
+    alpha_k: u8,
+    half_spread: u8,
+    init_en: bool,
+) -> (u16, u16, u16) {
+    let ema = if init_en {
+        mid_price
+    } else {
+        let s = (ema_prev as i32) + (((mid_price as i32) - (ema_prev as i32)) >> ((alpha_k & 3) + 1));
+        if s < 0 { 0 } else if s > 65535 { 65535 } else { s as u16 }
+    };
+    (ema, ema.saturating_sub(half_spread as u16), ema.saturating_add(half_spread as u16))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1638,5 +1708,14 @@ mod tests {
         assert_eq!((mv, sad, res), (1, 10, [4, 2, 2, -2]));
         assert_eq!(dct4_zeromul_hw(res, 0), ([1, 3, -1, 1], 0b1111));
         assert_eq!(deblock_filter4_hw(90, 96, 116, 122, 32), (102, 110, true));
+
+        // Verify SiCore-FinHftTile runtime parity (OrderBookMatch4 + RiskGuard + EmaSpreadQuote)
+        assert_eq!(
+            order_book_match4_hw([10050, 10020, 10020, 10100], [50, 30, 80, 40], 0xF, 10030, 45),
+            (true, 1, 10020, 30, 15)
+        );
+        assert_eq!(risk_guard_hw(10030, 9900, 10200, 45, 100, 10, false, 200, true), (true, 0, 55));
+        assert_eq!(risk_guard_hw(10030, 9900, 10200, 45, 100, 10, false, 200, false), (false, 0b100, 10));
+        assert_eq!(ema_spread_step_hw(10000, 10040, 1, 5, false), (10010, 10005, 10015));
     }
 }
