@@ -1,4 +1,4 @@
-// Pure-RTL Zero-Multiplier 4-Slot Parallel LZ77 Sliding-Window Matcher (0 DSP48E2)
+// Pure-RTL Zero-Multiplier 4-Slot Parallel LZ77 Sliding-Window Matcher v2 (O(1) priority encoder, 0 DSP48E2)
 module lz_match_engine4 (
     input  logic        clk,
     input  logic        rst_n,
@@ -12,24 +12,18 @@ module lz_match_engine4 (
     output logic [1:0]  match_dist_q,
     output logic [15:0] literal_sym_q
 );
-    logic [15:0] syms  [0:3];
+    logic [15:0] syms [0:3];
     logic [3:0]  valid_b;
-    logic [3:0]  m;
-    logic        hit_c;
-    logic [1:0]  dist_c;
 
-    always_comb begin
-        m[0] = valid_b[0] && (syms[0] == sym_in);
-        m[1] = valid_b[1] && (syms[1] == sym_in);
-        m[2] = valid_b[2] && (syms[2] == sym_in);
-        m[3] = valid_b[3] && (syms[3] == sym_in);
-        hit_c = |m;
-        if (m[0])      dist_c = 2'd0;
-        else if (m[1]) dist_c = 2'd1;
-        else if (m[2]) dist_c = 2'd2;
-        else if (m[3]) dist_c = 2'd3;
-        else           dist_c = 2'd0;
-    end
+    wire [3:0] m = {
+        valid_b[3] & (syms[3] == sym_in),
+        valid_b[2] & (syms[2] == sym_in),
+        valid_b[1] & (syms[1] == sym_in),
+        valid_b[0] & (syms[0] == sym_in)
+    };
+    wire       hit_c  = |m;
+    wire [1:0] dist_c = {~m[0] & ~m[1] & (m[2] | m[3]),
+                         ~m[0] & (m[1] | (~m[2] & m[3]))};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin

@@ -1,4 +1,4 @@
-// Pure-RTL Unrolled 8-Bit Parallel GF(2) CRC-16-CCITT (0x1021) Checksum Engine (0 LUT ROMs)
+// Pure-RTL Closed-Form 8-Bit Parallel GF(2) CRC-16-CCITT (0x1021) Checksum Engine v2 (3-level XOR, 0 LUT ROMs)
 module crc16_stream_engine (
     input  logic        clk,
     input  logic        rst_n,
@@ -9,18 +9,11 @@ module crc16_stream_engine (
     output logic [15:0] crc_q,
     output logic        crc_match_q
 );
-    logic [15:0] crc_next;
-    logic [15:0] s;
-    integer i;
-
-    always_comb begin
-        s = (crc_clear ? 16'hFFFF : crc_q) ^ {data_byte, 8'h00};
-        for (i = 0; i < 8; i = i + 1) begin
-            if (s[15]) s = {s[14:0], 1'b0} ^ 16'h1021;
-            else       s = {s[14:0], 1'b0};
-        end
-        crc_next = s;
-    end
+    wire [7:0]  hi_in    = crc_clear ? 8'hFF : crc_q[15:8];
+    wire [7:0]  lo_in    = crc_clear ? 8'hFF : crc_q[7:0];
+    wire [7:0]  d        = hi_in ^ data_byte;
+    wire [7:0]  t        = d ^ {4'd0, d[7:4]};
+    wire [15:0] crc_next = {lo_in, 8'h00} ^ {t[3:0], 12'd0} ^ {3'd0, t, 5'd0} ^ {8'd0, t};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
