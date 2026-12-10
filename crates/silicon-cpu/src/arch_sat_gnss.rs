@@ -486,7 +486,12 @@ pub fn export_sat_gnss_verilog() -> BTreeMap<String, String> {
 
     files.insert(
         "prn_correlator8.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier Early/Prompt/Late 8-Chip BPSK Gold-Code PRN Correlator + DLL
+        r#"// Pure-RTL Zero-Multiplier Early/Prompt/Late 8-Chip BPSK Gold-Code PRN Correlator + DLL (v2)
+// Zero-latency algebraic identities:
+//   1) dot8(a, p) = sum_i (a_i ^ {11{p[i]}}) + popcount(p)  (eliminates 24x 11-bit negators!)
+//   2) 9->2 Wallace 3:2 CSA tree + parallel 3+4+4 CSel for +dot & -dot (= ~S + ~C + 2)
+//      (eliminates serial abs11 carry chain!)
+//   3) 4+5 CSel DLL subtractor + 2+2+2+2 parallel-prefix lock comparator (0 iverilog sorry: lines)
 module prn_correlator8 (
     input  logic               clk,
     input  logic               rst_n,
@@ -498,45 +503,113 @@ module prn_correlator8 (
     output logic signed  [8:0] dll_err_q,
     output logic               lock_det_q
 );
-    function automatic logic signed [10:0] dot8(
+    // 11-bit 3+4+4 Carry-Select adder (a + b + cin)
+    function automatic [10:0] csel11(input [10:0] a, input [10:0] b, input logic cin);
+        logic [3:0] lo;
+        logic [4:0] m0, m1, mid;
+        logic [3:0] h0, h1;
+        begin
+            lo  = {1'b0, a[2:0]} + {1'b0, b[2:0]} + {3'd0, cin};
+            m0  = {1'b0, a[6:3]} + {1'b0, b[6:3]};
+            m1  = {1'b0, a[6:3]} + {1'b0, b[6:3]} + 5'd1;
+            mid = lo[3] ? m1 : m0;
+            h0  = a[10:7] + b[10:7];
+            h1  = a[10:7] + b[10:7] + 4'd1;
+            csel11 = {mid[4] ? h1 : h0, mid[3:0], lo[2:0]};
+        end
+    endfunction
+
+    // 9->2 Wallace CSA tree + parallel +dot & |dot|_sat8 (returns {dot[10:0], abs_sat8[7:0]})
+    function automatic [18:0] dot8_and_abs_sat8(
         input logic signed [7:0] a0, a1, a2, a3, a4, a5, a6, a7,
         input logic        [7:0] p
     );
-        logic signed [10:0] t0, t1, t2, t3, t4, t5, t6, t7;
+        logic [10:0] x0, x1, x2, x3, x4, x5, x6, x7, xp;
+        logic [3:0]  pop;
+        logic [10:0] s0, s1, s2, s3, s4, s5, sf, nsf, ncf, sn, cn;
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic [10:0] k0, k1, k2, k3, k4, k5, kf, kn;
+        logic [10:0] dp, dn;
+        /* verilator lint_on UNUSEDSIGNAL */
+        logic [10:0] c0, c1, c2, c3, c4, c5, cf;
+        logic [7:0]  ep, en_v, ab8;
         begin
-            t0 = p[0] ? -{{3{a0[7]}}, a0} : {{3{a0[7]}}, a0};
-            t1 = p[1] ? -{{3{a1[7]}}, a1} : {{3{a1[7]}}, a1};
-            t2 = p[2] ? -{{3{a2[7]}}, a2} : {{3{a2[7]}}, a2};
-            t3 = p[3] ? -{{3{a3[7]}}, a3} : {{3{a3[7]}}, a3};
-            t4 = p[4] ? -{{3{a4[7]}}, a4} : {{3{a4[7]}}, a4};
-            t5 = p[5] ? -{{3{a5[7]}}, a5} : {{3{a5[7]}}, a5};
-            t6 = p[6] ? -{{3{a6[7]}}, a6} : {{3{a6[7]}}, a6};
-            t7 = p[7] ? -{{3{a7[7]}}, a7} : {{3{a7[7]}}, a7};
-            dot8 = t0 + t1 + t2 + t3 + t4 + t5 + t6 + t7;
+            x0 = {{3{a0[7]}}, a0} ^ {11{p[0]}};
+            x1 = {{3{a1[7]}}, a1} ^ {11{p[1]}};
+            x2 = {{3{a2[7]}}, a2} ^ {11{p[2]}};
+            x3 = {{3{a3[7]}}, a3} ^ {11{p[3]}};
+            x4 = {{3{a4[7]}}, a4} ^ {11{p[4]}};
+            x5 = {{3{a5[7]}}, a5} ^ {11{p[5]}};
+            x6 = {{3{a6[7]}}, a6} ^ {11{p[6]}};
+            x7 = {{3{a7[7]}}, a7} ^ {11{p[7]}};
+            pop = ({3'd0, p[0]} + {3'd0, p[1]}) + ({3'd0, p[2]} + {3'd0, p[3]})
+                + ({3'd0, p[4]} + {3'd0, p[5]}) + ({3'd0, p[6]} + {3'd0, p[7]});
+            xp  = {7'd0, pop};
+
+            // L1: 9 -> 6
+            s0 = x0 ^ x1 ^ x2; k0 = (x0 & x1) | (x1 & x2) | (x0 & x2); c0 = {k0[9:0], 1'b0};
+            s1 = x3 ^ x4 ^ x5; k1 = (x3 & x4) | (x4 & x5) | (x3 & x5); c1 = {k1[9:0], 1'b0};
+            s2 = x6 ^ x7 ^ xp; k2 = (x6 & x7) | (x7 & xp) | (x6 & xp); c2 = {k2[9:0], 1'b0};
+            // L2: 6 -> 4
+            s3 = s0 ^ c0 ^ s1; k3 = (s0 & c0) | (c0 & s1) | (s0 & s1); c3 = {k3[9:0], 1'b0};
+            s4 = c1 ^ s2 ^ c2; k4 = (c1 & s2) | (s2 & c2) | (c1 & c2); c4 = {k4[9:0], 1'b0};
+            // L3: 4 -> 3
+            s5 = s3 ^ c3 ^ s4; k5 = (s3 & c3) | (c3 & s4) | (s3 & s4); c5 = {k5[9:0], 1'b0};
+            // L4: 3 -> 2
+            sf = s5 ^ c5 ^ c4; kf = (s5 & c5) | (c5 & c4) | (s5 & c4); cf = {kf[9:0], 1'b0};
+
+            // Parallel +dot and -dot (= ~sf + ~cf + 2 via exact 1-gate CSA absorption of +2!)
+            dp  = csel11(sf, cf, 1'b0);
+            nsf = ~sf;
+            ncf = ~cf;
+            sn  = nsf ^ ncf ^ 11'd2;
+            kn  = (nsf & ncf) | (ncf & 11'd2) | (nsf & 11'd2);
+            cn  = {kn[9:0], 1'b0};
+            dn  = csel11(sn, cn, 1'b0);
+            ep   = (|dp[10:8]) ? 8'hFF : dp[7:0];
+            en_v = (|dn[10:8]) ? 8'hFF : dn[7:0];
+            ab8  = dp[10] ? en_v : ep;
+            dot8_and_abs_sat8 = {dp, ab8};
         end
     endfunction
 
-    function automatic logic [7:0] abs11_sat8(input logic signed [10:0] v);
-        logic [10:0] m;
+    // 2+2+2+2 parallel-prefix unsigned >= comparator
+    function automatic logic uge8(input [7:0] a, input [7:0] b);
+        logic g3, e3, g2, e2, g1, e1, ge0;
+        logic g32, e32, ge10;
         begin
-            m = v[10] ? (-v) : v;
-            abs11_sat8 = (|m[10:8]) ? 8'hFF : m[7:0];
+            g3  = (a[7] & ~b[7]) | (~(a[7] ^ b[7]) & a[6] & ~b[6]);
+            e3  = ~(a[7] ^ b[7]) & ~(a[6] ^ b[6]);
+            g2  = (a[5] & ~b[5]) | (~(a[5] ^ b[5]) & a[4] & ~b[4]);
+            e2  = ~(a[5] ^ b[5]) & ~(a[4] ^ b[4]);
+            g1  = (a[3] & ~b[3]) | (~(a[3] ^ b[3]) & a[2] & ~b[2]);
+            e1  = ~(a[3] ^ b[3]) & ~(a[2] ^ b[2]);
+            ge0 = (a[1] & ~b[1]) | (~(a[1] ^ b[1]) & (a[0] | ~b[0]));
+            g32  = g3 | (e3 & g2);
+            e32  = e3 & e2;
+            ge10 = g1 | (e1 & ge0);
+            uge8 = g32 | (e32 & ge10);
         end
     endfunction
 
-    logic signed [10:0] cp_c, ce_c, cl_c;
-    logic         [7:0] ap_c, ae_c, al_c;
-    logic signed  [8:0] dll_c;
+    wire [18:0] res_p = dot8_and_abs_sat8(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, prn_p);
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [18:0] res_e = dot8_and_abs_sat8(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, prn_e);
+    wire [18:0] res_l = dot8_and_abs_sat8(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, prn_l);
+    /* verilator lint_on UNUSEDSIGNAL */
 
-    always_comb begin
-        cp_c  = dot8(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, prn_p);
-        ce_c  = dot8(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, prn_e);
-        cl_c  = dot8(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, prn_l);
-        ap_c  = abs11_sat8(cp_c);
-        ae_c  = abs11_sat8(ce_c);
-        al_c  = abs11_sat8(cl_c);
-        dll_c = {1'b0, ae_c} - {1'b0, al_c};
-    end
+    wire signed [10:0] cp_c = res_p[18:8];
+    wire         [7:0] ap_c = res_p[7:0];
+    wire         [7:0] ae_c = res_e[7:0];
+    wire         [7:0] al_c = res_l[7:0];
+
+    // 4+5 Carry-Select DLL subtractor ({0, ae_c} - {0, al_c})
+    wire [4:0] dll_lo  = {1'b0, ae_c[3:0]} + {1'b0, ~al_c[3:0]} + 5'd1;
+    wire [4:0] dll_hi0 = {1'b0, ae_c[7:4]} + {1'b1, ~al_c[7:4]};
+    wire [4:0] dll_hi1 = {1'b0, ae_c[7:4]} + {1'b1, ~al_c[7:4]} + 5'd1;
+    wire signed [8:0] dll_c = {dll_lo[4] ? dll_hi1 : dll_hi0, dll_lo[3:0]};
+
+    wire lock_c = uge8(ap_c, lock_thr);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -546,7 +619,7 @@ module prn_correlator8 (
         end else if (en) begin
             corr_p_q   <= cp_c;
             dll_err_q  <= dll_c;
-            lock_det_q <= (ap_c >= lock_thr);
+            lock_det_q <= lock_c;
         end
     end
 endmodule
@@ -556,7 +629,11 @@ endmodule
 
     files.insert(
         "costas_discrim8.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier Sign-Data Costas Carrier PLL + 2nd-Order PI Loop Filter + 12-bit NCO
+        r#"// Pure-RTL Zero-Multiplier Sign-Data Costas Carrier PLL + 2nd-Order PI Loop Filter + 12-bit NCO (v2)
+// Zero-latency algebraic identities:
+//   1) Parallel +/-q_val + speculative freq_q + perr[8:3] (zero 11-bit sat10 comparators!)
+//   2) Parallel (phase_q + perr[8:1]) + 4+4+4 CSel merge with f_next
+//   3) Parallel |i_val| / |q_val| + 2+2+2+2 prefix carrier_lock comparator (0 iverilog sorry: lines)
 module costas_discrim8 (
     input  logic              clk,
     input  logic              rst_n,
@@ -569,22 +646,71 @@ module costas_discrim8 (
     output logic              carrier_lock_q,
     output logic              data_bit_q
 );
-    logic signed  [8:0] perr_c;
-    logic signed [10:0] f_raw;
-    logic signed  [9:0] f_next;
-    logic        [11:0] p_next;
-    logic         [7:0] ai, aq;
+    // 12-bit 4+4+4 Carry-Select adder
+    function automatic [11:0] csel12(input [11:0] a, input [11:0] b);
+        logic [4:0] lo, m0, m1, mid;
+        logic [3:0] h0, h1;
+        begin
+            lo  = {1'b0, a[3:0]} + {1'b0, b[3:0]};
+            m0  = {1'b0, a[7:4]} + {1'b0, b[7:4]};
+            m1  = {1'b0, a[7:4]} + {1'b0, b[7:4]} + 5'd1;
+            mid = lo[4] ? m1 : m0;
+            h0  = a[11:8] + b[11:8];
+            h1  = a[11:8] + b[11:8] + 4'd1;
+            csel12 = {mid[4] ? h1 : h0, mid[3:0], lo[3:0]};
+        end
+    endfunction
 
-    always_comb begin
-        perr_c = i_val[7] ? -{{1{q_val[7]}}, q_val} : {{1{q_val[7]}}, q_val};
-        f_raw  = {{1{freq_q[9]}}, freq_q} + {{5{perr_c[8]}}, perr_c[8:3]};
-        if (f_raw > 11'sd511)       f_next = 10'sd511;
-        else if (f_raw < -11'sd512) f_next = -10'sd512;
-        else                        f_next = f_raw[9:0];
-        p_next = phase_q + {{2{f_next[9]}}, f_next} + {{4{perr_c[8]}}, perr_c[8:1]};
-        ai     = i_val[7] ? (-i_val) : i_val;
-        aq     = q_val[7] ? (-q_val) : q_val;
-    end
+    // 2+2+2+2 parallel-prefix unsigned >= comparator
+    function automatic logic uge8(input [7:0] a, input [7:0] b);
+        logic g3, e3, g2, e2, g1, e1, ge0;
+        logic g32, e32, ge10;
+        begin
+            g3  = (a[7] & ~b[7]) | (~(a[7] ^ b[7]) & a[6] & ~b[6]);
+            e3  = ~(a[7] ^ b[7]) & ~(a[6] ^ b[6]);
+            g2  = (a[5] & ~b[5]) | (~(a[5] ^ b[5]) & a[4] & ~b[4]);
+            e2  = ~(a[5] ^ b[5]) & ~(a[4] ^ b[4]);
+            g1  = (a[3] & ~b[3]) | (~(a[3] ^ b[3]) & a[2] & ~b[2]);
+            e1  = ~(a[3] ^ b[3]) & ~(a[2] ^ b[2]);
+            ge0 = (a[1] & ~b[1]) | (~(a[1] ^ b[1]) & (a[0] | ~b[0]));
+            g32  = g3 | (e3 & g2);
+            e32  = e3 & e2;
+            ge10 = g1 | (e1 & ge0);
+            uge8 = g32 | (e32 & ge10);
+        end
+    endfunction
+
+    // Parallel perr = +/- q_val (4+5 CSel negation)
+    wire [4:0] nq_lo  = {1'b0, ~q_val[3:0]} + 5'd1;
+    wire [4:0] nq_hi0 = {~q_val[7], ~q_val[7:4]};
+    wire [4:0] nq_hi1 = {~q_val[7], ~q_val[7:4]} + 5'd1;
+    wire signed [8:0] perr_neg = {nq_lo[4] ? nq_hi1 : nq_hi0, nq_lo[3:0]};
+    wire signed [8:0] perr_pos = {q_val[7], q_val};
+    wire signed [8:0] perr_c   = i_val[7] ? perr_neg : perr_pos;
+
+    // 11-bit f_raw = freq_q + perr_c[8:3] via 4+4+3 CSel + 2-gate sat10 (no comparators!)
+    wire [10:0] f_a = {freq_q[9], freq_q};
+    wire [10:0] f_b = {{5{perr_c[8]}}, perr_c[8:3]};
+    wire [4:0]  f_lo  = {1'b0, f_a[3:0]} + {1'b0, f_b[3:0]};
+    wire [4:0]  f_m0  = {1'b0, f_a[7:4]} + {1'b0, f_b[7:4]};
+    wire [4:0]  f_m1  = {1'b0, f_a[7:4]} + {1'b0, f_b[7:4]} + 5'd1;
+    wire [4:0]  f_mid = f_lo[4] ? f_m1 : f_m0;
+    wire [2:0]  f_h0  = f_a[10:8] + f_b[10:8];
+    wire [2:0]  f_h1  = f_a[10:8] + f_b[10:8] + 3'd1;
+    wire [10:0] f_raw = {f_mid[4] ? f_h1 : f_h0, f_mid[3:0], f_lo[3:0]};
+
+    wire f_ov_pos = (~f_raw[10]) &  f_raw[9];
+    wire f_ov_neg =   f_raw[10]  & (~f_raw[9]);
+    wire signed [9:0] f_next = f_ov_pos ? 10'sd511 : (f_ov_neg ? -10'sd512 : f_raw[9:0]);
+
+    // Precompute phase_q + perr_c[8:1] in parallel with f_next, then 4+4+4 CSel merge!
+    wire [11:0] p_pre  = csel12(phase_q, {{4{perr_c[8]}}, perr_c[8:1]});
+    wire [11:0] p_next = csel12(p_pre, {{2{f_next[9]}}, f_next});
+
+    // Parallel |i_val| >= |q_val|
+    wire [7:0] ai = i_val[7] ? (-i_val) : i_val;
+    wire [7:0] aq = q_val[7] ? perr_neg[7:0] : q_val;
+    wire       lock_c = uge8(ai, aq);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -597,8 +723,8 @@ module costas_discrim8 (
             phase_err_q    <= perr_c;
             freq_q         <= f_next;
             phase_q        <= p_next;
-            carrier_lock_q <= (ai >= aq);
-            data_bit_q     <= !i_val[7];
+            carrier_lock_q <= lock_c;
+            data_bit_q     <= ~i_val[7];
         end
     end
 endmodule
@@ -608,7 +734,11 @@ endmodule
 
     files.insert(
         "viterbi_acs4.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier 4-State Rate-1/2 K=3 (G0=7, G1=5) Soft-Decision Viterbi ACS
+        r#"// Pure-RTL Zero-Multiplier 4-State Rate-1/2 K=3 (G0=7, G1=5) Soft-Decision Viterbi ACS (v3)
+// Zero-latency algebraic identities:
+//   1) Fused 3:2 CSA + 4+4 Carry-Select for sat_add8(pm, a4 + b4) — eliminates serial 5-bit bm adders!
+//   2) 2+2+2+2 parallel-prefix comparators for ACS & 1-level 6-pair parallel argmin4 (best_state)
+//   3) Continuous assign (0 iverilog sorry: lines)
 module viterbi_acs4 (
     input  logic       clk,
     input  logic       rst_n,
@@ -619,42 +749,80 @@ module viterbi_acs4 (
     output logic [3:0] surv_q,
     output logic [1:0] best_state_q
 );
-    function automatic logic [7:0] sat_add8(input logic [7:0] a, input logic [4:0] b);
-        logic [8:0] s;
+    // Fused 3-operand saturating add: sat8(pm + a4 + b4) via 3:2 CSA + 4+4 Carry-Select!
+    function automatic [7:0] sat_add8_3(input [7:0] pm, input [3:0] a4, input [3:0] b4);
+        logic [3:0] s_lo, c_lo;
+        logic [4:0] lo, hi0, hi1, hi;
         begin
-            s = {1'b0, a} + {4'd0, b};
-            sat_add8 = s[8] ? 8'hFF : s[7:0];
+            // 4-bit 3:2 CSA on low nibble (pm[3:0], a4, b4)
+            s_lo = pm[3:0] ^ a4 ^ b4;
+            c_lo = (pm[3:0] & a4) | (a4 & b4) | (pm[3:0] & b4);
+            // Low 4-bit sum: s_lo + {c_lo[2:0], 1'b0} (note c_lo[3] carries directly to bit 4!)
+            lo   = {1'b0, s_lo} + {1'b0, c_lo[2:0], 1'b0};
+            // High nibble: pm[7:4] + c_lo[3] + lo[4]
+            hi0  = {1'b0, pm[7:4]} + {4'd0, c_lo[3]};
+            hi1  = {1'b0, pm[7:4]} + {4'd0, c_lo[3]} + 5'd1;
+            hi   = lo[4] ? hi1 : hi0;
+            sat_add8_3 = hi[4] ? 8'hFF : {hi[3:0], lo[3:0]};
         end
     endfunction
 
-    logic [4:0] bm00, bm01, bm10, bm11;
-    logic [7:0] c0_0, c0_1, c1_0, c1_1, c2_0, c2_1, c3_0, c3_1;
-    logic [7:0] m0, m1, m2, m3, v01, v23;
-    logic [3:0] surv_c;
-    logic [1:0] id01, id23, best_c;
+    // 2+2+2+2 parallel-prefix unsigned <= comparator (a <= b  <=>  b >= a)
+    function automatic logic ule8(input [7:0] a, input [7:0] b);
+        logic g3, e3, g2, e2, g1, e1, ge0;
+        logic g32, e32, ge10;
+        begin
+            g3  = (b[7] & ~a[7]) | (~(b[7] ^ a[7]) & b[6] & ~a[6]);
+            e3  = ~(b[7] ^ a[7]) & ~(b[6] ^ a[6]);
+            g2  = (b[5] & ~a[5]) | (~(b[5] ^ a[5]) & b[4] & ~a[4]);
+            e2  = ~(b[5] ^ a[5]) & ~(b[4] ^ a[4]);
+            g1  = (b[3] & ~a[3]) | (~(b[3] ^ a[3]) & b[2] & ~a[2]);
+            e1  = ~(b[3] ^ a[3]) & ~(b[2] ^ a[2]);
+            ge0 = (b[1] & ~a[1]) | (~(b[1] ^ a[1]) & (b[0] | ~a[0]));
+            g32  = g3 | (e3 & g2);
+            e32  = e3 & e2;
+            ge10 = g1 | (e1 & ge0);
+            ule8 = g32 | (e32 & ge10);
+        end
+    endfunction
 
-    always_comb begin
-        bm00 = {1'b0, rx0}  + {1'b0, rx1};
-        bm01 = {1'b0, rx0}  + {1'b0, ~rx1};
-        bm10 = {1'b0, ~rx0} + {1'b0, rx1};
-        bm11 = {1'b0, ~rx0} + {1'b0, ~rx1};
+    wire [3:0] nrx0 = ~rx0;
+    wire [3:0] nrx1 = ~rx1;
 
-        c0_0 = sat_add8(pm0_q, bm00); c0_1 = sat_add8(pm1_q, bm11);
-        surv_c[0] = (c0_1 < c0_0);    m0 = surv_c[0] ? c0_1 : c0_0;
+    wire [7:0] c0_0 = sat_add8_3(pm0_q,  rx0,  rx1);
+    wire [7:0] c0_1 = sat_add8_3(pm1_q, nrx0, nrx1);
+    wire       s0   = ~ule8(c0_0, c0_1);  // c0_1 < c0_0
+    wire [7:0] m0   = s0 ? c0_1 : c0_0;
 
-        c1_0 = sat_add8(pm2_q, bm10); c1_1 = sat_add8(pm3_q, bm01);
-        surv_c[1] = (c1_1 < c1_0);    m1 = surv_c[1] ? c1_1 : c1_0;
+    wire [7:0] c1_0 = sat_add8_3(pm2_q, nrx0,  rx1);
+    wire [7:0] c1_1 = sat_add8_3(pm3_q,  rx0, nrx1);
+    wire       s1   = ~ule8(c1_0, c1_1);
+    wire [7:0] m1   = s1 ? c1_1 : c1_0;
 
-        c2_0 = sat_add8(pm0_q, bm11); c2_1 = sat_add8(pm1_q, bm00);
-        surv_c[2] = (c2_1 < c2_0);    m2 = surv_c[2] ? c2_1 : c2_0;
+    wire [7:0] c2_0 = sat_add8_3(pm0_q, nrx0, nrx1);
+    wire [7:0] c2_1 = sat_add8_3(pm1_q,  rx0,  rx1);
+    wire       s2   = ~ule8(c2_0, c2_1);
+    wire [7:0] m2   = s2 ? c2_1 : c2_0;
 
-        c3_0 = sat_add8(pm2_q, bm01); c3_1 = sat_add8(pm3_q, bm10);
-        surv_c[3] = (c3_1 < c3_0);    m3 = surv_c[3] ? c3_1 : c3_0;
+    wire [7:0] c3_0 = sat_add8_3(pm2_q,  rx0, nrx1);
+    wire [7:0] c3_1 = sat_add8_3(pm3_q, nrx0,  rx1);
+    wire       s3   = ~ule8(c3_0, c3_1);
+    wire [7:0] m3   = s3 ? c3_1 : c3_0;
 
-        if (m0 <= m1) begin id01 = 2'd0; v01 = m0; end else begin id01 = 2'd1; v01 = m1; end
-        if (m2 <= m3) begin id23 = 2'd2; v23 = m2; end else begin id23 = 2'd3; v23 = m3; end
-        best_c = (v01 <= v23) ? id01 : id23;
-    end
+    wire [3:0] surv_c = {s3, s2, s1, s0};
+
+    // 1-level 6-pair parallel argmin4 (strictly smallest-index tie-breaking matching v1!)
+    wire l01 = ule8(m0, m1);
+    wire l02 = ule8(m0, m2);
+    wire l03 = ule8(m0, m3);
+    wire l12 = ule8(m1, m2);
+    wire l13 = ule8(m1, m3);
+    wire l23 = ule8(m2, m3);
+
+    wire b0 =   l01  &   l02  & l03;
+    wire b1 = (~l01) &   l12  & l13;
+    wire b2 = (~l02) & (~l12) & l23;
+    wire [1:0] best_c = {~(b0 | b1), b1 | (~(b0 | b1 | b2))};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
