@@ -1797,6 +1797,71 @@ pub const fn motor_intent4_step_hw(
     (svx, svy, cnt >= (click_thr & 7))
 }
 
+/// Hardware `PrnCorrelator8` (`SiCore-SatGnssTile`, 8-chip BPSK PRN despreader + DLL!).
+#[inline(always)]
+pub const fn prn_correlator8_hw(rx: [i8; 8], prn_p: u8, prn_e: u8, prn_l: u8, lock_thr: u8) -> (i16, i16, bool) {
+    let mut cp = 0i16;
+    let mut ce = 0i16;
+    let mut cl = 0i16;
+    let mut k = 0;
+    while k < 8 {
+        let v = rx[k] as i16;
+        cp += if ((prn_p >> k) & 1) != 0 { -v } else { v };
+        ce += if ((prn_e >> k) & 1) != 0 { -v } else { v };
+        cl += if ((prn_l >> k) & 1) != 0 { -v } else { v };
+        k += 1;
+    }
+    let ap = cp.unsigned_abs();
+    let ae = ce.unsigned_abs();
+    let al = cl.unsigned_abs();
+    let ae8 = if ae > 255 { 255i16 } else { ae as i16 };
+    let al8 = if al > 255 { 255i16 } else { al as i16 };
+    let ap8 = if ap > 255 { 255u8 } else { ap as u8 };
+    (cp, ae8 - al8, ap8 >= lock_thr)
+}
+
+/// Hardware `CostasDiscrim8` (`SiCore-SatGnssTile`, Sign-Data Costas PLL + NCO!).
+#[inline(always)]
+pub const fn costas_step8_hw(iv: i8, qv: i8, freq_prev: i16, phase_prev: u16) -> (i16, i16, u16, bool, bool) {
+    let perr = if iv >= 0 { qv as i16 } else { -(qv as i16) };
+    let fr = freq_prev + (perr >> 3);
+    let fnx = if fr > 511 { 511 } else if fr < -512 { -512 } else { fr };
+    let pnx = ((phase_prev as i32).wrapping_add((fnx + (perr >> 1)) as i32) as u16) & 0x0FFF;
+    (perr, fnx, pnx, iv.unsigned_abs() >= qv.unsigned_abs(), iv >= 0)
+}
+
+/// Hardware `ViterbiAcs4` (`SiCore-SatGnssTile`, 4-state K=3 soft-decision Viterbi ACS!).
+#[inline(always)]
+pub const fn viterbi_acs4_hw(pm: [u8; 4], rx0: u8, rx1: u8) -> ([u8; 4], u8, u8) {
+    let r0 = (rx0 & 0xF) as u16;
+    let r1 = (rx1 & 0xF) as u16;
+    let bm00 = r0 + r1;
+    let bm01 = r0 + (15 - r1);
+    let bm10 = (15 - r0) + r1;
+    let bm11 = (15 - r0) + (15 - r1);
+    let c00 = if pm[0] as u16 + bm00 > 255 { 255 } else { (pm[0] as u16 + bm00) as u8 };
+    let c01 = if pm[1] as u16 + bm11 > 255 { 255 } else { (pm[1] as u16 + bm11) as u8 };
+    let s0 = c01 < c00;
+    let m0 = if s0 { c01 } else { c00 };
+    let c10 = if pm[2] as u16 + bm10 > 255 { 255 } else { (pm[2] as u16 + bm10) as u8 };
+    let c11 = if pm[3] as u16 + bm01 > 255 { 255 } else { (pm[3] as u16 + bm01) as u8 };
+    let s1 = c11 < c10;
+    let m1 = if s1 { c11 } else { c10 };
+    let c20 = if pm[0] as u16 + bm11 > 255 { 255 } else { (pm[0] as u16 + bm11) as u8 };
+    let c21 = if pm[1] as u16 + bm00 > 255 { 255 } else { (pm[1] as u16 + bm00) as u8 };
+    let s2 = c21 < c20;
+    let m2 = if s2 { c21 } else { c20 };
+    let c30 = if pm[2] as u16 + bm01 > 255 { 255 } else { (pm[2] as u16 + bm01) as u8 };
+    let c31 = if pm[3] as u16 + bm10 > 255 { 255 } else { (pm[3] as u16 + bm10) as u8 };
+    let s3 = c31 < c30;
+    let m3 = if s3 { c31 } else { c30 };
+    let surv = (s0 as u8) | ((s1 as u8) << 1) | ((s2 as u8) << 2) | ((s3 as u8) << 3);
+    let (id01, v01) = if m0 <= m1 { (0u8, m0) } else { (1u8, m1) };
+    let (id23, v23) = if m2 <= m3 { (2u8, m2) } else { (3u8, m3) };
+    let best = if v01 <= v23 { id01 } else { id23 };
+    ([m0, m1, m2, m3], surv, best)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2044,5 +2109,12 @@ mod tests {
         assert_eq!(haar_denoise4_hw([-10, 50, 12, 16], 30), (20, 14, 60, 4, 0b01));
         assert_eq!(neo_l1_energy_hw(20, 90, 20), 140);
         assert_eq!(motor_intent4_step_hw(0, 0, 0b0101, [1, 2, 0, 1], [0, 0, 1, 3], 2), (16, 16, true));
+
+        // Verify SiCore-SatGnssTile runtime parity (PRN Correlator8 + Costas PLL + Viterbi ACS4)
+        let prn = 0b1011_0010u8;
+        let rxv = [20i8, -20, 20, 20, -20, -20, 20, -20];
+        assert_eq!(prn_correlator8_hw(rxv, prn, prn.rotate_left(1), prn.rotate_right(1), 100), (160, 0, true));
+        assert_eq!(costas_step8_hw(-60, -16, 0, 0), (16, 2, 10, true, false));
+        assert_eq!(viterbi_acs4_hw([0, 64, 64, 64], 14, 15), ([29, 78, 1, 78], 0b0010, 2));
     }
 }

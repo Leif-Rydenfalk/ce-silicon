@@ -9,7 +9,7 @@ use silicon_cpu::{
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreBioBciTile, SiCoreClusterOpticTile,
     SiCoreCompressLzTile, SiCoreEdge30,
     SiCoreDspRadarTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreQuantumQecTile, SiCoreRagVectorTile,
-    SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
+    SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile, SiCoreRoPEQKTile, SiCoreSatGnssTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSqlOlapsTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVideoCodecTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
     SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
@@ -63,6 +63,7 @@ enum ActiveChip {
     SqlOlap(SiCoreSqlOlapsTile),
     QuantumQec(SiCoreQuantumQecTile),
     BioBci(SiCoreBioBciTile),
+    SatGnss(SiCoreSatGnssTile),
 }
 
 struct SignOffWasmApp {
@@ -146,7 +147,8 @@ impl SignOffWasmApp {
             37 => ActiveChip::NetPacket(SiCoreNetPacketTile::build()),
             38 => ActiveChip::SqlOlap(SiCoreSqlOlapsTile::build()),
             39 => ActiveChip::QuantumQec(SiCoreQuantumQecTile::build()),
-            _ => ActiveChip::BioBci(SiCoreBioBciTile::build()),
+            40 => ActiveChip::BioBci(SiCoreBioBciTile::build()),
+            _ => ActiveChip::SatGnss(SiCoreSatGnssTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -191,6 +193,7 @@ impl SignOffWasmApp {
             ActiveChip::SqlOlap(q) => (&q.circuit, q.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::QuantumQec(q) => (&q.circuit, q.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::BioBci(b) => (&b.circuit, b.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::SatGnss(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -285,6 +288,7 @@ impl SignOffWasmApp {
             ActiveChip::SqlOlap(q) => &q.circuit,
             ActiveChip::QuantumQec(q) => &q.circuit,
             ActiveChip::BioBci(b) => &b.circuit,
+            ActiveChip::SatGnss(g) => &g.circuit,
         }
     }
 
@@ -859,6 +863,22 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(bb.clk);
                 }
+                ActiveChip::SatGnss(sg) => {
+                    self.sim.set_input(sg.en, true);
+                    for k in 0..8 {
+                        let v: i8 = if (((s ^ 0xB2) >> k) & 1) != 0 { -20 } else { 20 };
+                        self.sim.set_bus(sg.rx[k], (v as u8) as u64);
+                    }
+                    self.sim.set_bus(sg.iv, (if (s & 1) == 0 { 60i8 } else { -60i8 } as u8) as u64);
+                    self.sim.set_bus(sg.qv, (((s & 15) as i8 - 8) as u8) as u64);
+                    self.sim.set_input(sg.vit_init_en, (s & 7) == 0);
+                    self.sim.set_bus(sg.vit_rx0, (s & 15) as u64);
+                    self.sim.set_bus(sg.vit_rx1, ((s >> 2) & 15) as u64);
+                    self.sim.set_input(sg.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(sg.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(sg.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -918,7 +938,8 @@ impl SignOffWasmApp {
             37 => 64.0, // SiCore-NetPacketTile 0-Mul 800GbE TCAM LPM4 + RFC1071 CSUM + TokenBucket
             38 => 56.0, // SiCore-SqlOlapsTile 0-Mul SQL Filter4 + BitonicSort4 + GroupByAgg4
             39 => 64.0, // SiCore-QuantumQecTile 0-Mul Dual [[9,1,3]] Surface-Code QEC + Lattice Surgery
-            _ => 48.0,  // SiCore-BioBciTile 0-Mul HaarLift4 + 4-ch NEO-L1 Spike + 2D Motor-Intent BCI
+            40 => 48.0, // SiCore-BioBciTile 0-Mul HaarLift4 + 4-ch NEO-L1 Spike + 2D Motor-Intent BCI
+            _ => 64.0,  // SiCore-SatGnssTile 0-Mul PRN Gold-Code8 + Costas PLL + 4-State Viterbi ACS
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1653,6 +1674,22 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_bus(bb.wx[0], 1);
             sim.set_bus(bb.wy[2], 1);
             sim.set_input(bb.en, true);
+            sim.settle();
+        }
+        ActiveChip::SatGnss(sg) => {
+            sim.set_input(sg.clk, false);
+            sim.set_input(sg.rst_n, false);
+            sim.set_input(sg.en, false);
+            sim.set_input(sg.sram_we, false);
+            sim.settle();
+            sim.clock_tick(sg.clk);
+            sim.set_input(sg.rst_n, true);
+            sim.set_bus(sg.prn_p, 0xB2);
+            sim.set_bus(sg.prn_e, 0x65);
+            sim.set_bus(sg.prn_l, 0x59);
+            sim.set_bus(sg.lock_thr, 100);
+            sim.set_input(sg.vit_init_en, true);
+            sim.set_input(sg.en, true);
             sim.settle();
         }
     }

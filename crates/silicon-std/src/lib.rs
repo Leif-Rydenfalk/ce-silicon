@@ -30,6 +30,7 @@ pub mod l5_resilient;
 pub mod l5_robotics_slam;
 pub mod l5_robotics_vla;
 pub mod l5_rope_qk;
+pub mod l5_sat_gnss;
 pub mod l5_scalable;
 pub mod l5_security_tee;
 pub mod l5_soc_ctrl;
@@ -75,6 +76,7 @@ pub mod prelude {
     pub use crate::l5_robotics_slam::*;
     pub use crate::l5_robotics_vla::*;
     pub use crate::l5_rope_qk::*;
+    pub use crate::l5_sat_gnss::*;
     pub use crate::l5_scalable::*;
     pub use crate::l5_security_tee::*;
     pub use crate::l5_soc_ctrl::*;

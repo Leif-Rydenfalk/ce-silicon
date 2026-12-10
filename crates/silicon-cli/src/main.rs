@@ -18,7 +18,7 @@ use silicon_cpu::{
     emit_sql_olap_sv_package,
     emit_ssm_mamba_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
     emit_video_codec_sv_package, emit_vision_patch_sv_package, emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package,
-    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, export_bio_bci_verilog, export_quantum_qec_verilog, format_scaling_table,
+    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, export_bio_bci_verilog, export_quantum_qec_verilog, export_sat_gnss_verilog, format_scaling_table,
     program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
     prove_bio_bci_haar_formal, prove_bitonic_sort4_formal, prove_brief_illumination_invariance_formal,
@@ -31,7 +31,7 @@ use silicon_cpu::{
     prove_qk_csd_mul4x8_formal, prove_quantum_qec_formal,
     prove_rope2d_antipodal_symmetry_formal, prove_sad4_metric_space_formal,
     prove_safety_torque_guard_formal,
-    prove_sat_res_add8_formal,
+    prove_sat_gnss_viterbi_formal, prove_sat_res_add8_formal,
     prove_shift_decay_ssm_formal, prove_spec_prefix_commit4_formal,
     prove_speck_arx_bijection_formal, prove_temp_jitter_argmax_formal,
     prove_tile_barrier_deadlock_free_formal, prove_wht4_perfect_reconstruction_formal,
@@ -47,6 +47,7 @@ use silicon_cpu::{
     run_26chiplet_sql_olap_full_soc,
     run_27chiplet_quantum_qec_full_soc,
     run_28chiplet_bio_bci_full_soc,
+    run_29chiplet_sat_gnss_full_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline, run_bio_bci_roofline,
@@ -58,7 +59,7 @@ use silicon_cpu::{
     run_pagemmu_serving_roofline, run_physics_sim_benchmark, run_pqc_kyber_roofline,
     run_quantum_qec_roofline, run_rag_vector_search_roofline,
     run_robotics_slam_roofline,
-    run_robotics_vla_control_roofline,
+    run_robotics_vla_control_roofline, run_sat_gnss_roofline,
     run_security_tee_confidential_roofline, run_specdecode_roofline,
     run_sql_olap_roofline,
     run_ssm_mamba_1m_context_roofline, run_video_codec_roofline,
@@ -71,7 +72,7 @@ use silicon_cpu::{
     SiCoreHyperCim, SiCoreHyperTrain3D,
     SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCoreOmega3D,
     SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreQuantumQecTile, SiCoreRagVectorTile, SiCoreResilientAi, SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile,
-    SiCoreRoPEQKTile, SiCoreSecurityTeeTile,
+    SiCoreRoPEQKTile, SiCoreSatGnssTile, SiCoreSecurityTeeTile,
     SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile, SiCoreSparseRouter,
     SiCoreSpecDecodeTile, SiCoreSqlOlapsTile, SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile,
     SiCoreVideoCodecTile, SiCoreVisionPatchTile, SiCoreXnorPop, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
@@ -84,7 +85,7 @@ use silicon_llm::{
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
     run_ml_reality_benchmark, run_net_packet_benchmark, run_pqc_kyber_kem_benchmark,
     run_quantum_qec_benchmark, run_rag_vector_retrieval_benchmark,
-    run_real_100m_streaming_benchmark, run_robotics_slam_benchmark, run_robotics_vla_control_benchmark, run_sql_olap_benchmark,
+    run_real_100m_streaming_benchmark, run_robotics_slam_benchmark, run_robotics_vla_control_benchmark, run_sat_gnss_benchmark, run_sql_olap_benchmark,
     run_video_codec_compression_benchmark, run_vision_patch_multimodal_benchmark, run_workload_driven_chip_design,
     run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
     train_and_verify_on_silicon_with_data, HardwareTrainMode, DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
@@ -155,6 +156,7 @@ fn main() {
         "sql-olap" | "sql" | "olap" => cmd_sql_olap_bench(rest),
         "quantum-qec" | "qec" | "surface-code" => cmd_quantum_qec_bench(rest),
         "bio-bci" | "bci" | "neuralink" => cmd_bio_bci_bench(rest),
+        "sat-gnss" | "gnss" | "starlink" | "viterbi" => cmd_sat_gnss_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1469,6 +1471,30 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "sat-gnss" | "gnss" | "starlink" | "viterbi" => {
+            let mut b = CircuitBuilder::new("SAT_GNSS_COSTAS_VITERBI4_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let iv = b.input_bus::<8>("iv");
+            let qv = b.input_bus::<8>("qv");
+            let init_en = b.input("init_en");
+            let rx0 = b.input_bus::<4>("rx0");
+            let rx1 = b.input_bus::<4>("rx1");
+            let cos = CostasDiscrim8::wire(&mut b, clk, rst_n, en, iv, qv);
+            let vit = ViterbiAcs4::wire(&mut b, clk, rst_n, en, init_en, rx0, rx1);
+            b.output_bus("perr_q", cos.phase_err_q);
+            b.output_bus("freq_q", cos.freq_q);
+            b.output_bus("phase_q", cos.phase_q);
+            b.output("clock_q", cos.carrier_lock_q);
+            b.output("dbit_q", cos.data_bit_q);
+            for k in 0..4 {
+                b.output_bus(&format!("pm{k}_q"), vit.pm_q[k]);
+            }
+            b.output_bus("surv_q", vit.surv_q);
+            b.output_bus("best_q", vit.best_state_q);
+            b.build()
+        }
         "bio-bci" | "bci" | "neuralink" => {
             let mut b = CircuitBuilder::new("BIO_BCI_HAAR_MOTOR4_130NM");
             let clk = b.input("clk");
@@ -7625,6 +7651,171 @@ fn cmd_bio_bci_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("bio_bci_130nm_ngspice.cir"), spice_deck)
         .expect("Write bio_bci ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_sat_gnss_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-SatGnssTile: 0-MUL PRN GOLD-CODE8 + COSTAS PLL + 4-STATE VITERBI ACS + 29-CHIPLET 840K+ SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreSatGnssTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreSatGnssTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, prn_r, cos_r, vit_r) = chip.verify_end_to_end_sat_gnss();
+    let prn_code = 0b1011_0010u8;
+    let rxv = [20i8, -20, 20, 20, -20, -20, 20, -20];
+    let rt_p = ce_silicon_rt::prn_correlator8_hw(rxv, prn_code, prn_code.rotate_left(1), prn_code.rotate_right(1), 100);
+    let rt_c = ce_silicon_rt::costas_step8_hw(-60, -16, 0, 0);
+    let rt_v = ce_silicon_rt::viterbi_acs4_hw([0, 64, 64, 64], 14, 15);
+    let rt_ok = rt_p == prn_r && (rt_c.0, rt_c.1, rt_c.3) == cos_r && (rt_v.0, rt_v.2) == vit_r;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-SatGnssTile`, 0 Multipliers / 0 FPUs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : SatGnss=[{}] | RT Parity=[{}] | PRN=(cp={},dll={},lk={}) | Costas=(pe={},fq={},lk={}) | Viterbi=(pm={:?},best={})",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        prn_r.0, prn_r.1, prn_r.2, cos_r.0, cos_r.1, cos_r.2, vit_r.0, vit_r.1
+    );
+
+    println!();
+    println!("  [2/7] LIVE 29-CHIPLET 840,000+ REAL-MOSFET COMPLETE FULL-SOC PIPELINE:");
+    let soc29 = run_29chiplet_sat_gnss_full_soc();
+    println!(
+        "    Chiplets : SatGnss({}T) + 28-Chiplet SoC({}T) = {} REAL MOSFETS (>840K!, 0 Multipliers!)",
+        soc29.sat_gnss_mosfets, soc29.twenty_eight_chiplet_mosfets, soc29.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : PRN={:?} Costas={:?} Viterbi={:?} | Full29=[{}] ({:.1} ms)",
+        soc29.prn_corr_dll_lock,
+        soc29.costas_perr_freq_lock,
+        soc29.viterbi_pm_best,
+        if soc29.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc29.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT VITERBI ACS BELLMAN OPTIMALITY & COMPLEMENT PROOF (All 4,096 States):");
+    let fp = prove_sat_gnss_viterbi_formal();
+    println!(
+        "    SAT Proof: ViterbiLaw=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | BrokenS2 Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.prn_p, 0xB2);
+        s.set_bus_all(chip.lock_thr, 100);
+        s.set_bus_all(chip.vit_rx0, 14);
+        s.set_bus_all(chip.vit_rx1, 15);
+    });
+    println!(
+        "    Speed    : {} parallel SatGnssTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED SATELLITE / GNSS / LEO MODEM ROOFLINE (0 Violations):");
+    println!(
+        "    {:46} | {:>10} | {:>11} | {:>7} | Laws",
+        "Satellite / GNSS / LEO Deployment Tier", "Channels", "Throughput", "Tile W"
+    );
+    println!("    {}", "-".repeat(92));
+    for row in run_sat_gnss_roofline() {
+        println!(
+            "    {:46} | {:>10} | {:>6.1} Mbps | {:>6.2}W | {}",
+            row.deployment_tier,
+            row.tracking_channels,
+            row.throughput_mbps,
+            row.modem_tile_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL-PHYSICS SATELLITE BPSK + PRN + COSTAS + VITERBI FEC CHANNEL BENCHMARK:");
+    let bits = if args.iter().any(|a| a == "--steps") { opts.steps } else { 128 };
+    let gr = run_sat_gnss_benchmark(bits);
+    println!(
+        "    SatBench : {} info bits ({:.3}s) | PRN Lock={:.1}% | Costas Err={:.2} deg | Raw BER={:.2}% -> Viterbi BER={:.2}% | Gate=[{}]",
+        gr.info_bits,
+        gr.wall_sec,
+        gr.prn_lock_pct,
+        gr.costas_final_err_deg,
+        gr.raw_channel_ber_pct,
+        gr.viterbi_decoded_ber_pct,
+        if gr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_sat_gnss".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_sat_gnss dir");
+    let sv = export_sat_gnss_verilog();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write sat_gnss SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("sat_gnss_130nm_ngspice.cir"), spice_deck)
+        .expect("Write sat_gnss ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }
