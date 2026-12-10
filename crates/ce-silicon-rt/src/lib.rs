@@ -1609,6 +1609,50 @@ pub const fn ransac_inlier4_hw(dx: [i8; 4], dy: [i8; 4], hx: i8, hy: i8, tol: u8
     (mask, cnt, cnt >= 3)
 }
 
+/// Hardware `TcamLpmRoute4` (`SiCore-NetPacketTile`, 4-rule masked LPM TCAM router!).
+#[inline(always)]
+pub const fn tcam_lpm_route4_hw(
+    prefix: [u16; 4],
+    mask: [u16; 4],
+    nhop: [u8; 4],
+    valid: u8,
+    dst_ip: u16,
+) -> (bool, u8, u8) {
+    if ((valid & 1) != 0) && ((dst_ip & mask[0]) == (prefix[0] & mask[0])) { (true, nhop[0] & 3, 0) }
+    else if (((valid >> 1) & 1) != 0) && ((dst_ip & mask[1]) == (prefix[1] & mask[1])) { (true, nhop[1] & 3, 1) }
+    else if (((valid >> 2) & 1) != 0) && ((dst_ip & mask[2]) == (prefix[2] & mask[2])) { (true, nhop[2] & 3, 2) }
+    else if (((valid >> 3) & 1) != 0) && ((dst_ip & mask[3]) == (prefix[3] & mask[3])) { (true, nhop[3] & 3, 3) }
+    else { (false, 0, 0) }
+}
+
+/// Hardware `Ipv4CsumVerify4` (`SiCore-NetPacketTile`, RFC 1071 ones'-complement checksum!).
+#[inline(always)]
+pub const fn ipv4_csum4_hw(w: [u16; 4]) -> (u16, bool) {
+    let s01 = (w[0] as u32) + (w[1] as u32);
+    let f01 = ((s01 & 0xFFFF) + (s01 >> 16)) as u32;
+    let s23 = (w[2] as u32) + (w[3] as u32);
+    let f23 = ((s23 & 0xFFFF) + (s23 >> 16)) as u32;
+    let st = f01 + f23;
+    let ft = ((st & 0xFFFF) + (st >> 16)) as u32;
+    let tot = ((ft & 0xFFFF) + (ft >> 16)) as u16;
+    (!tot, tot == 0xFFFF)
+}
+
+/// Hardware `TokenBucketPolicer` (`SiCore-NetPacketTile`, QoS / DDoS rate limiter!).
+#[inline(always)]
+pub const fn token_bucket_step_hw(
+    tokens_prev: u8,
+    refill: u8,
+    burst_cap: u8,
+    pkt_len: u8,
+    init_en: bool,
+) -> (bool, u8) {
+    if init_en { return (true, burst_cap); }
+    let sum = (tokens_prev as u16) + (refill as u16);
+    let avail = if sum > (burst_cap as u16) { burst_cap } else { sum as u8 };
+    if avail >= pkt_len { (true, avail - pkt_len) } else { (false, avail) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1830,5 +1874,15 @@ mod tests {
         assert_eq!(brief_desc8_hw(pa, pb, 40), (0xA5, true));
         assert_eq!(orb_hamming_match4_hw([0x00, 0xA4, 0xFF, 0x55], 0xA5, 2), (1, 1, 4, true));
         assert_eq!(ransac_inlier4_hw([12, 10, -45, 11], [-6, -5, 30, -7], 11, -6, 4), (0b1011, 3, true));
+
+        // Verify SiCore-NetPacketTile runtime parity (TCAM LPM4 + RFC 1071 CSUM + Token-Bucket)
+        assert_eq!(
+            tcam_lpm_route4_hw([0x0A14, 0x0A10, 0x0A00, 0x0000], [0xFFFF, 0xFFF0, 0xFF00, 0x0000], [3, 2, 1, 0], 0xF, 0x0A17),
+            (true, 2, 1)
+        );
+        let (cs, _) = ipv4_csum4_hw([0x4500, 0x003C, 0x1C46, 0x0000]);
+        assert_eq!(cs, 0x9E7D);
+        assert_eq!(ipv4_csum4_hw([0x4500, 0x003C, 0x1C46, cs]), (0, true));
+        assert_eq!(token_bucket_step_hw(20, 10, 60, 50, false), (false, 30));
     }
 }

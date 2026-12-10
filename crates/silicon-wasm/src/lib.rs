@@ -8,7 +8,7 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
     SiCoreCompressLzTile, SiCoreEdge30,
-    SiCoreDspRadarTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile,
+    SiCoreDspRadarTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile,
     SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVideoCodecTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
@@ -59,6 +59,7 @@ enum ActiveChip {
     FinHft(SiCoreFinHftTile),
     CompressLz(SiCoreCompressLzTile),
     RoboticsSlam(SiCoreRoboticsSlamTile),
+    NetPacket(SiCoreNetPacketTile),
 }
 
 struct SignOffWasmApp {
@@ -138,7 +139,8 @@ impl SignOffWasmApp {
             33 => ActiveChip::VideoCodec(SiCoreVideoCodecTile::build()),
             34 => ActiveChip::FinHft(SiCoreFinHftTile::build()),
             35 => ActiveChip::CompressLz(SiCoreCompressLzTile::build()),
-            _ => ActiveChip::RoboticsSlam(SiCoreRoboticsSlamTile::build()),
+            36 => ActiveChip::RoboticsSlam(SiCoreRoboticsSlamTile::build()),
+            _ => ActiveChip::NetPacket(SiCoreNetPacketTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -179,6 +181,7 @@ impl SignOffWasmApp {
             ActiveChip::FinHft(h) => (&h.circuit, h.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::CompressLz(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::RoboticsSlam(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::NetPacket(n) => (&n.circuit, n.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -269,6 +272,7 @@ impl SignOffWasmApp {
             ActiveChip::FinHft(h) => &h.circuit,
             ActiveChip::CompressLz(c) => &c.circuit,
             ActiveChip::RoboticsSlam(r) => &r.circuit,
+            ActiveChip::NetPacket(n) => &n.circuit,
         }
     }
 
@@ -786,6 +790,21 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(sl.clk);
                 }
+                ActiveChip::NetPacket(np) => {
+                    self.sim.set_input(np.en, true);
+                    self.sim.set_input(np.rule_we, false);
+                    self.sim.set_input(np.tb_init_en, false);
+                    self.sim.set_bus(np.dst_ip, 0x0A00 | (s as u64));
+                    self.sim.set_bus(np.hdr_w[0], 0x4500);
+                    self.sim.set_bus(np.hdr_w[1], (s as u64) << 4);
+                    self.sim.set_bus(np.hdr_w[2], 0x1C46);
+                    self.sim.set_bus(np.hdr_w[3], 0x9E7D);
+                    self.sim.set_bus(np.pkt_len, (8 + (s & 31)) as u64);
+                    self.sim.set_input(np.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(np.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(np.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -841,7 +860,8 @@ impl SignOffWasmApp {
             33 => 64.0, // SiCore-VideoCodecTile 0-Mul SAD ME4 + H264/AV1 C4 DCT + Deblock4
             34 => 56.0, // SiCore-FinHftTile 0-Mul LOB Match4 + SEC 15c3-5 Risk + EMA Quote
             35 => 48.0, // SiCore-CompressLzTile 0-Mul LZ77 Match4 + Delta-ZigZag4 + CRC16-GF2
-            _ => 56.0,  // SiCore-RoboticsSlamTile 0-Mul BRIEF8 + ORB Hamming4 + RANSAC4
+            36 => 56.0, // SiCore-RoboticsSlamTile 0-Mul BRIEF8 + ORB Hamming4 + RANSAC4
+            _ => 64.0,  // SiCore-NetPacketTile 0-Mul 800GbE TCAM LPM4 + RFC1071 CSUM + TokenBucket
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1509,6 +1529,33 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_bus(sl.ratio_margin, 2);
             sim.set_bus(sl.tol, 4);
             sim.set_input(sl.en, true);
+            sim.settle();
+        }
+        ActiveChip::NetPacket(np) => {
+            sim.set_input(np.clk, false);
+            sim.set_input(np.rst_n, false);
+            sim.set_input(np.en, false);
+            sim.set_input(np.rule_we, false);
+            sim.set_input(np.sram_we, false);
+            sim.settle();
+            sim.clock_tick(np.clk);
+            sim.set_input(np.rst_n, true);
+            sim.set_input(np.rule_we, true);
+            for (slot, &(p, m, nh)) in [(0x0A14u16, 0xFFFFu16, 3u8), (0x0A10, 0xFFF0, 2), (0x0A00, 0xFF00, 1), (0x0000, 0x0000, 0)].iter().enumerate() {
+                sim.set_bus(np.rule_slot, slot as u64);
+                sim.set_bus(np.rule_prefix, p as u64);
+                sim.set_bus(np.rule_mask, m as u64);
+                sim.set_bus(np.rule_nhop, nh as u64);
+                sim.set_input(np.rule_valid, true);
+                sim.clock_tick(np.clk);
+            }
+            sim.set_input(np.rule_we, false);
+            sim.set_bus(np.refill, 10);
+            sim.set_bus(np.burst_cap, 60);
+            sim.set_input(np.tb_init_en, true);
+            sim.set_input(np.en, true);
+            sim.clock_tick(np.clk);
+            sim.set_input(np.tb_init_en, false);
             sim.settle();
         }
     }

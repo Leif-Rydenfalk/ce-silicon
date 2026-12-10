@@ -18,6 +18,7 @@ pub mod l5_kvcompress;
 pub mod l5_llm;
 pub mod l5_master16_train;
 pub mod l5_memphy;
+pub mod l5_net_packet;
 pub mod l5_noc;
 pub mod l5_norm;
 pub mod l5_pagemmu;
@@ -59,6 +60,7 @@ pub mod prelude {
     pub use crate::l5_llm::*;
     pub use crate::l5_master16_train::*;
     pub use crate::l5_memphy::*;
+    pub use crate::l5_net_packet::*;
     pub use crate::l5_noc::*;
     pub use crate::l5_norm::*;
     pub use crate::l5_pagemmu::*;

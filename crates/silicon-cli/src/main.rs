@@ -7,6 +7,7 @@ use silicon_cpu::{
     emit_graph_gnn_sv_package,
     emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_kvcompress_sv_package,
     emit_logwave_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
+    emit_net_packet_sv_package,
     emit_omega3d_sv_package, emit_pagemmu_sv_package, emit_pqc_kyber_sv_package,
     emit_rag_vector_sv_package,
     emit_robotics_slam_sv_package,
@@ -24,7 +25,7 @@ use silicon_cpu::{
     prove_ef21_residual_conservation_formal, prove_gnn_agg4_permutation_invariance_formal,
     prove_grad_outer_csd8_formal,
     prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
-    prove_hamming16_metric_space_formal, prove_ntt_butterfly257_bijection_formal,
+    prove_hamming16_metric_space_formal, prove_ipv4_csum_rfc1071_formal, prove_ntt_butterfly257_bijection_formal,
     prove_order_book_price_time_formal,
     prove_qk_csd_mul4x8_formal,
     prove_rope2d_antipodal_symmetry_formal, prove_sad4_metric_space_formal,
@@ -41,7 +42,7 @@ use silicon_cpu::{
     run_18chiplet_dsp_radar_omnimodal_soc, run_19chiplet_genome_align_full_soc,
     run_20chiplet_pqc_kyber_full_soc, run_21chiplet_video_codec_full_soc,
     run_22chiplet_fin_hft_full_soc, run_23chiplet_compress_lz_full_soc,
-    run_24chiplet_robotics_slam_full_soc,
+    run_24chiplet_robotics_slam_full_soc, run_25chiplet_net_packet_full_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline,
@@ -49,7 +50,7 @@ use silicon_cpu::{
     run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline, run_compress_lz_roofline, run_dsp_radar_roofline,
     run_fin_hft_roofline, run_genome_align_roofline, run_graph_gnn_roofline,
     run_graphics_gpu_benchmark, run_kvcompress_context_roofline,
-    run_memphy_ecc_reliability_roofline, run_multichiplet_scaling_roofline,
+    run_memphy_ecc_reliability_roofline, run_multichiplet_scaling_roofline, run_net_packet_roofline,
     run_pagemmu_serving_roofline, run_physics_sim_benchmark, run_pqc_kyber_roofline,
     run_rag_vector_search_roofline,
     run_robotics_slam_roofline,
@@ -63,7 +64,7 @@ use silicon_cpu::{
     SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGfx3D,
     SiCoreGraphGnnTile,
     SiCoreHyperCim, SiCoreHyperTrain3D,
-    SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreOmega3D,
+    SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCoreOmega3D,
     SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile, SiCoreResilientAi, SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile,
     SiCoreRoPEQKTile, SiCoreSecurityTeeTile,
     SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile, SiCoreSparseRouter,
@@ -76,7 +77,7 @@ use silicon_llm::{
     run_dsp_radar_cfar_benchmark,
     run_ef21_ternary_grad_compress_benchmark, run_fin_hft_market_benchmark, run_genome_align_benchmark, run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
-    run_ml_reality_benchmark, run_pqc_kyber_kem_benchmark, run_rag_vector_retrieval_benchmark,
+    run_ml_reality_benchmark, run_net_packet_benchmark, run_pqc_kyber_kem_benchmark, run_rag_vector_retrieval_benchmark,
     run_real_100m_streaming_benchmark, run_robotics_slam_benchmark, run_robotics_vla_control_benchmark,
     run_video_codec_compression_benchmark, run_vision_patch_multimodal_benchmark, run_workload_driven_chip_design,
     run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
@@ -144,6 +145,7 @@ fn main() {
         "fin-hft" | "hft" | "lob" => cmd_fin_hft_bench(rest),
         "compress-lz" | "zstd" | "lz77" => cmd_compress_lz_bench(rest),
         "robotics-slam" | "slam" | "vio" => cmd_robotics_slam_bench(rest),
+        "net-packet" | "nic" | "p4" => cmd_net_packet_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1458,6 +1460,24 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "net-packet" | "nic" | "p4" => {
+            let mut b = CircuitBuilder::new("NET_PACKET_CSUM_POLICER_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let w = std::array::from_fn(|k| b.input_bus::<16>(&format!("w{k}")));
+            let tb_init = b.input("tb_init");
+            let refill = b.input_bus::<8>("refill");
+            let burst_cap = b.input_bus::<8>("burst_cap");
+            let pkt_len = b.input_bus::<8>("pkt_len");
+            let cs = Ipv4CsumVerify4::wire(&mut b, clk, rst_n, en, w);
+            let tb = TokenBucketPolicer::wire(&mut b, clk, rst_n, en, tb_init, refill, burst_cap, pkt_len);
+            b.output_bus("csum_q", cs.csum_q);
+            b.output("hval_q", cs.hdr_valid_q);
+            b.output("admit_q", tb.admit_q);
+            b.output_bus("tok_q", tb.tokens_q);
+            b.build()
+        }
         "robotics-slam" | "slam" | "vio" => {
             let mut b = CircuitBuilder::new("ROBOTICS_SLAM_ORB_RANSAC_130NM");
             let clk = b.input("clk");
@@ -6868,6 +6888,176 @@ fn cmd_robotics_slam_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("robotics_slam_130nm_ngspice.cir"), spice_deck)
         .expect("Write robotics_slam ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_net_packet_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-NetPacketTile: 0-MUL 800GbE TCAM LPM4 + RFC1071 CSUM + TOKEN-BUCKET + 25-CHIPLET 769K+ SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreNetPacketTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreNetPacketTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, route, csum_v, pol) = chip.verify_end_to_end_net_packet();
+    let rt_r = ce_silicon_rt::tcam_lpm_route4_hw(
+        [0x0A14, 0x0A10, 0x0A00, 0x0000],
+        [0xFFFF, 0xFFF0, 0xFF00, 0x0000],
+        [3, 2, 1, 0],
+        0xF,
+        0x0A17,
+    );
+    let rt_c = ce_silicon_rt::ipv4_csum4_hw([0x4500, 0x003C, 0x1C46, 0x0000]);
+    let rt_cv = ce_silicon_rt::ipv4_csum4_hw([0x4500, 0x003C, 0x1C46, rt_c.0]);
+    let rt_p = ce_silicon_rt::token_bucket_step_hw(20, 10, 60, 50, false);
+    let rt_ok = rt_r == route && (rt_c.0, rt_cv.1) == csum_v && rt_p == pol;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-NetPacketTile`, 0 Multipliers / 0 LUT ROMs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : NetPacket=[{}] | RT Parity=[{}] | TCAM hit={} nh={} rule={} | RFC1071={:#06X} ver={} | DDoS admit={} tok={}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        route.0, route.1, route.2, csum_v.0, csum_v.1, pol.0, pol.1
+    );
+
+    println!();
+    println!("  [2/7] LIVE 25-CHIPLET 769,000+ REAL-MOSFET COMPLETE FULL-SOC PIPELINE:");
+    let soc25 = run_25chiplet_net_packet_full_soc();
+    println!(
+        "    Chiplets : NetPacket({}T) + 24-Chiplet SoC({}T) = {} REAL MOSFETS (>769K!, 0 Multipliers!)",
+        soc25.net_packet_mosfets, soc25.twenty_four_chiplet_mosfets, soc25.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : Route={:?} CSUM=({:#06X},{}) Policer={:?} | Full25=[{}] ({:.1} ms)",
+        soc25.route_res, soc25.csum_verified.0, soc25.csum_verified.1, soc25.policer_drop_tok,
+        if soc25.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc25.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT RFC 1071 PROOF (Self-Verify + Commutativity, All 4,096 Header States):");
+    let fp = prove_ipv4_csum_rfc1071_formal();
+    println!(
+        "    SAT Proof: Rfc1071=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Drop-EAC Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.dst_ip, 0x0A17);
+        s.set_bus_all(chip.hdr_w[0], 0x4500);
+        s.set_bus_all(chip.hdr_w[1], 0x003C);
+        s.set_bus_all(chip.pkt_len, 24);
+    });
+    println!(
+        "    Speed    : {} parallel NetPacketTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED 400G/800G SMARTNIC & P4 SWITCH ROOFLINE (0 Violations):");
+    println!(
+        "    {:<46} | {:>10} | {:>10} | {:>7} | {:>4}",
+        "SmartNIC / P4 Line-Rate Deployment Tier", "Line Rate", "Pkt Rate", "Tile W", "Laws"
+    );
+    println!("    {}", "-".repeat(90));
+    for row in run_net_packet_roofline() {
+        println!(
+            "    {:<46} | {:>5.0} Gb/s | {:>6.1} Mpps | {:>6.2}W | {:>4}",
+            row.deployment_tier,
+            row.line_rate_gbps,
+            row.mpps_rate,
+            row.nic_tile_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL 512-PACKET 800GbE ROUTING, RFC 1071 CORRUPTION & DDOS POLICING BENCHMARK:");
+    let pkts = if args.iter().any(|a| a == "--steps") { opts.steps } else { 512 };
+    let nr = run_net_packet_benchmark(pkts);
+    println!(
+        "    NetBench : {} pkts ({:.3}s) | LPM={:.1}% | CorruptDrop={}/{} ({:.1}%) | DDoSDrop={} | Underflow={} | Gate=[{}]",
+        nr.total_packets,
+        nr.wall_sec,
+        nr.lpm_route_acc_pct,
+        nr.corrupt_hdrs,
+        nr.corrupt_hdrs,
+        nr.corrupt_dropped_pct,
+        nr.ddos_flood_dropped,
+        nr.bucket_underflows,
+        if nr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_net_packet".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_net_packet dir");
+    let sv = emit_net_packet_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write net_packet SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("net_packet_130nm_ngspice.cir"), spice_deck)
+        .expect("Write net_packet ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }
