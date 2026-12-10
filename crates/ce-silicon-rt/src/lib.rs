@@ -1653,6 +1653,46 @@ pub const fn token_bucket_step_hw(
     if avail >= pkt_len { (true, avail - pkt_len) } else { (false, avail) }
 }
 
+/// Hardware `SqlFilterScan4` (`SiCore-SqlOlapsTile`, 4-row columnar range predicate!).
+#[inline(always)]
+pub const fn sql_filter_scan4_hw(x: [u8; 4], lo: u8, hi: u8) -> (u8, u8) {
+    let m0 = x[0] >= lo && x[0] <= hi;
+    let m1 = x[1] >= lo && x[1] <= hi;
+    let m2 = x[2] >= lo && x[2] <= hi;
+    let m3 = x[3] >= lo && x[3] <= hi;
+    ((m0 as u8) | ((m1 as u8) << 1) | ((m2 as u8) << 2) | ((m3 as u8) << 3),
+     (m0 as u8) + (m1 as u8) + (m2 as u8) + (m3 as u8))
+}
+
+/// Hardware `BitonicSort4` (`SiCore-SqlOlapsTile`, optimal 5-comparator 4-key sort!).
+#[inline(always)]
+pub const fn bitonic_sort4_hw(k: [u8; 4]) -> [u8; 4] {
+    let (a0, a1) = if k[0] <= k[1] { (k[0], k[1]) } else { (k[1], k[0]) };
+    let (a2, a3) = if k[2] <= k[3] { (k[2], k[3]) } else { (k[3], k[2]) };
+    let (b0, b2) = if a0 <= a2 { (a0, a2) } else { (a2, a0) };
+    let (b1, b3) = if a1 <= a3 { (a1, a3) } else { (a3, a1) };
+    let (c1, c2) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
+    [b0, c1, c2, b3]
+}
+
+/// Hardware `GroupByAgg4` (`SiCore-SqlOlapsTile`, masked SQL SUM/MAX/COUNT!).
+#[inline(always)]
+pub const fn group_by_agg4_hw(v: [u8; 4], mask: u8) -> (u16, u8, u8) {
+    let mut sum = 0u16;
+    let mut mx = 0u8;
+    let mut cnt = 0u8;
+    let mut k = 0;
+    while k < 4 {
+        if ((mask >> k) & 1) != 0 {
+            sum += v[k] as u16;
+            if v[k] > mx { mx = v[k]; }
+            cnt += 1;
+        }
+        k += 1;
+    }
+    (sum, mx, cnt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1884,5 +1924,10 @@ mod tests {
         assert_eq!(cs, 0x9E7D);
         assert_eq!(ipv4_csum4_hw([0x4500, 0x003C, 0x1C46, cs]), (0, true));
         assert_eq!(token_bucket_step_hw(20, 10, 60, 50, false), (false, 30));
+
+        // Verify SiCore-SqlOlapsTile runtime parity (SqlFilterScan4 + BitonicSort4 + GroupByAgg4)
+        assert_eq!(sql_filter_scan4_hw([140, 45, 220, 80], 40, 150), (0b1011, 3));
+        assert_eq!(bitonic_sort4_hw([140, 45, 220, 80]), [45, 80, 140, 220]);
+        assert_eq!(group_by_agg4_hw([50, 120, 200, 90], 0b1011), (260, 120, 3));
     }
 }

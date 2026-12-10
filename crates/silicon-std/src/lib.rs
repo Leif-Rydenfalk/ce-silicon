@@ -33,6 +33,7 @@ pub mod l5_security_tee;
 pub mod l5_soc_ctrl;
 pub mod l5_sparse;
 pub mod l5_specdecode;
+pub mod l5_sql_olap;
 pub mod l5_ssm_mamba;
 pub mod l5_tokengen;
 pub mod l5_ultra;
@@ -75,6 +76,7 @@ pub mod prelude {
     pub use crate::l5_soc_ctrl::*;
     pub use crate::l5_sparse::*;
     pub use crate::l5_specdecode::*;
+    pub use crate::l5_sql_olap::*;
     pub use crate::l5_ssm_mamba::*;
     pub use crate::l5_tokengen::*;
     pub use crate::l5_ultra::*;

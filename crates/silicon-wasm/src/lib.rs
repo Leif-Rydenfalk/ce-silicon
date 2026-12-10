@@ -10,7 +10,7 @@ use silicon_cpu::{
     SiCoreCompressLzTile, SiCoreEdge30,
     SiCoreDspRadarTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile,
     SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
-    SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
+    SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSqlOlapsTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVideoCodecTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
     SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
 };
@@ -60,6 +60,7 @@ enum ActiveChip {
     CompressLz(SiCoreCompressLzTile),
     RoboticsSlam(SiCoreRoboticsSlamTile),
     NetPacket(SiCoreNetPacketTile),
+    SqlOlap(SiCoreSqlOlapsTile),
 }
 
 struct SignOffWasmApp {
@@ -140,7 +141,8 @@ impl SignOffWasmApp {
             34 => ActiveChip::FinHft(SiCoreFinHftTile::build()),
             35 => ActiveChip::CompressLz(SiCoreCompressLzTile::build()),
             36 => ActiveChip::RoboticsSlam(SiCoreRoboticsSlamTile::build()),
-            _ => ActiveChip::NetPacket(SiCoreNetPacketTile::build()),
+            37 => ActiveChip::NetPacket(SiCoreNetPacketTile::build()),
+            _ => ActiveChip::SqlOlap(SiCoreSqlOlapsTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -182,6 +184,7 @@ impl SignOffWasmApp {
             ActiveChip::CompressLz(c) => (&c.circuit, c.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::RoboticsSlam(r) => (&r.circuit, r.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::NetPacket(n) => (&n.circuit, n.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::SqlOlap(q) => (&q.circuit, q.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -273,6 +276,7 @@ impl SignOffWasmApp {
             ActiveChip::CompressLz(c) => &c.circuit,
             ActiveChip::RoboticsSlam(r) => &r.circuit,
             ActiveChip::NetPacket(n) => &n.circuit,
+            ActiveChip::SqlOlap(q) => &q.circuit,
         }
     }
 
@@ -805,6 +809,17 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(np.clk);
                 }
+                ActiveChip::SqlOlap(sq) => {
+                    self.sim.set_input(sq.en, true);
+                    for k in 0..4 {
+                        self.sim.set_bus(sq.col_x[k], (s.wrapping_add((k as u8) * 53)) as u64);
+                        self.sim.set_bus(sq.val_in[k], (s.wrapping_mul(3).wrapping_add((k as u8) * 29)) as u64);
+                    }
+                    self.sim.set_input(sq.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(sq.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(sq.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -861,7 +876,8 @@ impl SignOffWasmApp {
             34 => 56.0, // SiCore-FinHftTile 0-Mul LOB Match4 + SEC 15c3-5 Risk + EMA Quote
             35 => 48.0, // SiCore-CompressLzTile 0-Mul LZ77 Match4 + Delta-ZigZag4 + CRC16-GF2
             36 => 56.0, // SiCore-RoboticsSlamTile 0-Mul BRIEF8 + ORB Hamming4 + RANSAC4
-            _ => 64.0,  // SiCore-NetPacketTile 0-Mul 800GbE TCAM LPM4 + RFC1071 CSUM + TokenBucket
+            37 => 64.0, // SiCore-NetPacketTile 0-Mul 800GbE TCAM LPM4 + RFC1071 CSUM + TokenBucket
+            _ => 56.0,  // SiCore-SqlOlapsTile 0-Mul SQL Filter4 + BitonicSort4 + GroupByAgg4
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1556,6 +1572,19 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_input(np.en, true);
             sim.clock_tick(np.clk);
             sim.set_input(np.tb_init_en, false);
+            sim.settle();
+        }
+        ActiveChip::SqlOlap(sq) => {
+            sim.set_input(sq.clk, false);
+            sim.set_input(sq.rst_n, false);
+            sim.set_input(sq.en, false);
+            sim.set_input(sq.sram_we, false);
+            sim.settle();
+            sim.clock_tick(sq.clk);
+            sim.set_input(sq.rst_n, true);
+            sim.set_bus(sq.pred_lo, 40);
+            sim.set_bus(sq.pred_hi, 150);
+            sim.set_input(sq.en, true);
             sim.settle();
         }
     }

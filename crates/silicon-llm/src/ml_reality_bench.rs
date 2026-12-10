@@ -5034,3 +5034,132 @@ pub fn run_net_packet_benchmark(num_pkts: usize) -> NetPacketBenchReport {
         wall_sec: t0.elapsed().as_secs_f64(),
     }
 }
+
+/// Gate 2 Real 1,024-Row Columnar OLAP Query Engine Benchmark Report (`SiCore-SqlOlapsTile`!).
+#[derive(Clone, Debug)]
+pub struct SqlOlapBenchReport {
+    pub total_rows: usize,
+    pub matched_rows: usize,
+    pub scan_reduction_x: f64,
+    pub sql_sum_exact: bool,
+    pub sql_max_exact: bool,
+    pub top4_sorted_exact: bool,
+    pub passed: bool,
+    pub wall_sec: f64,
+}
+
+/// Gate 2 Real 1,024-Row Columnar SQL / OLAP Query Benchmark (`SqlFilterScan4` + `BitonicSort4` + `GroupByAgg4`)!
+///
+/// Executes `SELECT COUNT(*), SUM(val), MAX(val), TOP-4(ORDER BY key) WHERE 60 <= key <= 110`
+/// over `num_rows` synthetic warehouse rows in 4-row SIMD hardware batches, comparing exact
+/// `SiCore-SqlOlapsTile` hardware outputs against golden scalar SQL execution!
+pub fn run_sql_olap_benchmark(num_rows: usize) -> SqlOlapBenchReport {
+    let t0 = Instant::now();
+    let nr = (num_rows.max(256) / 4) * 4;
+
+    let mut st = 0x5010_01A9_2026_1210u64;
+    let mut next_u64 = || -> u64 {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st
+    };
+
+    let mut keys = vec![0u8; nr];
+    let mut vals = vec![0u8; nr];
+    for i in 0..nr {
+        keys[i] = (next_u64() & 0xFF) as u8;
+        vals[i] = (next_u64() & 0xFF) as u8;
+    }
+    let (lo, hi) = (60u8, 110u8);
+
+    // Golden scalar SQL query
+    let mut gold_cnt = 0usize;
+    let mut gold_sum = 0u64;
+    let mut gold_max = 0u8;
+    let mut all_sorted = keys.clone();
+    all_sorted.sort_unstable();
+    let gold_top4 = [all_sorted[0], all_sorted[1], all_sorted[2], all_sorted[3]];
+    for i in 0..nr {
+        if keys[i] >= lo && keys[i] <= hi {
+            gold_cnt += 1;
+            gold_sum += vals[i] as u64;
+            if vals[i] > gold_max {
+                gold_max = vals[i];
+            }
+        }
+    }
+
+    // Exact hardware 4-row batch pipeline (SqlFilterScan4 + BitonicSort4 + GroupByAgg4)
+    let bitonic4 = |k: [u8; 4]| -> [u8; 4] {
+        let (a0, a1) = if k[0] <= k[1] { (k[0], k[1]) } else { (k[1], k[0]) };
+        let (a2, a3) = if k[2] <= k[3] { (k[2], k[3]) } else { (k[3], k[2]) };
+        let (b0, b2) = if a0 <= a2 { (a0, a2) } else { (a2, a0) };
+        let (b1, b3) = if a1 <= a3 { (a1, a3) } else { (a3, a1) };
+        let (c1, c2) = if b1 <= b2 { (b1, b2) } else { (b2, b1) };
+        [b0, c1, c2, b3]
+    };
+
+    let mut hw_cnt = 0usize;
+    let mut hw_sum = 0u64;
+    let mut hw_max = 0u8;
+    let mut hw_top4 = [255u8; 4];
+
+    for b in 0..(nr / 4) {
+        let x = [keys[4 * b], keys[4 * b + 1], keys[4 * b + 2], keys[4 * b + 3]];
+        let v = [vals[4 * b], vals[4 * b + 1], vals[4 * b + 2], vals[4 * b + 3]];
+
+        // SqlFilterScan4
+        let mut mask = 0u8;
+        for k in 0..4 {
+            if x[k] >= lo && x[k] <= hi {
+                mask |= 1 << k;
+            }
+        }
+        // GroupByAgg4
+        let mut s4 = 0u16;
+        let mut mx4 = 0u8;
+        let mut c4 = 0usize;
+        for k in 0..4 {
+            if ((mask >> k) & 1) != 0 {
+                s4 += v[k] as u16;
+                if v[k] > mx4 { mx4 = v[k]; }
+                c4 += 1;
+            }
+        }
+        hw_cnt += c4;
+        hw_sum += s4 as u64;
+        if mx4 > hw_max { hw_max = mx4; }
+
+        // BitonicSort4 merge into running Top-4 smallest keys!
+        let sb = bitonic4(x);
+        let mut merged = [hw_top4[0], hw_top4[1], hw_top4[2], hw_top4[3], sb[0], sb[1], sb[2], sb[3]];
+        // Merge using 2 bitonic4 passes (hardware min-4 merge!)
+        let lo_half = bitonic4([merged[0], merged[1], merged[4], merged[5]]);
+        let hi_half = bitonic4([merged[2], merged[3], merged[6], merged[7]]);
+        let cand = bitonic4([lo_half[0], lo_half[1], hi_half[0], hi_half[1]]);
+        let tail = bitonic4([lo_half[2], lo_half[3], cand[2], cand[3]]);
+        merged[0] = cand[0];
+        merged[1] = cand[1];
+        merged[2] = tail[0];
+        merged[3] = tail[1];
+        hw_top4 = bitonic4([merged[0], merged[1], merged[2], merged[3]]);
+    }
+
+    let sum_ok = hw_sum == gold_sum && hw_cnt == gold_cnt;
+    let max_ok = hw_max == gold_max;
+    let top4_ok = hw_top4 == gold_top4;
+    let scan_red = (nr as f64) / (hw_cnt.max(1) as f64);
+    let passed = sum_ok && max_ok && top4_ok && scan_red >= 3.0;
+
+    SqlOlapBenchReport {
+        total_rows: nr,
+        matched_rows: hw_cnt,
+        scan_reduction_x: scan_red,
+        sql_sum_exact: sum_ok,
+        sql_max_exact: max_ok,
+        top4_sorted_exact: top4_ok,
+        passed,
+        wall_sec: t0.elapsed().as_secs_f64(),
+    }
+}
