@@ -1560,6 +1560,55 @@ pub const fn crc16_ccitt_byte_hw(mut crc: u16, byte: u8) -> u16 {
     crc
 }
 
+/// Hardware `BriefDescGen8` (`SiCore-RoboticsSlamTile`, illumination-invariant 8-bit BRIEF!).
+#[inline(always)]
+pub const fn brief_desc8_hw(pa: [u8; 8], pb: [u8; 8], contrast_thresh: u8) -> (u8, bool) {
+    let mut desc = 0u8;
+    let mut k = 0;
+    while k < 8 {
+        if pa[k] >= pb[k] { desc |= 1 << k; }
+        k += 1;
+    }
+    let d0 = if pa[0] >= pb[0] { pa[0] - pb[0] } else { pb[0] - pa[0] };
+    let d1 = if pa[1] >= pb[1] { pa[1] - pb[1] } else { pb[1] - pa[1] };
+    (desc, ((((d0 as u16) + (d1 as u16)) >> 1) as u8) >= contrast_thresh)
+}
+
+/// Hardware `OrbHammingMatch4` (`SiCore-RoboticsSlamTile`, 4-landmark Hamming + Lowe's Ratio!).
+#[inline(always)]
+pub const fn orb_hamming_match4_hw(bank: [u8; 4], query: u8, ratio_margin: u8) -> (u8, u8, u8, bool) {
+    let d0 = (bank[0] ^ query).count_ones() as u8;
+    let d1 = (bank[1] ^ query).count_ones() as u8;
+    let d2 = (bank[2] ^ query).count_ones() as u8;
+    let d3 = (bank[3] ^ query).count_ones() as u8;
+    let (w01_id, w01_d, l01_d) = if d0 <= d1 { (0u8, d0, d1) } else { (1u8, d1, d0) };
+    let (w23_id, w23_d, l23_d) = if d2 <= d3 { (2u8, d2, d3) } else { (3u8, d3, d2) };
+    let (bid, b1, b2) = if w01_d <= w23_d {
+        (w01_id, w01_d, if w23_d <= l01_d { w23_d } else { l01_d })
+    } else {
+        (w23_id, w23_d, if w01_d <= l23_d { w01_d } else { l23_d })
+    };
+    (bid, b1, b2, (b1 as u16) + ((ratio_margin & 7) as u16) <= (b2 as u16))
+}
+
+/// Hardware `RansacInlierVote4` (`SiCore-RoboticsSlamTile`, 4-correspondence L1 RANSAC consensus!).
+#[inline(always)]
+pub const fn ransac_inlier4_hw(dx: [i8; 4], dy: [i8; 4], hx: i8, hy: i8, tol: u8) -> (u8, u8, bool) {
+    let mut mask = 0u8;
+    let mut cnt = 0u8;
+    let mut k = 0;
+    while k < 4 {
+        let ex = ((dx[k] as i16) - (hx as i16)).unsigned_abs();
+        let ey = ((dy[k] as i16) - (hy as i16)).unsigned_abs();
+        if ex + ey <= (tol as u16) {
+            mask |= 1 << k;
+            cnt += 1;
+        }
+        k += 1;
+    }
+    (mask, cnt, cnt >= 3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1774,5 +1823,12 @@ mod tests {
         let c1 = crc16_ccitt_byte_hw(0xFFFF, 0x41);
         assert_eq!(c1, 0xB915);
         assert_eq!(crc16_ccitt_byte_hw(c1, 0x42), 0x4B74);
+
+        // Verify SiCore-RoboticsSlamTile runtime parity (BRIEF8 + ORB Hamming4 + RANSAC4)
+        let pa = [180u8, 40, 150, 30, 20, 190, 50, 210];
+        let pb = [60u8, 120, 90, 140, 110, 80, 160, 100];
+        assert_eq!(brief_desc8_hw(pa, pb, 40), (0xA5, true));
+        assert_eq!(orb_hamming_match4_hw([0x00, 0xA4, 0xFF, 0x55], 0xA5, 2), (1, 1, 4, true));
+        assert_eq!(ransac_inlier4_hw([12, 10, -45, 11], [-6, -5, 30, -7], 11, -6, 4), (0b1011, 3, true));
     }
 }

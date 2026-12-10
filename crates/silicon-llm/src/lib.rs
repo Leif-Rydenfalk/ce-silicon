@@ -22,14 +22,14 @@ pub use ml_reality_bench::{
     run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark,
     run_ml_reality_benchmark, run_pqc_kyber_kem_benchmark, run_rag_vector_retrieval_benchmark,
-    run_robotics_vla_control_benchmark, run_video_codec_compression_benchmark,
+    run_robotics_slam_benchmark, run_robotics_vla_control_benchmark, run_video_codec_compression_benchmark,
     run_vision_patch_multimodal_benchmark,
     run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo, AudioCodecMlReport,
     CompressLzBenchReport, ConfidentialAiTeeMlReport, DspRadarBenchReport, Ef21GradCompressMlReport, FinHftBenchReport,
     GenomeAlignBenchReport, GraphGnnBenchReport,
     HardwareTrainMode,
     MlRealityResult,
-    PqcKyberKemBenchReport, RagVectorRetrievalReport, RoboticsVlaControlReport, SpecDecodeMlReport,
+    PqcKyberKemBenchReport, RagVectorRetrievalReport, RoboticsSlamBenchReport, RoboticsVlaControlReport, SpecDecodeMlReport,
     SsmMambaMlReport, VideoCodecBenchReport, VisionPatchMlReport,
 };
 pub use real_scale_bench::{run_real_100m_streaming_benchmark, RealHostStreamingRow};

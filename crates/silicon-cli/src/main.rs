@@ -9,6 +9,7 @@ use silicon_cpu::{
     emit_logwave_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
     emit_omega3d_sv_package, emit_pagemmu_sv_package, emit_pqc_kyber_sv_package,
     emit_rag_vector_sv_package,
+    emit_robotics_slam_sv_package,
     emit_robotics_vla_sv_package,
     emit_rope_qk_sv_package,
     emit_security_tee_sv_package, emit_simgrid_sv_package, emit_soc_ctrl_sv_package,
@@ -18,6 +19,7 @@ use silicon_cpu::{
     emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, format_scaling_table,
     program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
+    prove_brief_illumination_invariance_formal,
     prove_cordic_mag_d4_symmetry_formal, prove_dna_kmer_watson_crick_formal,
     prove_ef21_residual_conservation_formal, prove_gnn_agg4_permutation_invariance_formal,
     prove_grad_outer_csd8_formal,
@@ -39,6 +41,7 @@ use silicon_cpu::{
     run_18chiplet_dsp_radar_omnimodal_soc, run_19chiplet_genome_align_full_soc,
     run_20chiplet_pqc_kyber_full_soc, run_21chiplet_video_codec_full_soc,
     run_22chiplet_fin_hft_full_soc, run_23chiplet_compress_lz_full_soc,
+    run_24chiplet_robotics_slam_full_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline,
@@ -49,6 +52,7 @@ use silicon_cpu::{
     run_memphy_ecc_reliability_roofline, run_multichiplet_scaling_roofline,
     run_pagemmu_serving_roofline, run_physics_sim_benchmark, run_pqc_kyber_roofline,
     run_rag_vector_search_roofline,
+    run_robotics_slam_roofline,
     run_robotics_vla_control_roofline,
     run_security_tee_confidential_roofline, run_specdecode_roofline,
     run_ssm_mamba_1m_context_roofline, run_video_codec_roofline,
@@ -60,7 +64,7 @@ use silicon_cpu::{
     SiCoreGraphGnnTile,
     SiCoreHyperCim, SiCoreHyperTrain3D,
     SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreOmega3D,
-    SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile, SiCoreResilientAi, SiCoreRoboticsVlaTile,
+    SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile, SiCoreResilientAi, SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile,
     SiCoreRoPEQKTile, SiCoreSecurityTeeTile,
     SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile, SiCoreSparseRouter,
     SiCoreSpecDecodeTile, SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile,
@@ -73,7 +77,7 @@ use silicon_llm::{
     run_ef21_ternary_grad_compress_benchmark, run_fin_hft_market_benchmark, run_genome_align_benchmark, run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
     run_ml_reality_benchmark, run_pqc_kyber_kem_benchmark, run_rag_vector_retrieval_benchmark,
-    run_real_100m_streaming_benchmark, run_robotics_vla_control_benchmark,
+    run_real_100m_streaming_benchmark, run_robotics_slam_benchmark, run_robotics_vla_control_benchmark,
     run_video_codec_compression_benchmark, run_vision_patch_multimodal_benchmark, run_workload_driven_chip_design,
     run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
     train_and_verify_on_silicon_with_data, HardwareTrainMode, DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
@@ -139,6 +143,7 @@ fn main() {
         "video-codec" | "video" | "av1" => cmd_video_codec_bench(rest),
         "fin-hft" | "hft" | "lob" => cmd_fin_hft_bench(rest),
         "compress-lz" | "zstd" | "lz77" => cmd_compress_lz_bench(rest),
+        "robotics-slam" | "slam" | "vio" => cmd_robotics_slam_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1453,6 +1458,34 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "robotics-slam" | "slam" | "vio" => {
+            let mut b = CircuitBuilder::new("ROBOTICS_SLAM_ORB_RANSAC_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let bank_we = b.input("bank_we");
+            let bank_slot = b.input_bus::<2>("bank_slot");
+            let bank_desc = b.input_bus::<8>("bank_desc");
+            let query_desc = b.input_bus::<8>("query_desc");
+            let ratio_m = b.input_bus::<3>("ratio_m");
+            let dx = std::array::from_fn(|k| b.input_bus::<8>(&format!("dx{k}")));
+            let dy = std::array::from_fn(|k| b.input_bus::<8>(&format!("dy{k}")));
+            let hx = b.input_bus::<8>("hx");
+            let hy = b.input_bus::<8>("hy");
+            let tol = b.input_bus::<8>("tol");
+            let om = OrbHammingMatch4::wire(
+                &mut b, clk, rst_n, en, bank_we, bank_slot, bank_desc, query_desc, ratio_m,
+            );
+            let rn = RansacInlierVote4::wire(&mut b, clk, rst_n, en, dx, dy, hx, hy, tol);
+            b.output_bus("bid_q", om.best_id_q);
+            b.output_bus("b1d_q", om.best1_dist_q);
+            b.output_bus("b2d_q", om.best2_dist_q);
+            b.output("rpass_q", om.ratio_pass_q);
+            b.output_bus("imask_q", rn.inlier_mask_q);
+            b.output_bus("icnt_q", rn.inlier_cnt_q);
+            b.output("pval_q", rn.pose_valid_q);
+            b.build()
+        }
         "compress-lz" | "zstd" | "lz77" => {
             let mut b = CircuitBuilder::new("COMPRESS_LZ_ZIGZAG_CRC16_130NM");
             let clk = b.input("clk");
@@ -6671,6 +6704,170 @@ fn cmd_compress_lz_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("compress_lz_130nm_ngspice.cir"), spice_deck)
         .expect("Write compress_lz ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_robotics_slam_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-RoboticsSlamTile: 0-MUL BRIEF8 + ORB HAMMING4 + RANSAC4 + 24-CHIPLET 750K+ (3/4 MILLION!) SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreRoboticsSlamTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreRoboticsSlamTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, desc, orb, ransac) = chip.verify_end_to_end_robotics_slam();
+    let pa = [180u8, 40, 150, 30, 20, 190, 50, 210];
+    let pb = [60u8, 120, 90, 140, 110, 80, 160, 100];
+    let rt_br = ce_silicon_rt::brief_desc8_hw(pa, pb, 40);
+    let rt_om = ce_silicon_rt::orb_hamming_match4_hw([0x00, 0xA4, 0xFF, 0x55], rt_br.0, 2);
+    let rt_rn = ce_silicon_rt::ransac_inlier4_hw([12, 10, -45, 11], [-6, -5, 30, -7], 11, -6, 4);
+    let rt_ok = rt_br.0 == desc && rt_om == orb && rt_rn == ransac;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-RoboticsSlamTile`, 0 Multipliers / 0 FPUs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : RoboticsSlam=[{}] | RT Parity=[{}] | BRIEF={:#04X} | ORB slot={} d1={} d2={} ratio={} | RANSAC mask={:#06b} cnt={} valid={}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        desc, orb.0, orb.1, orb.2, orb.3, ransac.0, ransac.1, ransac.2
+    );
+
+    println!();
+    println!("  [2/7] LIVE 24-CHIPLET 750,000+ REAL-MOSFET (3/4 MILLION!) COMPLETE FULL-SOC PIPELINE:");
+    let soc24 = run_24chiplet_robotics_slam_full_soc();
+    println!(
+        "    Chiplets : RoboticsSlam({}T) + 23-Chiplet SoC({}T) = {} REAL MOSFETS (>750K!, 0 Multipliers!)",
+        soc24.robotics_slam_mosfets, soc24.twenty_three_chiplet_mosfets, soc24.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : BRIEF={:#04X} ORB={:?} RANSAC={:?} | Full24=[{}] ({:.1} ms)",
+        soc24.brief_desc, soc24.orb_match, soc24.ransac_res,
+        if soc24.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc24.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT ILLUMINATION-INVARIANCE PROOF (`BRIEF(a+c,b+c)==BRIEF(a,b)`, 4,096 States):");
+    let fp = prove_brief_illumination_invariance_formal();
+    println!(
+        "    SAT Proof: LuxInvar=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Bias-Leak Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.pa[0], 180);
+        s.set_bus_all(chip.pb[0], 60);
+        s.set_bus_all(chip.hx, 11);
+        s.set_bus_all(chip.tol, 4);
+    });
+    println!(
+        "    Speed    : {} parallel RoboticsSlamTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED DRONE / HUMANOID / XR SPATIAL-SLAM ROOFLINE (0 Violations):");
+    println!(
+        "    {:<48} | {:>8} | {:>10} | {:>7} | {:>4}",
+        "Autonomous Visual-Inertial SLAM Tier", "FPS", "Keypoints", "Tile W", "Laws"
+    );
+    println!("    {}", "-".repeat(88));
+    for row in run_robotics_slam_roofline() {
+        println!(
+            "    {:<48} | {:>5.0} Hz | {:>10} | {:>6.2}W | {:>4}",
+            row.deployment_tier,
+            row.slam_fps,
+            row.keypoints_per_frame,
+            row.slam_tile_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL-PHYSICS 64-FRAME DRONE 2D VIO-SLAM BENCHMARK (±30 Lux + 25% Dynamic Outliers):");
+    let frames = if args.iter().any(|a| a == "--steps") { opts.steps } else { 64 };
+    let sr = run_robotics_slam_benchmark(frames);
+    println!(
+        "    SlamBench: {} frames ({:.3}s) | LuxStab={:.1}% | OutlierRej={:.1}% | Drift {:.1}px -> {:.1}px ({:.1}x cut!) | Gate=[{}]",
+        sr.frames,
+        sr.wall_sec,
+        sr.brief_lux_stability_pct,
+        sr.outlier_reject_pct,
+        sr.naive_drift_px,
+        sr.slam_drift_px,
+        sr.drift_reduction_x,
+        if sr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_robotics_slam".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_robotics_slam dir");
+    let sv = emit_robotics_slam_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write robotics_slam SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("robotics_slam_130nm_ngspice.cir"), spice_deck)
+        .expect("Write robotics_slam ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }

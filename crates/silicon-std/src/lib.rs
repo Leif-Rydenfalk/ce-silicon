@@ -24,6 +24,7 @@ pub mod l5_pagemmu;
 pub mod l5_pqc_kyber;
 pub mod l5_rag_vector;
 pub mod l5_resilient;
+pub mod l5_robotics_slam;
 pub mod l5_robotics_vla;
 pub mod l5_rope_qk;
 pub mod l5_scalable;
@@ -64,6 +65,7 @@ pub mod prelude {
     pub use crate::l5_pqc_kyber::*;
     pub use crate::l5_rag_vector::*;
     pub use crate::l5_resilient::*;
+    pub use crate::l5_robotics_slam::*;
     pub use crate::l5_robotics_vla::*;
     pub use crate::l5_rope_qk::*;
     pub use crate::l5_scalable::*;
