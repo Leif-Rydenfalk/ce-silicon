@@ -1,6 +1,5 @@
 `timescale 1ns/1ps
-// Zero-Multiplier Ternary 1.58-Bit Compute-In-Memory Processing Element (`w in {-1, 0, +1}`)
-// Verified clean under Verilator 5.054 (-Wall), Icarus Verilog 13.0, and Yosys 0.71 (synth_xilinx)
+// Zero-Multiplier Ternary 1.58-Bit Compute-In-Memory Processing Element (v2: single-adder 4+4 CSel + parallel +-1 upper byte)
 module cim_ternary_pe (
     input  logic               clk,
     input  logic               rst_n,
@@ -13,22 +12,28 @@ module cim_ternary_pe (
     output logic signed [7:0]  act_out,
     output logic signed [15:0] psum_out
 );
-    logic [1:0]         weight_q;
-    logic signed [15:0] act_ext;
-    logic signed [15:0] term;
-    logic signed [15:0] acc16;
+    logic [1:0] weight_q;
 
-    assign act_ext = {{8{act_in[7]}}, act_in};
-    always_comb begin
-        if (!weight_q[0]) begin
-            term = 16'sd0;       // Zero-weight gating: ZERO arithmetic switching!
-        end else if (weight_q[1]) begin
-            term = -act_ext;     // w = -1 (zero multiplier!)
-        end else begin
-            term = act_ext;      // w = +1 (zero multiplier!)
-        end
-    end
-    assign acc16 = psum_in + term;
+    wire       active = weight_q[0] & ~pe_dead;
+    wire       sub    = weight_q[1];
+    wire [7:0] b_lo   = act_in ^ {8{sub}};
+    wire       hi_neg = act_in[7] ^ sub;
+
+    // 4+4 Carry-Select lower byte: psum_in[7:0] + b_lo + sub
+    wire [4:0] lo0    = {1'b0, psum_in[3:0]} + {1'b0, b_lo[3:0]} + {4'b0, sub};
+    wire [4:0] hi_c0  = {1'b0, psum_in[7:4]} + {1'b0, b_lo[7:4]};
+    wire [4:0] hi_c1  = {1'b0, psum_in[7:4]} + {1'b0, b_lo[7:4]} + 5'd1;
+    wire [3:0] sum_m  = lo0[4] ? hi_c1[3:0] : hi_c0[3:0];
+    wire       cout7  = lo0[4] ? hi_c1[4]   : hi_c0[4];
+
+    // Parallel upper-byte increment/decrement (exact: unchanged, +1, or -1)
+    wire [7:0] up_p1  = psum_in[15:8] + 8'd1;
+    wire [7:0] up_m1  = psum_in[15:8] - 8'd1;
+    wire [7:0] sum_hi = (~hi_neg &  cout7) ? up_p1 :
+                        ( hi_neg & ~cout7) ? up_m1 :
+                                             psum_in[15:8];
+
+    wire signed [15:0] next_psum = active ? $signed({sum_hi, sum_m, lo0[3:0]}) : psum_in;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -38,7 +43,7 @@ module cim_ternary_pe (
         end else if (en) begin
             if (load_w) weight_q <= w_in;
             act_out  <= act_in;
-            psum_out <= pe_dead ? psum_in : acc16;
+            psum_out <= next_psum;
         end
     end
 endmodule
