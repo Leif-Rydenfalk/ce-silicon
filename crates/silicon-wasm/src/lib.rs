@@ -8,7 +8,7 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreBioBciTile, SiCoreClusterOpticTile,
     SiCoreCompressLzTile, SiCoreEdge30,
-    SiCoreDspRadarTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreQuantumQecTile, SiCoreRagVectorTile,
+    SiCoreDspRadarTile, SiCoreEvMotorFocTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreQuantumQecTile, SiCoreRagVectorTile,
     SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile, SiCoreRoPEQKTile, SiCoreSatGnssTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSqlOlapsTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVideoCodecTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
@@ -64,6 +64,7 @@ enum ActiveChip {
     QuantumQec(SiCoreQuantumQecTile),
     BioBci(SiCoreBioBciTile),
     SatGnss(SiCoreSatGnssTile),
+    EvMotorFoc(SiCoreEvMotorFocTile),
 }
 
 struct SignOffWasmApp {
@@ -148,7 +149,8 @@ impl SignOffWasmApp {
             38 => ActiveChip::SqlOlap(SiCoreSqlOlapsTile::build()),
             39 => ActiveChip::QuantumQec(SiCoreQuantumQecTile::build()),
             40 => ActiveChip::BioBci(SiCoreBioBciTile::build()),
-            _ => ActiveChip::SatGnss(SiCoreSatGnssTile::build()),
+            41 => ActiveChip::SatGnss(SiCoreSatGnssTile::build()),
+            _ => ActiveChip::EvMotorFoc(SiCoreEvMotorFocTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -194,6 +196,7 @@ impl SignOffWasmApp {
             ActiveChip::QuantumQec(q) => (&q.circuit, q.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::BioBci(b) => (&b.circuit, b.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::SatGnss(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::EvMotorFoc(f) => (&f.circuit, f.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -289,6 +292,7 @@ impl SignOffWasmApp {
             ActiveChip::QuantumQec(q) => &q.circuit,
             ActiveChip::BioBci(b) => &b.circuit,
             ActiveChip::SatGnss(g) => &g.circuit,
+            ActiveChip::EvMotorFoc(f) => &f.circuit,
         }
     }
 
@@ -879,6 +883,17 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(sg.clk);
                 }
+                ActiveChip::EvMotorFoc(ev) => {
+                    self.sim.set_input(ev.en, true);
+                    self.sim.set_bus(ev.ia, (40u8.wrapping_add(s & 15)) as u64);
+                    self.sim.set_bus(ev.ib, (20u8.wrapping_add((s >> 2) & 15)) as u64);
+                    self.sim.set_bus(ev.oct, (s & 7) as u64);
+                    self.sim.set_bus(ev.pwm_cnt, (s.wrapping_mul(17)) as u64);
+                    self.sim.set_input(ev.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(ev.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(ev.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -939,7 +954,8 @@ impl SignOffWasmApp {
             38 => 56.0, // SiCore-SqlOlapsTile 0-Mul SQL Filter4 + BitonicSort4 + GroupByAgg4
             39 => 64.0, // SiCore-QuantumQecTile 0-Mul Dual [[9,1,3]] Surface-Code QEC + Lattice Surgery
             40 => 48.0, // SiCore-BioBciTile 0-Mul HaarLift4 + 4-ch NEO-L1 Spike + 2D Motor-Intent BCI
-            _ => 64.0,  // SiCore-SatGnssTile 0-Mul PRN Gold-Code8 + Costas PLL + 4-State Viterbi ACS
+            41 => 64.0, // SiCore-SatGnssTile 0-Mul PRN Gold-Code8 + Costas PLL + 4-State Viterbi ACS
+            _ => 56.0,  // SiCore-EvMotorFocTile 0-Mul Clarke/Park + PI + SVPWM + ISO-26262 Safety
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1690,6 +1706,21 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_bus(sg.lock_thr, 100);
             sim.set_input(sg.vit_init_en, true);
             sim.set_input(sg.en, true);
+            sim.settle();
+        }
+        ActiveChip::EvMotorFoc(ev) => {
+            sim.set_input(ev.clk, false);
+            sim.set_input(ev.rst_n, false);
+            sim.set_input(ev.en, false);
+            sim.set_input(ev.sram_we, false);
+            sim.settle();
+            sim.clock_tick(ev.clk);
+            sim.set_input(ev.rst_n, true);
+            sim.set_bus(ev.id_ref, 0);
+            sim.set_bus(ev.iq_ref, 60);
+            sim.set_bus(ev.i_max, 90);
+            sim.set_input(ev.desat_trip_n, true);
+            sim.set_input(ev.en, true);
             sim.settle();
         }
     }

@@ -1862,6 +1862,76 @@ pub const fn viterbi_acs4_hw(pm: [u8; 4], rx0: u8, rx1: u8) -> ([u8; 4], u8, u8)
     ([m0, m1, m2, m3], surv, best)
 }
 
+#[inline(always)]
+const fn sat_i8_rt(v: i16) -> i8 {
+    if v > 127 { 127 } else if v < -128 { -128 } else { v as i8 }
+}
+
+/// Hardware `ClarkeParkZeroMul` (`SiCore-EvMotorFocTile`, 0-mul Clarke + 8-octant Park!).
+#[inline(always)]
+pub const fn clarke_park_zeromul_hw(ia: i8, ib: i8, oct: u8) -> (i8, i8, i8, i8) {
+    let sum_ab = (ia as i16) + ((ib as i16) << 1);
+    let ibeta = sat_i8_rt((sum_ab >> 1) + (sum_ab >> 4) + (sum_ab >> 6));
+    let (a, b) = (ia as i16, ibeta as i16);
+    let (d0, q0) = if (oct & 1) != 0 {
+        let sd = a + b;
+        let sq = b - a;
+        (sat_i8_rt((sd >> 1) + (sd >> 2) - (sd >> 5)), sat_i8_rt((sq >> 1) + (sq >> 2) - (sq >> 5)))
+    } else {
+        (ia, ibeta)
+    };
+    let (d1, q1) = if (oct & 2) != 0 { (q0, sat_i8_rt(-(d0 as i16))) } else { (d0, q0) };
+    let (id, iq) = if (oct & 4) != 0 { (sat_i8_rt(-(d1 as i16)), sat_i8_rt(-(q1 as i16))) } else { (d1, q1) };
+    (ia, ibeta, id, iq)
+}
+
+/// Hardware `FocPiCtrl2` step (`SiCore-EvMotorFocTile`, dual-axis shift-add PI!).
+#[inline(always)]
+pub const fn foc_pi_step_hw(id: i8, iq: i8, id_ref: i8, iq_ref: i8, int_d: i8, int_q: i8) -> (i8, i8, i8, i8) {
+    let ed = (id_ref as i16) - (id as i16);
+    let eq = (iq_ref as i16) - (iq as i16);
+    let nd = sat_i8_rt((int_d as i16) + (ed >> 3));
+    let nq = sat_i8_rt((int_q as i16) + (eq >> 3));
+    (sat_i8_rt(ed + (nd as i16)), sat_i8_rt(eq + (nq as i16)), nd, nq)
+}
+
+/// Hardware `SvpwmSafetyBridge` (`SiCore-EvMotorFocTile`, SVPWM + ISO-26262 safety trip!).
+#[inline(always)]
+pub const fn svpwm_safety_hw(
+    va: i8,
+    vb: i8,
+    pwm_cnt: u8,
+    ia: i8,
+    ib: i8,
+    i_max: u8,
+    dt: bool,
+    desat_n: bool,
+) -> ([u8; 3], u8, u8, bool) {
+    let a = va as i16;
+    let b_t = ((vb as i16) >> 1) + ((vb as i16) >> 2) + ((vb as i16) >> 3);
+    let b = -(a >> 1) + b_t;
+    let c = -(a >> 1) - b_t;
+    let mn01 = if a <= b { a } else { b };
+    let vmin = if mn01 <= c { mn01 } else { c };
+    let mx01 = if a >= b { a } else { b };
+    let vmax = if mx01 >= c { mx01 } else { c };
+    let voff = (vmin + vmax) >> 1;
+    let sda = 128 + (a - voff);
+    let sdb = 128 + (b - voff);
+    let sdc = 128 + (c - voff);
+    let da = if sda > 255 { 255 } else if sda < 0 { 0 } else { sda as u8 };
+    let db = if sdb > 255 { 255 } else if sdb < 0 { 0 } else { sdb as u8 };
+    let dc = if sdc > 255 { 255 } else if sdc < 0 { 0 } else { sdc as u8 };
+    let ic_a = ((ia as i16) + (ib as i16)).unsigned_abs();
+    let abs_c = if ic_a > 255 { 255u8 } else { ic_a as u8 };
+    let trip = ia.unsigned_abs() > i_max || ib.unsigned_abs() > i_max || abs_c > i_max || !desat_n;
+    let allow = !trip && !dt;
+    let (ra, rb, rc) = (da > pwm_cnt, db > pwm_cnt, dc > pwm_cnt);
+    let ghi = if allow { (ra as u8) | ((rb as u8) << 1) | ((rc as u8) << 2) } else { 0 };
+    let glo = if allow { ((!ra) as u8) | (((!rb) as u8) << 1) | (((!rc) as u8) << 2) } else { 0 };
+    ([da, db, dc], ghi, glo, trip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2116,5 +2186,11 @@ mod tests {
         assert_eq!(prn_correlator8_hw(rxv, prn, prn.rotate_left(1), prn.rotate_right(1), 100), (160, 0, true));
         assert_eq!(costas_step8_hw(-60, -16, 0, 0), (16, 2, 10, true, false));
         assert_eq!(viterbi_acs4_hw([0, 64, 64, 64], 14, 15), ([29, 78, 1, 78], 0b0010, 2));
+
+        // Verify SiCore-EvMotorFocTile runtime parity (Clarke/Park + PI + SVPWM ISO-26262 Safety)
+        assert_eq!(clarke_park_zeromul_hw(40, 20, 1), (40, 46, 62, 4));
+        assert_eq!(foc_pi_step_hw(62, 4, 0, 60, 0, 0), (-70, 63, -8, 7));
+        assert_eq!(svpwm_safety_hw(-70, 63, 128, 40, 20, 90, false, true), ([49, 207, 101], 0b010, 0b101, false));
+        assert_eq!(svpwm_safety_hw(-70, 63, 128, 60, 50, 90, false, true).3, true);
     }
 }

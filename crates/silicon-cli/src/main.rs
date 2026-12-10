@@ -18,12 +18,12 @@ use silicon_cpu::{
     emit_sql_olap_sv_package,
     emit_ssm_mamba_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
     emit_video_codec_sv_package, emit_vision_patch_sv_package, emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package,
-    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, export_bio_bci_verilog, export_quantum_qec_verilog, export_sat_gnss_verilog, format_scaling_table,
+    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, export_bio_bci_verilog, export_ev_motor_foc_verilog, export_quantum_qec_verilog, export_sat_gnss_verilog, format_scaling_table,
     program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
     prove_bio_bci_haar_formal, prove_bitonic_sort4_formal, prove_brief_illumination_invariance_formal,
     prove_cordic_mag_d4_symmetry_formal, prove_dna_kmer_watson_crick_formal,
-    prove_ef21_residual_conservation_formal, prove_gnn_agg4_permutation_invariance_formal,
+    prove_ef21_residual_conservation_formal, prove_ev_motor_foc_safety_formal, prove_gnn_agg4_permutation_invariance_formal,
     prove_grad_outer_csd8_formal,
     prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
     prove_hamming16_metric_space_formal, prove_ipv4_csum_rfc1071_formal, prove_ntt_butterfly257_bijection_formal,
@@ -48,12 +48,13 @@ use silicon_cpu::{
     run_27chiplet_quantum_qec_full_soc,
     run_28chiplet_bio_bci_full_soc,
     run_29chiplet_sat_gnss_full_soc,
+    run_30chiplet_ev_motor_foc_full_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline, run_bio_bci_roofline,
     run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
     run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline, run_compress_lz_roofline, run_dsp_radar_roofline,
-    run_fin_hft_roofline, run_genome_align_roofline, run_graph_gnn_roofline,
+    run_fin_hft_roofline, run_ev_motor_foc_roofline, run_genome_align_roofline, run_graph_gnn_roofline,
     run_graphics_gpu_benchmark, run_kvcompress_context_roofline,
     run_memphy_ecc_reliability_roofline, run_multichiplet_scaling_roofline, run_net_packet_roofline,
     run_pagemmu_serving_roofline, run_physics_sim_benchmark, run_pqc_kyber_roofline,
@@ -67,7 +68,7 @@ use silicon_cpu::{
     AiChipScalar32, AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip,
     MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
     SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreBioBciTile, SiCoreClusterOpticTile, SiCoreCompressLzTile, SiCoreDspRadarTile,
-    SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGfx3D,
+    SiCoreFinHftTile, SiCoreEvMotorFocTile, SiCoreGenomeAlignTile, SiCoreGfx3D,
     SiCoreGraphGnnTile,
     SiCoreHyperCim, SiCoreHyperTrain3D,
     SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCoreOmega3D,
@@ -81,7 +82,7 @@ use silicon_cpu::{
 use silicon_llm::{
     run_audio_codec_speech_benchmark, run_bio_bci_benchmark, run_compress_lz_benchmark, run_confidential_ai_tee_benchmark,
     run_dsp_radar_cfar_benchmark,
-    run_ef21_ternary_grad_compress_benchmark, run_fin_hft_market_benchmark, run_genome_align_benchmark, run_graph_gnn_classification_benchmark,
+    run_ef21_ternary_grad_compress_benchmark, run_ev_motor_foc_benchmark, run_fin_hft_market_benchmark, run_genome_align_benchmark, run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
     run_ml_reality_benchmark, run_net_packet_benchmark, run_pqc_kyber_kem_benchmark,
     run_quantum_qec_benchmark, run_rag_vector_retrieval_benchmark,
@@ -157,6 +158,7 @@ fn main() {
         "quantum-qec" | "qec" | "surface-code" => cmd_quantum_qec_bench(rest),
         "bio-bci" | "bci" | "neuralink" => cmd_bio_bci_bench(rest),
         "sat-gnss" | "gnss" | "starlink" | "viterbi" => cmd_sat_gnss_bench(rest),
+        "ev-foc" | "foc" | "svpwm" | "motor" => cmd_ev_motor_foc_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1471,6 +1473,28 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "ev-foc" | "foc" | "svpwm" | "motor" => {
+            let mut b = CircuitBuilder::new("EV_MOTOR_FOC_SVPWM_SAFE_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let va = b.input_bus::<8>("va");
+            let vb = b.input_bus::<8>("vb");
+            let pwm_cnt = b.input_bus::<8>("pwm_cnt");
+            let ia = b.input_bus::<8>("ia");
+            let ib = b.input_bus::<8>("ib");
+            let i_max = b.input_bus::<8>("i_max");
+            let dt = b.input("dt");
+            let desat_n = b.input("desat_n");
+            let sv = SvpwmSafetyBridge::wire(&mut b, clk, rst_n, en, va, vb, pwm_cnt, ia, ib, i_max, dt, desat_n);
+            b.output_bus("da_q", sv.duty_a_q);
+            b.output_bus("db_q", sv.duty_b_q);
+            b.output_bus("dc_q", sv.duty_c_q);
+            b.output_bus("ghi_q", sv.gate_hi_q);
+            b.output_bus("glo_q", sv.gate_lo_q);
+            b.output("trip_q", sv.fault_trip_q);
+            b.build()
+        }
         "sat-gnss" | "gnss" | "starlink" | "viterbi" => {
             let mut b = CircuitBuilder::new("SAT_GNSS_COSTAS_VITERBI4_130NM");
             let clk = b.input("clk");
@@ -7816,6 +7840,171 @@ fn cmd_sat_gnss_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("sat_gnss_130nm_ngspice.cir"), spice_deck)
         .expect("Write sat_gnss ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_ev_motor_foc_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-EvMotorFocTile: 0-MUL CLARKE/PARK + FOC PI + SVPWM ISO-26262 + 30-CHIPLET 870K+ SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreEvMotorFocTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreEvMotorFocTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, dq, vdq, duties, ght) = chip.verify_end_to_end_ev_motor_foc();
+    let rt_cp = ce_silicon_rt::clarke_park_zeromul_hw(40, 20, 1);
+    let rt_pi = ce_silicon_rt::foc_pi_step_hw(rt_cp.2, rt_cp.3, 0, 60, 0, 0);
+    let rt_sv = ce_silicon_rt::svpwm_safety_hw(rt_pi.0, rt_pi.1, 128, 40, 20, 90, false, true);
+    let rt_ok = (rt_cp.2, rt_cp.3) == dq && (rt_pi.0, rt_pi.1) == vdq && rt_sv.0 == duties && rt_sv.1 == ght.0 && rt_sv.2 == ght.1;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-EvMotorFocTile`, 0 Multipliers / 0 FPUs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : EvMotorFoc=[{}] | RT Parity=[{}] | DQ=({},{}) | Vdq=({},{}) | SVPWM={:?} | Gates=({:#05b},{:#05b}) | OC_Trip=[{}]",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        dq.0, dq.1, vdq.0, vdq.1, duties, ght.0, ght.1, ght.2
+    );
+
+    println!();
+    println!("  [2/7] LIVE 30-CHIPLET 870,000+ REAL-MOSFET COMPLETE FULL-SOC PIPELINE:");
+    let soc30 = run_30chiplet_ev_motor_foc_full_soc();
+    println!(
+        "    Chiplets : EvMotorFoc({}T) + 29-Chiplet SoC({}T) = {} REAL MOSFETS (30 CHIPLETS!, 0 Multipliers!)",
+        soc30.ev_foc_mosfets, soc30.twenty_nine_chiplet_mosfets, soc30.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : DQ={:?} Vdq={:?} SVPWM={:?} | Full30=[{}] ({:.1} ms)",
+        soc30.clarke_park_dq,
+        soc30.pi_vd_vq,
+        soc30.svpwm_duties,
+        if soc30.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc30.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT ISO-26262 ASIL-D SHOOT-THROUGH & TRIP PROOF (All 4,096 States):");
+    let fp = prove_ev_motor_foc_safety_formal();
+    println!(
+        "    SAT Proof: Iso26262Safe=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | ShootThrough Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.ia, 40);
+        s.set_bus_all(chip.ib, 20);
+        s.set_bus_all(chip.iq_ref, 60);
+        s.set_bus_all(chip.i_max, 90);
+        s.set_input_all(chip.desat_trip_n, true);
+    });
+    println!(
+        "    Speed    : {} parallel EvMotorFocTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED EV / HUMANOID / DRONE FOC ROOFLINE (0 Violations):");
+    println!(
+        "    {:46} | {:>10} | {:>8} | {:>7} | Laws",
+        "EV / Humanoid / Drone FOC Deployment Tier", "PWM Freq", "Axes", "Tile W"
+    );
+    println!("    {}", "-".repeat(90));
+    for row in run_ev_motor_foc_roofline() {
+        println!(
+            "    {:46} | {:>6.1} kHz | {:>8} | {:>6.2}W | {}",
+            row.deployment_tier,
+            row.pwm_freq_khz,
+            row.control_axes,
+            row.foc_tile_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL-PHYSICS 256-TICK 3-PHASE PMSM CLOSED-LOOP FOC & ISO-26262 BENCHMARK:");
+    let ticks = if args.iter().any(|a| a == "--steps") { opts.steps } else { 256 };
+    let fr = run_ev_motor_foc_benchmark(ticks);
+    println!(
+        "    FocBench : {} ticks ({:.3}s) | |Id_err|={:.2} |Iq_err|={:.2} | Faults={}/{} Blocked | ShootThrough={} | Gate=[{}]",
+        fr.total_ticks,
+        fr.wall_sec,
+        fr.final_id_err,
+        fr.final_iq_err,
+        fr.faults_blocked,
+        fr.faults_injected,
+        fr.shoot_through_events,
+        if fr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_ev_motor_foc".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_ev_motor_foc dir");
+    let sv = export_ev_motor_foc_verilog();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write ev_motor_foc SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("ev_motor_foc_130nm_ngspice.cir"), spice_deck)
+        .expect("Write ev_motor_foc ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }
