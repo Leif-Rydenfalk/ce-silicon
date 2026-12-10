@@ -11,7 +11,7 @@ use silicon_cpu::{
     SiCoreDspRadarTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile,
     SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
-    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
+    SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVideoCodecTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
     SiCoreZeroMulNormBlock, SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_std::prelude::{HalfAdder, RippleAdder, or2};
@@ -55,6 +55,7 @@ enum ActiveChip {
     DspRadar(SiCoreDspRadarTile),
     GenomeAlign(SiCoreGenomeAlignTile),
     PqcKyber(SiCorePqcKyberTile),
+    VideoCodec(SiCoreVideoCodecTile),
 }
 
 struct SignOffWasmApp {
@@ -130,7 +131,8 @@ impl SignOffWasmApp {
             29 => ActiveChip::GraphGnn(SiCoreGraphGnnTile::build()),
             30 => ActiveChip::DspRadar(SiCoreDspRadarTile::build()),
             31 => ActiveChip::GenomeAlign(SiCoreGenomeAlignTile::build()),
-            _ => ActiveChip::PqcKyber(SiCorePqcKyberTile::build()),
+            32 => ActiveChip::PqcKyber(SiCorePqcKyberTile::build()),
+            _ => ActiveChip::VideoCodec(SiCoreVideoCodecTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -167,6 +169,7 @@ impl SignOffWasmApp {
             ActiveChip::DspRadar(d) => (&d.circuit, d.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::GenomeAlign(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::PqcKyber(p) => (&p.circuit, p.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::VideoCodec(v) => (&v.circuit, v.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -253,6 +256,7 @@ impl SignOffWasmApp {
             ActiveChip::DspRadar(d) => &d.circuit,
             ActiveChip::GenomeAlign(g) => &g.circuit,
             ActiveChip::PqcKyber(p) => &p.circuit,
+            ActiveChip::VideoCodec(v) => &v.circuit,
         }
     }
 
@@ -711,6 +715,22 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(pq.clk);
                 }
+                ActiveChip::VideoCodec(vc) => {
+                    self.sim.set_input(vc.en, true);
+                    for k in 0..4 {
+                        self.sim.set_bus(vc.cur_px[k], (96 + ((s.wrapping_add(k as u8 * 7)) & 31)) as u64);
+                    }
+                    self.sim.set_bus(vc.q_sh, ((s >> 2) & 3) as u64);
+                    self.sim.set_bus(vc.p1, 90);
+                    self.sim.set_bus(vc.p0, (92 + (s & 15)) as u64);
+                    self.sim.set_bus(vc.q0, (112 + ((s >> 1) & 15)) as u64);
+                    self.sim.set_bus(vc.q1, 122);
+                    self.sim.set_bus(vc.beta, 32);
+                    self.sim.set_input(vc.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(vc.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(vc.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -762,7 +782,8 @@ impl SignOffWasmApp {
             29 => 48.0, // SiCore-GraphGnnTile 0-Mul EdgeGate + S4-Invariant Agg4 + NodeUpdateRes4
             30 => 56.0, // SiCore-DspRadarTile 0-Mul 2xDopplerFIR4 + D4 IQ Envelope + CA-CFAR4
             31 => 64.0, // SiCore-GenomeAlignTile 0-Mul DNA k-mer + Smith-Waterman4 + Phred4
-            _ => 48.0,  // SiCore-PqcKyberTile 0-Mul Fermat Z_257 NTT/INTT + CBD2 + PolyComp1b
+            32 => 48.0, // SiCore-PqcKyberTile 0-Mul Fermat Z_257 NTT/INTT + CBD2 + PolyComp1b
+            _ => 64.0,  // SiCore-VideoCodecTile 0-Mul SAD ME4 + H264/AV1 C4 DCT + Deblock4
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1335,6 +1356,27 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_input(pq.rst_n, true);
             sim.set_input(pq.en, true);
             sim.set_input(pq.inv_mode, false);
+            sim.settle();
+        }
+        ActiveChip::VideoCodec(vc) => {
+            sim.set_input(vc.clk, false);
+            sim.set_input(vc.rst_n, false);
+            sim.set_input(vc.en, false);
+            sim.set_input(vc.ref_we, false);
+            sim.set_input(vc.sram_we, false);
+            sim.settle();
+            sim.clock_tick(vc.clk);
+            sim.set_input(vc.rst_n, true);
+            sim.set_input(vc.ref_we, true);
+            for (slot, row) in [[10u8, 20, 30, 40], [100, 110, 120, 130], [98, 115, 118, 132], [200, 210, 220, 230]].iter().enumerate() {
+                sim.set_bus(vc.ref_slot, slot as u64);
+                for k in 0..4 {
+                    sim.set_bus(vc.ref_in[k], row[k] as u64);
+                }
+                sim.clock_tick(vc.clk);
+            }
+            sim.set_input(vc.ref_we, false);
+            sim.set_input(vc.en, true);
             sim.settle();
         }
     }

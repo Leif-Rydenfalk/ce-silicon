@@ -1379,6 +1379,68 @@ pub const fn poly_compress1b4_hw(msg_bits: u8, noisy_c: [u16; 4]) -> ([u16; 4], 
     (enc, dec)
 }
 
+/// Hardware `SadMotionEst4x4` (`SiCore-VideoCodecTile`, 4-candidate L1 SAD motion estimator!).
+#[inline(always)]
+pub const fn sad_motion_est4_hw(cur: [u8; 4], bank: [[u8; 4]; 4]) -> (u8, u16, [i8; 4]) {
+    const fn sad4(a: [u8; 4], b: [u8; 4]) -> u16 {
+        let mut s = 0u16;
+        let mut i = 0;
+        while i < 4 {
+            s += if a[i] >= b[i] { (a[i] - b[i]) as u16 } else { (b[i] - a[i]) as u16 };
+            i += 1;
+        }
+        s
+    }
+    let (s0, s1, s2, s3) = (sad4(cur, bank[0]), sad4(cur, bank[1]), sad4(cur, bank[2]), sad4(cur, bank[3]));
+    let (v01, i01) = if s0 <= s1 { (s0, 0u8) } else { (s1, 1u8) };
+    let (v23, i23) = if s2 <= s3 { (s2, 2u8) } else { (s3, 3u8) };
+    let (bsad, bmv) = if v01 <= v23 { (v01, i01) } else { (v23, i23) };
+    let b = bank[bmv as usize];
+    let mut res = [0i8; 4];
+    let mut i = 0;
+    while i < 4 {
+        let d = (cur[i] as i16) - (b[i] as i16);
+        res[i] = if d > 127 { 127 } else if d < -128 { -128 } else { d as i8 };
+        i += 1;
+    }
+    (bmv, bsad, res)
+}
+
+/// Hardware `Dct4ZeroMul` (`SiCore-VideoCodecTile`, ITU-T H.264/AV1 4-point integer C_4 transform!).
+#[inline(always)]
+pub const fn dct4_zeromul_hw(x: [i8; 4], q_sh: u8) -> ([i8; 4], u8) {
+    let (x0, x1, x2, x3) = (x[0] as i16, x[1] as i16, x[2] as i16, x[3] as i16);
+    let (s03, d03, s12, d12) = (x0 + x3, x0 - x3, x1 + x2, x1 - x2);
+    let y = [s03 + s12, (d03 << 1) + d12, s03 - s12, d03 - (d12 << 1)];
+    let sh = 2 + (q_sh & 3);
+    let mut out = [0i8; 4];
+    let mut cbp = 0u8;
+    let mut k = 0;
+    while k < 4 {
+        let v = y[k] >> sh;
+        let c = if v > 127 { 127 } else if v < -128 { -128 } else { v as i8 };
+        out[k] = c;
+        if c != 0 { cbp |= 1 << k; }
+        k += 1;
+    }
+    (out, cbp)
+}
+
+/// Hardware `DeblockFilter4` (`SiCore-VideoCodecTile`, H.265/AV1 in-loop deblocking filter!).
+#[inline(always)]
+pub const fn deblock_filter4_hw(p1: u8, p0: u8, q0: u8, q1: u8, beta: u8) -> (u8, u8, bool) {
+    let diff = if p0 >= q0 { p0 - q0 } else { q0 - p0 };
+    if diff >= beta { return (p0, q0, false); }
+    let tc = (beta >> 2) as i16;
+    let d = (((q0 as i16 - p0 as i16) << 2) + (p1 as i16 - q1 as i16) + 4) >> 3;
+    let delta = if d > tc { tc } else if d < -tc { -tc } else { d };
+    let pf = (p0 as i16) + delta;
+    let qf = (q0 as i16) - delta;
+    let po = if pf > 255 { 255 } else if pf < 0 { 0 } else { pf as u8 };
+    let qo = if qf > 255 { 255 } else if qf < 0 { 0 } else { qf as u8 };
+    (po, qo, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1569,5 +1631,12 @@ mod tests {
         assert_eq!(ntt_butterfly257_hw(fu2, fv2, 7, true), (256, 129));
         assert_eq!(cbd2_sampler4_hw(0x3C96), [0, 0, 255, 2]);
         assert_eq!(poly_compress1b4_hw(0b1010, [12, 138, 240, 120]), ([0, 129, 0, 129], 0b1010));
+
+        // Verify SiCore-VideoCodecTile runtime parity (SAD ME4 + H264/AV1 C4 DCT + Deblock4)
+        let bank = [[10, 20, 30, 40], [100, 110, 120, 130], [98, 115, 118, 132], [200, 210, 220, 230]];
+        let (mv, sad, res) = sad_motion_est4_hw([104, 112, 122, 128], bank);
+        assert_eq!((mv, sad, res), (1, 10, [4, 2, 2, -2]));
+        assert_eq!(dct4_zeromul_hw(res, 0), ([1, 3, -1, 1], 0b1111));
+        assert_eq!(deblock_filter4_hw(90, 96, 116, 122, 32), (102, 110, true));
     }
 }

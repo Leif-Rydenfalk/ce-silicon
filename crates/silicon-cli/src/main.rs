@@ -14,7 +14,7 @@ use silicon_cpu::{
     emit_security_tee_sv_package, emit_simgrid_sv_package, emit_soc_ctrl_sv_package,
     emit_sparse_pod_tile_sv_package, emit_sparse_router_sv_package, emit_specdecode_sv_package,
     emit_ssm_mamba_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
-    emit_vision_patch_sv_package, emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package,
+    emit_video_codec_sv_package, emit_vision_patch_sv_package, emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package,
     emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, format_scaling_table,
     program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
@@ -24,7 +24,8 @@ use silicon_cpu::{
     prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
     prove_hamming16_metric_space_formal, prove_ntt_butterfly257_bijection_formal,
     prove_qk_csd_mul4x8_formal,
-    prove_rope2d_antipodal_symmetry_formal, prove_safety_torque_guard_formal,
+    prove_rope2d_antipodal_symmetry_formal, prove_sad4_metric_space_formal,
+    prove_safety_torque_guard_formal,
     prove_sat_res_add8_formal,
     prove_shift_decay_ssm_formal, prove_spec_prefix_commit4_formal,
     prove_speck_arx_bijection_formal, prove_temp_jitter_argmax_formal,
@@ -35,7 +36,7 @@ use silicon_cpu::{
     run_14chiplet_omnimodal_soc, run_15chiplet_embodied_omnimodal_soc,
     run_16chiplet_rag_omnimodal_soc, run_17chiplet_graph_gnn_omnimodal_soc,
     run_18chiplet_dsp_radar_omnimodal_soc, run_19chiplet_genome_align_full_soc,
-    run_20chiplet_pqc_kyber_full_soc,
+    run_20chiplet_pqc_kyber_full_soc, run_21chiplet_video_codec_full_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline,
@@ -48,7 +49,8 @@ use silicon_cpu::{
     run_rag_vector_search_roofline,
     run_robotics_vla_control_roofline,
     run_security_tee_confidential_roofline, run_specdecode_roofline,
-    run_ssm_mamba_1m_context_roofline, run_vision_patch_multimodal_roofline, AiChipInt8Tpu,
+    run_ssm_mamba_1m_context_roofline, run_video_codec_roofline,
+    run_vision_patch_multimodal_roofline, AiChipInt8Tpu,
     AiChipScalar32, AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip,
     MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
     SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreDspRadarTile,
@@ -60,7 +62,7 @@ use silicon_cpu::{
     SiCoreRoPEQKTile, SiCoreSecurityTeeTile,
     SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile, SiCoreSparseRouter,
     SiCoreSpecDecodeTile, SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile,
-    SiCoreVisionPatchTile, SiCoreXnorPop, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
+    SiCoreVideoCodecTile, SiCoreVisionPatchTile, SiCoreXnorPop, SiCoreZeroMulFabric4, SiCoreZeroMulNormBlock,
     SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_llm::{
@@ -69,7 +71,8 @@ use silicon_llm::{
     run_ef21_ternary_grad_compress_benchmark, run_genome_align_benchmark, run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
     run_ml_reality_benchmark, run_pqc_kyber_kem_benchmark, run_rag_vector_retrieval_benchmark,
-    run_real_100m_streaming_benchmark, run_robotics_vla_control_benchmark, run_vision_patch_multimodal_benchmark, run_workload_driven_chip_design,
+    run_real_100m_streaming_benchmark, run_robotics_vla_control_benchmark,
+    run_video_codec_compression_benchmark, run_vision_patch_multimodal_benchmark, run_workload_driven_chip_design,
     run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
     train_and_verify_on_silicon_with_data, HardwareTrainMode, DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
 };
@@ -131,6 +134,7 @@ fn main() {
         "dsp-radar" | "radar" | "cfar" => cmd_dsp_radar_bench(rest),
         "genome-align" | "genome" | "dna" => cmd_genome_align_bench(rest),
         "pqc-kyber" | "pqc" | "kyber" => cmd_pqc_kyber_bench(rest),
+        "video-codec" | "video" | "av1" => cmd_video_codec_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1445,6 +1449,29 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "video-codec" | "video" | "av1" => {
+            let mut b = CircuitBuilder::new("VIDEO_CODEC_DCT4_DEBLOCK_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let x = std::array::from_fn(|k| b.input_bus::<8>(&format!("x{k}")));
+            let q_sh = b.input_bus::<2>("q_sh");
+            let p1 = b.input_bus::<8>("p1");
+            let p0 = b.input_bus::<8>("p0");
+            let q0 = b.input_bus::<8>("q0");
+            let q1 = b.input_bus::<8>("q1");
+            let beta = b.input_bus::<8>("beta");
+            let dct = Dct4ZeroMul::wire(&mut b, clk, rst_n, en, x, q_sh);
+            let db = DeblockFilter4::wire(&mut b, clk, rst_n, en, p1, p0, q0, q1, beta);
+            for k in 0..4 {
+                b.output_bus(&format!("c{k}_q"), dct.coeff_q[k]);
+            }
+            b.output_bus("cbp_q", dct.cbp_mask_q);
+            b.output_bus("p0f_q", db.p0_filt_q);
+            b.output_bus("q0f_q", db.q0_filt_q);
+            b.output("flt_q", db.filtered_q);
+            b.build()
+        }
         "pqc-kyber" | "pqc" | "kyber" => {
             let mut b = CircuitBuilder::new("PQC_KYBER_NTT257_CBD2_130NM");
             let clk = b.input("clk");
@@ -6084,6 +6111,168 @@ fn cmd_pqc_kyber_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("pqc_kyber_130nm_ngspice.cir"), spice_deck)
         .expect("Write pqc_kyber ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_video_codec_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-VideoCodecTile: 0-MUL SAD ME4 + H264/AV1 C4 DCT + DEBLOCK4 + 21-CHIPLET 685K+ SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreVideoCodecTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreVideoCodecTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, mv_sad, dct, cbp, db) = chip.verify_end_to_end_video_codec();
+    let bank = [[10, 20, 30, 40], [100, 110, 120, 130], [98, 115, 118, 132], [200, 210, 220, 230]];
+    let (rmv, rsad, rres) = ce_silicon_rt::sad_motion_est4_hw([104, 112, 122, 128], bank);
+    let (rdct, rcbp) = ce_silicon_rt::dct4_zeromul_hw(rres, 0);
+    let rdb = ce_silicon_rt::deblock_filter4_hw(90, 96, 116, 122, 32);
+    let rt_ok = (rmv, rsad) == mv_sad && rdct == dct && rcbp == cbp && rdb == db;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-VideoCodecTile`, 0 Multipliers / 0 FPUs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : Video=[{}] | RT Parity=[{}] | MV={} SAD={} | C4={:?} CBP={:#06b} | Deblock={:?}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        mv_sad.0, mv_sad.1, dct, cbp, db
+    );
+
+    println!();
+    println!("  [2/7] LIVE 21-CHIPLET 685,000+ REAL-MOSFET COMPLETE FULL-SOC PIPELINE:");
+    let soc21 = run_21chiplet_video_codec_full_soc();
+    println!(
+        "    Chiplets : VideoCodec({}T) + 20-Chiplet SoC({}T) = {} REAL MOSFETS (>685K!, 0 Multipliers!)",
+        soc21.video_codec_mosfets, soc21.twenty_chiplet_mosfets, soc21.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : MV/SAD={:?} C4={:?} CBP={:#06b} Deblock={:?} | Full21=[{}] ({:.1} ms)",
+        soc21.best_mv_sad, soc21.dct_coeffs, soc21.cbp_mask, soc21.deblock_pq,
+        if soc21.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc21.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT L1 SAD METRIC-SPACE PROOF (Symmetry + Identity + Triangle Ineq, 4,096 Triples):");
+    let fp = prove_sad4_metric_space_formal();
+    println!(
+        "    SAT Proof: SadMetric=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Asym Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.cur_px[0], 104);
+        s.set_bus_all(chip.p0, 96);
+        s.set_bus_all(chip.q0, 116);
+        s.set_bus_all(chip.beta, 32);
+    });
+    println!(
+        "    Speed    : {} parallel VideoCodecTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED 4K/8K AV1 & H.265 VIDEO CODEC ROOFLINE (0 Violations):");
+    println!(
+        "    {:<50} | {:>10} | {:>9} | {:>6} | {:>4}",
+        "4K/8K AV1 / H.265 Video Encoding Deployment Tier", "4K60 Strm", "Frame Lat", "Tile W", "Laws"
+    );
+    println!("    {}", "-".repeat(92));
+    for row in run_video_codec_roofline() {
+        println!(
+            "    {:<50} | {:>8.0} x | {:>6.1} ms | {:>5.2}W | {:>4}",
+            row.deployment_tier,
+            row.streams_4k60,
+            row.frame_latency_ms,
+            row.codec_tile_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL 2-FRAME VIDEO COMPRESSION BENCHMARK (MC-SAD + H264/AV1 C4 DCT + Deblock4):");
+    let side = if args.iter().any(|a| a == "--steps") { opts.steps } else { 32 };
+    let vr = run_video_codec_compression_benchmark(side);
+    println!(
+        "    VidBench : {} px ({:.3}s) | Intra->Inter {:.1}x EnergyCut | Sparsity={:.1}% | PSNR={:.2} dB | DeblockMSE -{:.1}% | Gate=[{}]",
+        vr.frame_pixels,
+        vr.wall_sec,
+        vr.energy_reduction_x,
+        vr.zero_coeff_sparsity_pct,
+        vr.recon_psnr_db,
+        vr.deblock_edge_mse_cut_pct,
+        if vr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_video_codec".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_video_codec dir");
+    let sv = emit_video_codec_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write video_codec SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("video_codec_130nm_ngspice.cir"), spice_deck)
+        .expect("Write video_codec ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }
