@@ -1746,6 +1746,57 @@ pub const fn pauli_frame_step_hw(
     (nfx, nfz, lz, lx, lz ^ t_meas, lz ^ peer_lz)
 }
 
+/// Hardware `HaarWaveletDenoise4` (`SiCore-BioBciTile`, lossless integer lifting Haar + soft-threshold!).
+#[inline(always)]
+pub const fn haar_denoise4_hw(x: [i8; 4], thr: u8) -> (i8, i8, i16, i16, u8) {
+    let d0 = (x[1] as i16) - (x[0] as i16);
+    let s0 = ((x[0] as i16) + (d0 >> 1)) as i8;
+    let d1 = (x[3] as i16) - (x[2] as i16);
+    let s1 = ((x[2] as i16) + (d1 >> 1)) as i8;
+    let a0 = d0.unsigned_abs();
+    let a1 = d1.unsigned_abs();
+    let a0s = if a0 > 255 { 255u8 } else { a0 as u8 };
+    let a1s = if a1 > 255 { 255u8 } else { a1 as u8 };
+    (s0, s1, d0, d1, ((a0s >= thr) as u8) | (((a1s >= thr) as u8) << 1))
+}
+
+/// Hardware `NeoSpikeDetect4` single-channel L1-NEO spike energy (`|2*x1 - x0 - x2|` sat8!).
+#[inline(always)]
+pub const fn neo_l1_energy_hw(x_prev: i8, x_cur: i8, x_next: i8) -> u8 {
+    let v = (2 * (x_cur as i16)) - (x_prev as i16) - (x_next as i16);
+    let av = v.unsigned_abs();
+    if av > 255 { 255 } else { av as u8 }
+}
+
+/// Hardware `MotorIntentDec4` step (`SiCore-BioBciTile`, W2A1 leaky 2D cursor velocity + click!).
+#[inline(always)]
+pub const fn motor_intent4_step_hw(
+    vx: i8,
+    vy: i8,
+    spike_mask: u8,
+    wx: [u8; 4],
+    wy: [u8; 4],
+    click_thr: u8,
+) -> (i8, i8, bool) {
+    let mut dvx = 0i16;
+    let mut dvy = 0i16;
+    let mut cnt = 0u8;
+    let mut ch = 0;
+    while ch < 4 {
+        if ((spike_mask >> ch) & 1) != 0 {
+            dvx += match wx[ch] & 3 { 1 => 16, 2 => -16, 3 => 32, _ => 0 };
+            dvy += match wy[ch] & 3 { 1 => 16, 2 => -16, 3 => 32, _ => 0 };
+            cnt += 1;
+        }
+        ch += 1;
+    }
+    let nx = (vx as i16) - ((vx as i16) >> 2) + dvx;
+    let ny = (vy as i16) - ((vy as i16) >> 2) + dvy;
+    let svx = if nx > 127 { 127 } else if nx < -128 { -128 } else { nx as i8 };
+    let svy = if ny > 127 { 127 } else if ny < -128 { -128 } else { ny as i8 };
+    (svx, svy, cnt >= (click_thr & 7))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1988,5 +2039,10 @@ mod tests {
         assert_eq!((sz, sx), (0b0001, 0b1001));
         assert_eq!(mwpm_dec9_hw(sz, sz, sz ^ 0xF, sx, sx, sx ^ 0xF), (1 << 0, 1 << 5, false));
         assert_eq!(pauli_frame_step_hw(0, 0, 1 << 0, 1 << 5, true, false), (1 << 0, 1 << 5, true, false, false, true));
+
+        // Verify SiCore-BioBciTile runtime parity (HaarLift4 + NEO-L1 + MotorIntentDec4)
+        assert_eq!(haar_denoise4_hw([-10, 50, 12, 16], 30), (20, 14, 60, 4, 0b01));
+        assert_eq!(neo_l1_energy_hw(20, 90, 20), 140);
+        assert_eq!(motor_intent4_step_hw(0, 0, 0b0101, [1, 2, 0, 1], [0, 0, 1, 3], 2), (16, 16, true));
     }
 }

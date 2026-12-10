@@ -15,7 +15,7 @@
 pub mod ml_reality_bench;
 pub mod real_scale_bench;
 pub use ml_reality_bench::{
-    run_audio_codec_speech_benchmark, run_compress_lz_benchmark, run_confidential_ai_tee_benchmark,
+    run_audio_codec_speech_benchmark, run_bio_bci_benchmark, run_compress_lz_benchmark, run_confidential_ai_tee_benchmark,
     run_dsp_radar_cfar_benchmark,
     run_ef21_ternary_grad_compress_benchmark, run_fin_hft_market_benchmark,
     run_genome_align_benchmark,
@@ -25,7 +25,7 @@ pub use ml_reality_bench::{
     run_quantum_qec_benchmark, run_rag_vector_retrieval_benchmark,
     run_robotics_slam_benchmark, run_robotics_vla_control_benchmark, run_sql_olap_benchmark, run_video_codec_compression_benchmark,
     run_vision_patch_multimodal_benchmark,
-    run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo, AudioCodecMlReport,
+    run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo, AudioCodecMlReport, BioBciBenchReport,
     CompressLzBenchReport, ConfidentialAiTeeMlReport, DspRadarBenchReport, Ef21GradCompressMlReport, FinHftBenchReport,
     GenomeAlignBenchReport, GraphGnnBenchReport,
     HardwareTrainMode,

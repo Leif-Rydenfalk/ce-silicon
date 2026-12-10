@@ -6,7 +6,7 @@
 use silicon_core::prelude::*;
 use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
-    MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
+    MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreBioBciTile, SiCoreClusterOpticTile,
     SiCoreCompressLzTile, SiCoreEdge30,
     SiCoreDspRadarTile, SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCoreNetPacketTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreQuantumQecTile, SiCoreRagVectorTile,
     SiCoreRoboticsSlamTile, SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
@@ -62,6 +62,7 @@ enum ActiveChip {
     NetPacket(SiCoreNetPacketTile),
     SqlOlap(SiCoreSqlOlapsTile),
     QuantumQec(SiCoreQuantumQecTile),
+    BioBci(SiCoreBioBciTile),
 }
 
 struct SignOffWasmApp {
@@ -144,7 +145,8 @@ impl SignOffWasmApp {
             36 => ActiveChip::RoboticsSlam(SiCoreRoboticsSlamTile::build()),
             37 => ActiveChip::NetPacket(SiCoreNetPacketTile::build()),
             38 => ActiveChip::SqlOlap(SiCoreSqlOlapsTile::build()),
-            _ => ActiveChip::QuantumQec(SiCoreQuantumQecTile::build()),
+            39 => ActiveChip::QuantumQec(SiCoreQuantumQecTile::build()),
+            _ => ActiveChip::BioBci(SiCoreBioBciTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -188,6 +190,7 @@ impl SignOffWasmApp {
             ActiveChip::NetPacket(n) => (&n.circuit, n.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::SqlOlap(q) => (&q.circuit, q.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::QuantumQec(q) => (&q.circuit, q.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::BioBci(b) => (&b.circuit, b.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -281,6 +284,7 @@ impl SignOffWasmApp {
             ActiveChip::NetPacket(n) => &n.circuit,
             ActiveChip::SqlOlap(q) => &q.circuit,
             ActiveChip::QuantumQec(q) => &q.circuit,
+            ActiveChip::BioBci(b) => &b.circuit,
         }
     }
 
@@ -843,6 +847,18 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(qq.clk);
                 }
+                ActiveChip::BioBci(bb) => {
+                    self.sim.set_input(bb.en, true);
+                    for k in 0..4 {
+                        let v = if ((s as usize + k) & 3) == 0 { 90i8 } else { 20i8 };
+                        self.sim.set_bus(bb.haar_x[k], (v as u8) as u64);
+                        self.sim.set_bus(bb.ch_x[k], (v as u8) as u64);
+                    }
+                    self.sim.set_input(bb.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(bb.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(bb.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -901,7 +917,8 @@ impl SignOffWasmApp {
             36 => 56.0, // SiCore-RoboticsSlamTile 0-Mul BRIEF8 + ORB Hamming4 + RANSAC4
             37 => 64.0, // SiCore-NetPacketTile 0-Mul 800GbE TCAM LPM4 + RFC1071 CSUM + TokenBucket
             38 => 56.0, // SiCore-SqlOlapsTile 0-Mul SQL Filter4 + BitonicSort4 + GroupByAgg4
-            _ => 64.0,  // SiCore-QuantumQecTile 0-Mul Dual [[9,1,3]] Surface-Code QEC + Lattice Surgery
+            39 => 64.0, // SiCore-QuantumQecTile 0-Mul Dual [[9,1,3]] Surface-Code QEC + Lattice Surgery
+            _ => 48.0,  // SiCore-BioBciTile 0-Mul HaarLift4 + 4-ch NEO-L1 Spike + 2D Motor-Intent BCI
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1620,6 +1637,22 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.clock_tick(qq.clk);
             sim.set_input(qq.rst_n, true);
             sim.set_input(qq.en, true);
+            sim.settle();
+        }
+        ActiveChip::BioBci(bb) => {
+            sim.set_input(bb.clk, false);
+            sim.set_input(bb.rst_n, false);
+            sim.set_input(bb.en, false);
+            sim.set_input(bb.sram_we, false);
+            sim.settle();
+            sim.clock_tick(bb.clk);
+            sim.set_input(bb.rst_n, true);
+            sim.set_bus(bb.haar_thr, 30);
+            sim.set_bus(bb.spike_thr, 80);
+            sim.set_bus(bb.click_thr, 2);
+            sim.set_bus(bb.wx[0], 1);
+            sim.set_bus(bb.wy[2], 1);
+            sim.set_input(bb.en, true);
             sim.settle();
         }
     }

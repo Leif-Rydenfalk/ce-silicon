@@ -18,10 +18,10 @@ use silicon_cpu::{
     emit_sql_olap_sv_package,
     emit_ssm_mamba_sv_package, emit_tokengen_sv_package, emit_transformer_tile_sv_package,
     emit_video_codec_sv_package, emit_vision_patch_sv_package, emit_xnorpop_sv_package, emit_zeromul_fabric_sv_package,
-    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, export_quantum_qec_verilog, format_scaling_table,
+    emit_zeromul_norm_sv_package, emit_zeromul_train_sv_package, export_bio_bci_verilog, export_quantum_qec_verilog, format_scaling_table,
     program_collatz, program_factorial_and_sum, program_fibonacci, prove_abs9_from_i8_formal,
     prove_arbiter4_mutex_and_work_conserving_formal, prove_attn_exp2_shift_mul_formal,
-    prove_bitonic_sort4_formal, prove_brief_illumination_invariance_formal,
+    prove_bio_bci_haar_formal, prove_bitonic_sort4_formal, prove_brief_illumination_invariance_formal,
     prove_cordic_mag_d4_symmetry_formal, prove_dna_kmer_watson_crick_formal,
     prove_ef21_residual_conservation_formal, prove_gnn_agg4_permutation_invariance_formal,
     prove_grad_outer_csd8_formal,
@@ -46,9 +46,10 @@ use silicon_cpu::{
     run_24chiplet_robotics_slam_full_soc, run_25chiplet_net_packet_full_soc,
     run_26chiplet_sql_olap_full_soc,
     run_27chiplet_quantum_qec_full_soc,
+    run_28chiplet_bio_bci_full_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
-    run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline,
+    run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline, run_bio_bci_roofline,
     run_beat_intel_fault_shootout, run_bitwidth_scaling_bench, run_cache_noc_ablation,
     run_chained_3tile_cmos_llm_pipeline, run_cluster_optic_10t_roofline, run_compress_lz_roofline, run_dsp_radar_roofline,
     run_fin_hft_roofline, run_genome_align_roofline, run_graph_gnn_roofline,
@@ -64,7 +65,7 @@ use silicon_cpu::{
     run_vision_patch_multimodal_roofline, AiChipInt8Tpu,
     AiChipScalar32, AiChipWave3D, Brain3DCheckerboard, Brain3DCheckerboardV2, CenterMemChip,
     MiniGpu64, MiniIntelCore, MiniNvidiaSm, MiniTpu3D, SiCore16, SiCore64, SiCore8, SiCoreAi32,
-    SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile, SiCoreCompressLzTile, SiCoreDspRadarTile,
+    SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreBioBciTile, SiCoreClusterOpticTile, SiCoreCompressLzTile, SiCoreDspRadarTile,
     SiCoreFinHftTile, SiCoreGenomeAlignTile, SiCoreGfx3D,
     SiCoreGraphGnnTile,
     SiCoreHyperCim, SiCoreHyperTrain3D,
@@ -77,7 +78,7 @@ use silicon_cpu::{
     SiCoreZeroMulTrainTile, WavePipeChip,
 };
 use silicon_llm::{
-    run_audio_codec_speech_benchmark, run_compress_lz_benchmark, run_confidential_ai_tee_benchmark,
+    run_audio_codec_speech_benchmark, run_bio_bci_benchmark, run_compress_lz_benchmark, run_confidential_ai_tee_benchmark,
     run_dsp_radar_cfar_benchmark,
     run_ef21_ternary_grad_compress_benchmark, run_fin_hft_market_benchmark, run_genome_align_benchmark, run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
@@ -153,6 +154,7 @@ fn main() {
         "net-packet" | "nic" | "p4" => cmd_net_packet_bench(rest),
         "sql-olap" | "sql" | "olap" => cmd_sql_olap_bench(rest),
         "quantum-qec" | "qec" | "surface-code" => cmd_quantum_qec_bench(rest),
+        "bio-bci" | "bci" | "neuralink" => cmd_bio_bci_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1467,6 +1469,30 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "bio-bci" | "bci" | "neuralink" => {
+            let mut b = CircuitBuilder::new("BIO_BCI_HAAR_MOTOR4_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let hx: [Bus<8>; 4] = std::array::from_fn(|k| b.input_bus::<8>(&format!("hx_{k}")));
+            let hthr = b.input_bus::<8>("hthr");
+            let smask = b.input_bus::<4>("smask");
+            let wx: [Bus<2>; 4] = std::array::from_fn(|k| b.input_bus::<2>(&format!("wx_{k}")));
+            let wy: [Bus<2>; 4] = std::array::from_fn(|k| b.input_bus::<2>(&format!("wy_{k}")));
+            let cthr = b.input_bus::<3>("cthr");
+            let haar = HaarWaveletDenoise4::wire(&mut b, clk, rst_n, en, hx, hthr);
+            let mot = MotorIntentDec4::wire(&mut b, clk, rst_n, en, smask, wx, wy, cthr);
+            b.output_bus("s0_q", haar.s0_q);
+            b.output_bus("s1_q", haar.s1_q);
+            b.output_bus("d0_q", haar.d0_q);
+            b.output_bus("d1_q", haar.d1_q);
+            b.output_bus("hmask_q", haar.denoise_mask_q);
+            b.output_bus("vx_q", mot.vx_q);
+            b.output_bus("vy_q", mot.vy_q);
+            b.output("click_q", mot.click_q);
+            b.output_bus("tot_q", mot.total_spikes_q);
+            b.build()
+        }
         "quantum-qec" | "qec" | "surface-code" => {
             let mut b = CircuitBuilder::new("QUANTUM_QEC_MWPM9_PFRAME_130NM");
             let clk = b.input("clk");
@@ -7438,6 +7464,169 @@ fn cmd_quantum_qec_bench(args: &[String]) {
         .expect("Write quantum_qec ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog + 130nm BSIM4 ngspice files -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_bio_bci_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-BioBciTile: 0-MUL HAAR LIFT4 + 4-CH NEO-L1 SPIKE + 2D MOTOR BCI + 28-CHIPLET 800K+ (0.8M!) SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCoreBioBciTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCoreBioBciTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, hm, nm, mm) = chip.verify_end_to_end_bio_bci();
+    let rt_h = ce_silicon_rt::haar_denoise4_hw([-10, 50, 12, 16], 30);
+    let rt_e = ce_silicon_rt::neo_l1_energy_hw(20, 90, 20);
+    let rt_m = ce_silicon_rt::motor_intent4_step_hw(0, 0, 0b0101, [1, 2, 0, 1], [0, 0, 1, 3], 2);
+    let rt_ok = (rt_h.0, rt_h.1, rt_h.4) == hm && rt_e == nm.2 && rt_m == mm;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-BioBciTile`, 0 Multipliers / 0 FPUs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : BioBci=[{}] | RT Parity=[{}] | Haar=(s={},{},m={:#04b}) | NEO=(m={:#06b},c={},pk={}) | Motor=(vx={},vy={},clk={})",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        hm.0, hm.1, hm.2, nm.0, nm.1, nm.2, mm.0, mm.1, mm.2
+    );
+
+    println!();
+    println!("  [2/7] LIVE 28-CHIPLET 800,000+ (0.8 MILLION!) REAL-MOSFET COMPLETE FULL-SOC PIPELINE:");
+    let soc28 = run_28chiplet_bio_bci_full_soc();
+    println!(
+        "    Chiplets : BioBci({}T) + 27-Chiplet SoC({}T) = {} REAL MOSFETS (>800K / 0.8 MILLION!, 0 Multipliers!)",
+        soc28.bio_bci_mosfets, soc28.twenty_seven_chiplet_mosfets, soc28.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : Haar={:?} NEO={:?} Motor={:?} | Full28=[{}] ({:.1} ms)",
+        soc28.haar_s_mask,
+        soc28.neo_mask_cnt_peak,
+        soc28.motor_vx_vy_click,
+        if soc28.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc28.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT INTEGER LIFTING HAAR BIJECTION PROOF (All 4,096 Signed Neural Pairs):");
+    let fp = prove_bio_bci_haar_formal();
+    println!(
+        "    SAT Proof: HaarBijection=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | BrokenRound Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.haar_thr, 30);
+        s.set_bus_all(chip.spike_thr, 80);
+        s.set_bus_all(chip.ch_x[0], 90);
+        s.set_bus_all(chip.ch_x[2], 80);
+    });
+    println!(
+        "    Speed    : {} parallel BioBciTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED IMPLANTABLE BRAIN-COMPUTER INTERFACE ROOFLINE (0 Violations):");
+    println!(
+        "    {:46} | {:>10} | {:>10} | {:>9} | Laws",
+        "Implantable BCI Deployment Tier", "Channels", "Spike Cut", "Power mW"
+    );
+    println!("    {}", "-".repeat(92));
+    for row in run_bio_bci_roofline() {
+        println!(
+            "    {:46} | {:>10} | {:>9.1}x | {:>7.2}mW | {}",
+            row.deployment_tier,
+            row.electrode_channels,
+            row.spike_bw_reduction_x,
+            row.implant_power_mw,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL-PHYSICS 512-MS CORTICAL SPIKE-SORTING & 2D MOTOR-INTENT BENCHMARK:");
+    let ticks = if args.iter().any(|a| a == "--steps") { opts.steps } else { 512 };
+    let br = run_bio_bci_benchmark(ticks);
+    println!(
+        "    BciBench : {} ticks ({:.3}s) | HaarLossless={:.1}% | NEO-L1 F1={:.1}% vs Naive={:.1}% | 4-Quad={:.1}% | Gate=[{}]",
+        br.total_ticks,
+        br.wall_sec,
+        br.haar_lossless_pct,
+        br.neo_f1_pct,
+        br.naive_thresh_f1_pct,
+        br.quadrant_acc_pct,
+        if br.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_bio_bci".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_bio_bci dir");
+    let sv = export_bio_bci_verilog();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write bio_bci SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("bio_bci_130nm_ngspice.cir"), spice_deck)
+        .expect("Write bio_bci ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }
 
 fn cmd_attn_bench(args: &[String]) {

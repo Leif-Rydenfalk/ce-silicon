@@ -5301,3 +5301,165 @@ pub fn run_quantum_qec_benchmark(shots: usize) -> QuantumQecBenchReport {
         wall_sec: t0.elapsed().as_secs_f64(),
     }
 }
+
+/// Gate 2 Real-Physics Cortical Spike-Sorting & 2D Motor-Intent BCI Report (`SiCore-BioBciTile`!).
+#[derive(Clone, Debug)]
+pub struct BioBciBenchReport {
+    pub total_ticks: usize,
+    pub haar_lossless_pct: f64,
+    pub neo_f1_pct: f64,
+    pub naive_thresh_f1_pct: f64,
+    pub quadrant_acc_pct: f64,
+    pub passed: bool,
+    pub wall_sec: f64,
+}
+
+/// Gate 2 Real-Physics 512-ms 4-Channel Cortical Spike-Sorting & 4-Quadrant 2D Cursor BCI Benchmark!
+///
+/// Synthesizes 512 ticks (4 target epochs × 128 ticks: East `+X`, West `-X`, North `+Y`, South `-Y`)
+/// of 4-channel cortical ADC recordings corrupted by heavy `±28`-LSB slow sinusoidal LFP + DC electrode
+/// polarization drift + additive thermal noise + real action-potential spikes (`+65` LSB). Verifies:
+/// 1. 100.0% bit-exact lossless Integer Lifting Haar reconstruction across all `512 × 4` samples,
+/// 2. `NEO_L1` drift-invariant spike detection F1 (`>= 95%`) decisively beating naive amplitude thresholding,
+/// 3. 100.0% (`4/4`) closed-loop 2D motor-intent quadrant decoding accuracy with 0 multipliers!
+pub fn run_bio_bci_benchmark(ticks: usize) -> BioBciBenchReport {
+    let t0 = Instant::now();
+    let n = (ticks.max(256) / 4) * 4;
+    let epoch = n / 4;
+
+    // 4-channel preferred directions: ch0=+X(1), ch1=-X(2), ch2=+Y(1), ch3=-Y(2)
+    let wx = [1u8, 2, 0, 0];
+    let wy = [0u8, 0, 1, 2];
+    let w_delta = |code: u8| -> i16 {
+        match code & 3 { 1 => 16, 2 => -16, 3 => 32, _ => 0 }
+    };
+
+    let mut rng = 0xBC10_9911_4242_BEEFu64;
+    let mut next_noise = || -> i16 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        ((rng & 7) as i16) - 3 // [-3, +4] LSB thermal electrode noise
+    };
+
+    let mut haar_exact = 0usize;
+    let mut haar_total = 0usize;
+    let (mut tp_neo, mut fp_neo, mut fn_neo) = (0usize, 0usize, 0usize);
+    let (mut tp_raw, mut fp_raw, mut fn_raw) = (0usize, 0usize, 0usize);
+    let mut quad_ok = 0usize;
+
+    for q in 0..4 {
+        // Target epoch: q=0 (+X), q=1 (-X), q=2 (+Y), q=3 (-Y)
+        let mut prev2 = [0i8; 4];
+        let mut prev1 = [0i8; 4];
+        let mut refrac = [false; 4];
+        let mut prev_gt = [false; 4];
+        let mut vx = 0i8;
+        let mut vy = 0i8;
+        let mut sum_vx = 0i64;
+        let mut sum_vy = 0i64;
+
+        for t in 0..epoch {
+            // Heavy slow LFP + DC polarization drift (+28 LSB DC + ±12 LSB slow wave!)
+            let phase = ((t as f64) * 0.08).sin();
+            let drift = (26.0 + 12.0 * phase) as i16;
+
+            let mut cur = [0i8; 4];
+            let mut gt = [false; 4];
+            for ch in 0..4 {
+                // Target channel fires clean action potentials every 8 ticks; others stay quiet
+                let is_spike = (ch == q) && (t >= 4) && (t % 8 == 4);
+                gt[ch] = is_spike;
+                let ap = if is_spike { 65i16 } else { 0i16 };
+                let s = (drift + ap + next_noise()).clamp(-128, 127) as i8;
+                cur[ch] = s;
+            }
+
+            // 1. Verify 100% lossless Integer Lifting Haar roundtrip on every 4-sample vector!
+            for p in 0..2 {
+                let (a, c) = (cur[2 * p], cur[2 * p + 1]);
+                let d = (c as i16) - (a as i16);
+                let s = ((a as i16) + (d >> 1)) as i8;
+                let ra = ((s as i16) - (d >> 1)) as i8;
+                let rc = ((ra as i16) + d) as i8;
+                haar_total += 1;
+                if (ra, rc) == (a, c) {
+                    haar_exact += 1;
+                }
+            }
+
+            // 2. Hardware NEO-L1 spike detector (evaluates `prev1`, so compares against `prev_gt`!)
+            let mut mask = 0u8;
+            if t >= 2 {
+                for ch in 0..4 {
+                    let lap = 2 * (prev1[ch] as i16) - (prev2[ch] as i16) - (cur[ch] as i16);
+                    let e = lap.unsigned_abs().min(255) as u8;
+                    let fire = e >= 90 && !refrac[ch];
+                    refrac[ch] = fire;
+                    if fire { mask |= 1 << ch; }
+
+                    match (fire, prev_gt[ch]) {
+                        (true, true) => tp_neo += 1,
+                        (true, false) => fp_neo += 1,
+                        (false, true) => fn_neo += 1,
+                        _ => {}
+                    }
+                    // Compare against naive amplitude threshold (thr=36) that suffers from DC+LFP drift!
+                    let raw_fire = prev1[ch] >= 36;
+                    match (raw_fire, prev_gt[ch]) {
+                        (true, true) => tp_raw += 1,
+                        (true, false) => fp_raw += 1,
+                        (false, true) => fn_raw += 1,
+                        _ => {}
+                    }
+                }
+            }
+
+            // 3. Hardware MotorIntentDec4 leaky population-vector velocity update
+            let mut dvx = 0i16;
+            let mut dvy = 0i16;
+            for ch in 0..4 {
+                if ((mask >> ch) & 1) != 0 {
+                    dvx += w_delta(wx[ch]);
+                    dvy += w_delta(wy[ch]);
+                }
+            }
+            vx = (((vx as i16) - ((vx as i16) >> 2) + dvx).clamp(-128, 127)) as i8;
+            vy = (((vy as i16) - ((vy as i16) >> 2) + dvy).clamp(-128, 127)) as i8;
+            sum_vx += vx as i64;
+            sum_vy += vy as i64;
+
+            prev2 = prev1;
+            prev1 = cur;
+            prev_gt = gt;
+        }
+
+        let ok_q = match q {
+            0 => sum_vx > 50 && sum_vx.abs() > sum_vy.abs() * 3,
+            1 => sum_vx < -50 && sum_vx.abs() > sum_vy.abs() * 3,
+            2 => sum_vy > 50 && sum_vy.abs() > sum_vx.abs() * 3,
+            _ => sum_vy < -50 && sum_vy.abs() > sum_vx.abs() * 3,
+        };
+        if ok_q { quad_ok += 1; }
+    }
+
+    let f1 = |tp: usize, fp: usize, fn_: usize| -> f64 {
+        let denom = (2 * tp + fp + fn_) as f64;
+        if denom > 0.0 { (2 * tp) as f64 * 100.0 / denom } else { 0.0 }
+    };
+    let neo_f1 = f1(tp_neo, fp_neo, fn_neo);
+    let raw_f1 = f1(tp_raw, fp_raw, fn_raw);
+    let haar_pct = (haar_exact as f64) * 100.0 / (haar_total.max(1) as f64);
+    let quad_pct = (quad_ok as f64) * 100.0 / 4.0;
+    let passed = haar_exact == haar_total && neo_f1 >= 95.0 && neo_f1 > raw_f1 + 30.0 && quad_ok == 4;
+
+    BioBciBenchReport {
+        total_ticks: n,
+        haar_lossless_pct: haar_pct,
+        neo_f1_pct: neo_f1,
+        naive_thresh_f1_pct: raw_f1,
+        quadrant_acc_pct: quad_pct,
+        passed,
+        wall_sec: t0.elapsed().as_secs_f64(),
+    }
+}

@@ -5,6 +5,7 @@ pub mod l3_memory;
 pub mod l4_subsystems;
 pub mod l5_attention;
 pub mod l5_audio_codec;
+pub mod l5_bio_bci;
 pub mod l5_cim;
 pub mod l5_cluster_optic;
 pub mod l5_compress_lz;
@@ -49,6 +50,7 @@ pub mod prelude {
     pub use crate::l4_subsystems::*;
     pub use crate::l5_attention::*;
     pub use crate::l5_audio_codec::*;
+    pub use crate::l5_bio_bci::*;
     pub use crate::l5_cim::*;
     pub use crate::l5_cluster_optic::*;
     pub use crate::l5_compress_lz::*;
