@@ -7,7 +7,8 @@ use silicon_cpu::{
     emit_graph_gnn_sv_package,
     emit_hyper_cim_sv_package, emit_hypertrain3d_sv_package, emit_kvcompress_sv_package,
     emit_logwave_sv_package, emit_master16_train_sv_package, emit_memphy_sv_package,
-    emit_omega3d_sv_package, emit_pagemmu_sv_package, emit_rag_vector_sv_package,
+    emit_omega3d_sv_package, emit_pagemmu_sv_package, emit_pqc_kyber_sv_package,
+    emit_rag_vector_sv_package,
     emit_robotics_vla_sv_package,
     emit_rope_qk_sv_package,
     emit_security_tee_sv_package, emit_simgrid_sv_package, emit_soc_ctrl_sv_package,
@@ -21,7 +22,8 @@ use silicon_cpu::{
     prove_ef21_residual_conservation_formal, prove_gnn_agg4_permutation_invariance_formal,
     prove_grad_outer_csd8_formal,
     prove_h2o_sink_evict4_formal, prove_hamming13x8_secded_formal,
-    prove_hamming16_metric_space_formal, prove_qk_csd_mul4x8_formal,
+    prove_hamming16_metric_space_formal, prove_ntt_butterfly257_bijection_formal,
+    prove_qk_csd_mul4x8_formal,
     prove_rope2d_antipodal_symmetry_formal, prove_safety_torque_guard_formal,
     prove_sat_res_add8_formal,
     prove_shift_decay_ssm_formal, prove_spec_prefix_commit4_formal,
@@ -33,6 +35,7 @@ use silicon_cpu::{
     run_14chiplet_omnimodal_soc, run_15chiplet_embodied_omnimodal_soc,
     run_16chiplet_rag_omnimodal_soc, run_17chiplet_graph_gnn_omnimodal_soc,
     run_18chiplet_dsp_radar_omnimodal_soc, run_19chiplet_genome_align_full_soc,
+    run_20chiplet_pqc_kyber_full_soc,
     run_3d_checkerboard_brain_sim,
     run_7chiplet_full_soc_cmos_pipeline, run_8chiplet_full_soc_with_ecc_bitflips,
     run_9chiplet_full_soc_cmos_pipeline, run_audio_codec_speech_roofline,
@@ -41,7 +44,8 @@ use silicon_cpu::{
     run_genome_align_roofline, run_graph_gnn_roofline,
     run_graphics_gpu_benchmark, run_kvcompress_context_roofline,
     run_memphy_ecc_reliability_roofline, run_multichiplet_scaling_roofline,
-    run_pagemmu_serving_roofline, run_physics_sim_benchmark, run_rag_vector_search_roofline,
+    run_pagemmu_serving_roofline, run_physics_sim_benchmark, run_pqc_kyber_roofline,
+    run_rag_vector_search_roofline,
     run_robotics_vla_control_roofline,
     run_security_tee_confidential_roofline, run_specdecode_roofline,
     run_ssm_mamba_1m_context_roofline, run_vision_patch_multimodal_roofline, AiChipInt8Tpu,
@@ -52,7 +56,7 @@ use silicon_cpu::{
     SiCoreGraphGnnTile,
     SiCoreHyperCim, SiCoreHyperTrain3D,
     SiCoreKvCompressTile, SiCoreLogWave, SiCoreMaster16Train, SiCoreMemPhyTile, SiCoreOmega3D,
-    SiCorePageMmuTile, SiCoreRagVectorTile, SiCoreResilientAi, SiCoreRoboticsVlaTile,
+    SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile, SiCoreResilientAi, SiCoreRoboticsVlaTile,
     SiCoreRoPEQKTile, SiCoreSecurityTeeTile,
     SiCoreSimGrid3D, SiCoreSoCCtrlTile, SiCoreSparsePodTile, SiCoreSparseRouter,
     SiCoreSpecDecodeTile, SiCoreSsmMambaTile, SiCoreTokenGenTile, SiCoreTransformerTile,
@@ -64,7 +68,7 @@ use silicon_llm::{
     run_dsp_radar_cfar_benchmark,
     run_ef21_ternary_grad_compress_benchmark, run_genome_align_benchmark, run_graph_gnn_classification_benchmark,
     run_hybrid_ssm_mamba_tinyshakespeare_benchmark, run_imperfect_silicon_llm_experiment,
-    run_ml_reality_benchmark, run_rag_vector_retrieval_benchmark,
+    run_ml_reality_benchmark, run_pqc_kyber_kem_benchmark, run_rag_vector_retrieval_benchmark,
     run_real_100m_streaming_benchmark, run_robotics_vla_control_benchmark, run_vision_patch_multimodal_benchmark, run_workload_driven_chip_design,
     run_zeromul_specdecode_benchmark, run_zeromul_tokengen_demo,
     train_and_verify_on_silicon_with_data, HardwareTrainMode, DEFAULT_PROMPT, DEFAULT_QA_CORPUS,
@@ -126,6 +130,7 @@ fn main() {
         "graph-gnn" | "gnn" | "graph" => cmd_graph_gnn_bench(rest),
         "dsp-radar" | "radar" | "cfar" => cmd_dsp_radar_bench(rest),
         "genome-align" | "genome" | "dna" => cmd_genome_align_bench(rest),
+        "pqc-kyber" | "pqc" | "kyber" => cmd_pqc_kyber_bench(rest),
         "zllm-isa" | "compile-zllm" => cell_dispatch::cmd_zllm_isa(),
         "edge30" | "kenya30" => cell_dispatch::cmd_edge30(rest),
         "cell" => cell_dispatch::cmd_cell(rest),
@@ -1440,6 +1445,25 @@ fn cmd_tapeout(args: &[String]) {
 
     // Build a real physical test-chip macro (Tiny-Tapeout / 130nm MPW shuttle scale!)
     let circuit = match which {
+        "pqc-kyber" | "pqc" | "kyber" => {
+            let mut b = CircuitBuilder::new("PQC_KYBER_NTT257_CBD2_130NM");
+            let clk = b.input("clk");
+            let rst_n = b.input("rst_n");
+            let en = b.input("en");
+            let u = b.input_bus::<9>("u");
+            let v = b.input_bus::<9>("v");
+            let tw = b.input_bus::<3>("tw");
+            let inv_m = b.input("inv_mode");
+            let rand16 = b.input_bus::<16>("rand16");
+            let bf = NttButterfly257::wire(&mut b, clk, rst_n, en, u, v, tw, inv_m);
+            let cbd = CbdNoiseSampler4::wire(&mut b, clk, rst_n, en, rand16);
+            b.output_bus("out_u_q", bf.out_u_q);
+            b.output_bus("out_v_q", bf.out_v_q);
+            for k in 0..4 {
+                b.output_bus(&format!("err_q_{k}"), cbd.err_z257_q[k]);
+            }
+            b.build()
+        }
         "genome-align" | "genome" | "dna" => {
             let mut b = CircuitBuilder::new("GENOME_DNA_KMER_SW_PHRED_130NM");
             let clk = b.input("clk");
@@ -5897,6 +5921,169 @@ fn cmd_genome_align_bench(args: &[String]) {
     let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
     std::fs::write(std::path::Path::new(&out_dir).join("genome_align_130nm_ngspice.cir"), spice_deck)
         .expect("Write genome_align ngspice deck");
+    println!();
+    println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
+}
+
+fn cmd_pqc_kyber_bench(args: &[String]) {
+    let (_pos, opts) = parse_opts(args);
+    banner("SiCore-PqcKyberTile: 0-MUL FERMAT Z_257 NTT/INTT + CBD_2 + 20-CHIPLET 655K+ SOC");
+
+    let t_build = Instant::now();
+    let chip = SiCorePqcKyberTile::build();
+    let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let rep = analyze_silicon(&chip.circuit);
+    let topo_n3e = chip.topology3d(FoundrySpec::TSMC_N3E_SOIC3D, opts.scale.max(2.0));
+    let drc_n3e = topo_n3e.foundry_drc(CoolingLocation3D::InterTierMicrochannels, 26.0);
+    let topo_sky = chip.topology3d(FoundrySpec::SKY130_OPEN, opts.scale.max(2.0));
+    let drc_sky = topo_sky.foundry_drc(CoolingLocation3D::TopColdplate, 26.0);
+
+    let t_comp = Instant::now();
+    let prog = CompiledSilicon::compile(&chip.circuit).expect("Compile SiCorePqcKyberTile");
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+    let so_n3e = SignOffReport::evaluate(
+        &rep,
+        &topo_n3e,
+        FoundrySpec::TSMC_N3E_SOIC3D,
+        (rep.total_transistors as f64) * 0.00022,
+    );
+    let so_sky = SignOffReport::evaluate(
+        &rep,
+        &topo_sky,
+        FoundrySpec::SKY130_OPEN,
+        (rep.total_transistors as f64) * 0.00084,
+    );
+    let (ok, fuv, ruv, cbd, dec) = chip.verify_end_to_end_pqc_kyber();
+    let rfuv = ce_silicon_rt::ntt_butterfly257_hw(42, 199, 4, false);
+    let rruv = ce_silicon_rt::ntt_butterfly257_hw(rfuv.0, rfuv.1, 4, true);
+    let rcbd = ce_silicon_rt::cbd2_sampler4_hw(0x3C96);
+    let (_, rdec) = ce_silicon_rt::poly_compress1b4_hw(0b1010, [12, 138, 240, 120]);
+    let rt_ok = rfuv == fuv && rruv == ruv && rcbd == cbd && rdec == dec;
+
+    println!("  [1/7] REAL-TRANSISTOR SILICON SIGN-OFF (`SiCore-PqcKyberTile`, 0 Multipliers / 0 FPUs):");
+    println!(
+        "    Silicon  : {} MOSFETs ({} PMOS + {} NMOS) | {} compiled ops | Depth {} stages | Build {:.2} ms | Compile {:.2} ms",
+        rep.total_transistors,
+        rep.pmos_count,
+        rep.nmos_count,
+        prog.comb_ops.len() + prog.latch_groups.len(),
+        rep.critical_depth_stages,
+        build_ms,
+        compile_ms
+    );
+    println!(
+        "    TSMC N3E : 2T SoIC-X (4x4) | {:.5} mm^2 | AvgWire {:.1} um | TT {:.1} MHz | SS {:.1} MHz | IR {:.2} mV | ERC=[{}] PVT=[{}] DRC=[{}]",
+        topo_n3e.footprint_um2() * 1e-6,
+        topo_n3e.avg_link_um,
+        so_n3e.corners[1].fmax_mhz,
+        so_n3e.signoff_fmax_mhz,
+        so_n3e.ir_drop.ir_drop_mv,
+        if rep.erc_passed() { "PASS" } else { "FAIL" },
+        if so_n3e.all_corners_pass { "PASS" } else { "FAIL" },
+        if drc_n3e.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Sky130   : 1T Planar | {:.5} mm^2 | TT {:.1} MHz | SS {:.1} MHz | DRC=[{}]",
+        topo_sky.footprint_um2() * 1e-6,
+        so_sky.corners[1].fmax_mhz,
+        so_sky.signoff_fmax_mhz,
+        if drc_sky.passed { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "    Verify   : PqcKyber=[{}] | RT Parity=[{}] | NTT-Fwd={:?} -> Inv={:?} | CBD2={:?} | Dec={:#06b}",
+        if ok { "100% BIT-EXACT" } else { "FAIL" },
+        if rt_ok { "100% BIT-EXACT" } else { "FAIL" },
+        fuv, ruv, cbd, dec
+    );
+
+    println!();
+    println!("  [2/7] LIVE 20-CHIPLET 655,000+ REAL-MOSFET COMPLETE POST-QUANTUM FULL-SOC PIPELINE:");
+    let soc20 = run_20chiplet_pqc_kyber_full_soc();
+    println!(
+        "    Chiplets : PqcKyber({}T) + 19-Chiplet SoC({}T) = {} REAL MOSFETS (>655K!, 0 Multipliers!)",
+        soc20.pqc_kyber_mosfets, soc20.nineteen_chiplet_mosfets, soc20.total_soc_mosfets
+    );
+    println!(
+        "    End2End  : Fwd={:?} -> Rec={:?} | CBD2={:?} | Dec={:#06b} | Full20=[{}] ({:.1} ms)",
+        soc20.fwd_uv, soc20.rec_uv, soc20.cbd_errs, soc20.dec_bits,
+        if soc20.all_verified { "100% BIT-EXACT PASS" } else { "FAIL" },
+        soc20.elapsed_ms
+    );
+
+    println!();
+    println!("  [3/7] ZERO-DEP FORMAL SAT Z_257 NTT/INTT BIJECTION PROOF (All 2,048 Tuples x 8 Twiddles):");
+    let fp = prove_ntt_butterfly257_bijection_formal();
+    println!(
+        "    SAT Proof: NttBijection=[{}] (UNSAT, {} vars, {} clauses, {} decisions) | Bad-Twiddle Mutant=[{}] ({} dec) | {:.1} ms",
+        if fp.equiv_passed { "PROVEN EXACT" } else { "FAIL" },
+        fp.equiv_vars,
+        fp.equiv_clauses,
+        fp.equiv_decisions,
+        if fp.fault_caught { "SAT CAUGHT" } else { "MISSED" },
+        fp.fault_decisions,
+        fp.elapsed_ms
+    );
+
+    println!();
+    println!("  [4/7] 128-WAY `u128` SIMD MULTI-CORE SILICON FARM (`FastSimFarm`):");
+    let threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
+    let farm = FastSimFarm::benchmark_parallel_cycles(&prog, chip.clk, threads, 128, |_tid, s| {
+        s.set_input_all(chip.rst_n, true);
+        s.set_input_all(chip.en, true);
+        s.set_bus_all(chip.u0, 42);
+        s.set_bus_all(chip.v0, 199);
+        s.set_bus_all(chip.tw0, 4);
+        s.set_bus_all(chip.rand16, 0x3C96);
+        s.set_bus_all(chip.msg_bits, 0b1010);
+    });
+    println!(
+        "    Speed    : {} parallel PqcKyberTiles ({}x128) -> {:.2} MHz aggregate | {:.2} BILLION transistor-evals/sec",
+        farm.parallel_chips, threads, farm.aggregate_mhz, farm.billion_tevals_per_sec
+    );
+
+    println!();
+    println!("  [5/7] HONEST PHYSICS-AUDITED POST-QUANTUM TLS 1.3 / ML-KEM / FHE ROOFLINE (0 Violations):");
+    println!(
+        "    {:<50} | {:>10} | {:>9} | {:>6} | {:>4}",
+        "Post-Quantum Crypto Deployment Tier", "KEM Ops/s", "Handshake", "Tile W", "Laws"
+    );
+    println!("    {}", "-".repeat(92));
+    for row in run_pqc_kyber_roofline() {
+        println!(
+            "    {:<50} | {:>8.0} K | {:>6.1} us | {:>5.2}W | {:>4}",
+            row.deployment_tier,
+            row.kem_ops_per_sec_k,
+            row.handshake_us,
+            row.pqc_tile_w,
+            if row.physics_violations.is_empty() { "PASS" } else { "FAIL" }
+        );
+    }
+
+    println!();
+    println!("  [6/7] GATE 2 REAL POST-QUANTUM RING-LWE / ML-KEM HANDSHAKE BENCHMARK (Z_257[X]/(X^16+1)):");
+    let ns = if args.iter().any(|a| a == "--steps") { opts.steps } else { 256 };
+    let pr = run_pqc_kyber_kem_benchmark(ns);
+    println!(
+        "    PqcBench : {} KEM handshakes ({:.3}s) | DecapsExact={:.1}% | MaxNoise={} (<64) | WrongKey={:.1}% bits ({} rec) | Gate=[{}]",
+        pr.num_sessions,
+        pr.wall_sec,
+        pr.decaps_exact_pct,
+        pr.max_lwe_noise_observed,
+        pr.wrong_key_bit_match_pct,
+        pr.wrong_key_recoveries,
+        if pr.passed { "PASS" } else { "FAIL" }
+    );
+
+    let out_dir = opts.out_path.clone().unwrap_or_else(|| "out_rtl_pqc_kyber".into());
+    std::fs::create_dir_all(&out_dir).expect("Create out_rtl_pqc_kyber dir");
+    let sv = emit_pqc_kyber_sv_package();
+    for (fname, src) in &sv {
+        std::fs::write(std::path::Path::new(&out_dir).join(fname), src).expect("Write pqc_kyber SV");
+    }
+    let spice_deck = emit_ngspice_calibration_deck(&chip.circuit, FoundrySpec::SKY130_OPEN.process_node.vdd_volts);
+    std::fs::write(std::path::Path::new(&out_dir).join("pqc_kyber_130nm_ngspice.cir"), spice_deck)
+        .expect("Write pqc_kyber ngspice deck");
     println!();
     println!("  [7/7] EXPORTED {} SystemVerilog files + 130nm BSIM4 ngspice deck -> {}/", sv.len(), out_dir);
 }

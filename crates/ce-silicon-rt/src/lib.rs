@@ -1321,6 +1321,64 @@ pub const fn phred_gate4_hw(phred: [u8; 4], q_thresh: u8) -> (u8, u8, bool) {
     (mask, cnt, cnt >= 3)
 }
 
+/// Hardware `NttButterfly257` (`SiCore-PqcKyberTile`, 0-multiplier Fermat-prime Z_257 NTT/INTT!).
+#[inline(always)]
+pub const fn ntt_butterfly257_hw(u: u16, v: u16, tw_sh: u8, inv_mode: bool) -> (u16, u16) {
+    const fn madd(a: u16, b: u16) -> u16 {
+        let s = a + b;
+        if s >= 257 { s - 257 } else { s }
+    }
+    const fn msub(a: u16, b: u16) -> u16 {
+        if a >= b { a - b } else { a + 257 - b }
+    }
+    const fn mmul2(a: u16, sh: u8) -> u16 {
+        let p = (a as u32) << (sh & 7);
+        msub((p & 0xFF) as u16, ((p >> 8) & 0xFF) as u16)
+    }
+    const fn div2(x: u16) -> u16 {
+        if (x & 1) == 0 { x >> 1 } else { (x + 257) >> 1 }
+    }
+    let sh = tw_sh & 7;
+    if !inv_mode {
+        let tv = mmul2(v, sh);
+        (madd(u, tv), msub(u, tv))
+    } else {
+        let sum = madd(u, v);
+        let diff = msub(u, v);
+        let ou = div2(sum);
+        let ov = if sh == 0 { div2(diff) } else { msub(0, mmul2(diff, 7 - sh)) };
+        (ou, ov)
+    }
+}
+
+/// Hardware `CbdNoiseSampler4` (`SiCore-PqcKyberTile`, constant-time ML-KEM CBD_2 sampler!).
+#[inline(always)]
+pub const fn cbd2_sampler4_hw(rand16: u16) -> [u16; 4] {
+    let mut z = [0u16; 4];
+    let mut k = 0;
+    while k < 4 {
+        let n = ((rand16 >> (4 * k)) & 0xF) as i16;
+        let d = (n & 1) + ((n >> 1) & 1) - ((n >> 2) & 1) - ((n >> 3) & 1);
+        z[k] = if d < 0 { (257 + d) as u16 } else { d as u16 };
+        k += 1;
+    }
+    z
+}
+
+/// Hardware `PolyCompress1b4` (`SiCore-PqcKyberTile`, 1-bit ML-KEM encoder & rounding decoder!).
+#[inline(always)]
+pub const fn poly_compress1b4_hw(msg_bits: u8, noisy_c: [u16; 4]) -> ([u16; 4], u8) {
+    let mut enc = [0u16; 4];
+    let mut dec = 0u8;
+    let mut k = 0;
+    while k < 4 {
+        enc[k] = if ((msg_bits >> k) & 1) != 0 { 129 } else { 0 };
+        if noisy_c[k] >= 64 && noisy_c[k] <= 192 { dec |= 1 << k; }
+        k += 1;
+    }
+    (enc, dec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1503,5 +1561,13 @@ mod tests {
             ([18, 26, 22, 34], 34, 3)
         );
         assert_eq!(phred_gate4_hw([36, 32, 15, 38], 20), (0b1011, 3, true));
+
+        // Verify SiCore-PqcKyberTile runtime parity (Z_257 NTT/INTT + CBD_2 + PolyCompress1b4)
+        let (fu, fv) = ntt_butterfly257_hw(42, 199, 4, false);
+        assert_eq!(ntt_butterfly257_hw(fu, fv, 4, true), (42, 199));
+        let (fu2, fv2) = ntt_butterfly257_hw(256, 129, 7, false);
+        assert_eq!(ntt_butterfly257_hw(fu2, fv2, 7, true), (256, 129));
+        assert_eq!(cbd2_sampler4_hw(0x3C96), [0, 0, 255, 2]);
+        assert_eq!(poly_compress1b4_hw(0b1010, [12, 138, 240, 120]), ([0, 129, 0, 129], 0b1010));
     }
 }

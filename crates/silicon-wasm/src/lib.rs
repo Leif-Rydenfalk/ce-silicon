@@ -8,7 +8,7 @@ use silicon_cpu::{
     program_fibonacci, Brain3DCheckerboard, CenterMemChip, MiniGpu64, MiniIntelCore, MiniNvidiaSm,
     MiniTpu3D, SiCore64, SiCore8, SiCoreAttnCore, SiCoreAudioCodecTile, SiCoreClusterOpticTile,
     SiCoreEdge30,
-    SiCoreDspRadarTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCoreRagVectorTile,
+    SiCoreDspRadarTile, SiCoreGenomeAlignTile, SiCoreGraphGnnTile, SiCoreKvCompressTile, SiCoreMemPhyTile, SiCorePageMmuTile, SiCorePqcKyberTile, SiCoreRagVectorTile,
     SiCoreRoboticsVlaTile, SiCoreRoPEQKTile,
     SiCoreSecurityTeeTile, SiCoreSoCCtrlTile, SiCoreSpecDecodeTile, SiCoreSsmMambaTile,
     SiCoreTokenGenTile, SiCoreTransformerTile, SiCoreVisionPatchTile, SiCoreZeroMulFabric4,
@@ -54,6 +54,7 @@ enum ActiveChip {
     GraphGnn(SiCoreGraphGnnTile),
     DspRadar(SiCoreDspRadarTile),
     GenomeAlign(SiCoreGenomeAlignTile),
+    PqcKyber(SiCorePqcKyberTile),
 }
 
 struct SignOffWasmApp {
@@ -128,7 +129,8 @@ impl SignOffWasmApp {
             28 => ActiveChip::RagVector(SiCoreRagVectorTile::build()),
             29 => ActiveChip::GraphGnn(SiCoreGraphGnnTile::build()),
             30 => ActiveChip::DspRadar(SiCoreDspRadarTile::build()),
-            _ => ActiveChip::GenomeAlign(SiCoreGenomeAlignTile::build()),
+            31 => ActiveChip::GenomeAlign(SiCoreGenomeAlignTile::build()),
+            _ => ActiveChip::PqcKyber(SiCorePqcKyberTile::build()),
         };
 
         let (circuit, topo, spare_budget) = match &chip {
@@ -164,6 +166,7 @@ impl SignOffWasmApp {
             ActiveChip::GraphGnn(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::DspRadar(d) => (&d.circuit, d.topology3d(foundry, routing_scale), 12.5),
             ActiveChip::GenomeAlign(g) => (&g.circuit, g.topology3d(foundry, routing_scale), 12.5),
+            ActiveChip::PqcKyber(p) => (&p.circuit, p.topology3d(foundry, routing_scale), 12.5),
         };
 
         let report = analyze_silicon(circuit);
@@ -249,6 +252,7 @@ impl SignOffWasmApp {
             ActiveChip::GraphGnn(g) => &g.circuit,
             ActiveChip::DspRadar(d) => &d.circuit,
             ActiveChip::GenomeAlign(g) => &g.circuit,
+            ActiveChip::PqcKyber(p) => &p.circuit,
         }
     }
 
@@ -687,6 +691,26 @@ impl SignOffWasmApp {
                     self.sim.settle_instrumented();
                     self.sim.clock_tick_instrumented(ga.clk);
                 }
+                ActiveChip::PqcKyber(pq) => {
+                    let s9 = (s as u64) & 0xFF;
+                    self.sim.set_input(pq.en, true);
+                    self.sim.set_bus(pq.u0, s9);
+                    self.sim.set_bus(pq.v0, (s9 ^ 0x5A) & 0xFF);
+                    self.sim.set_bus(pq.tw0, (s & 7) as u64);
+                    self.sim.set_bus(pq.u1, (s9.wrapping_add(37)) & 0xFF);
+                    self.sim.set_bus(pq.v1, (s9.wrapping_mul(3)) & 0xFF);
+                    self.sim.set_bus(pq.tw1, ((s >> 2) & 7) as u64);
+                    self.sim.set_input(pq.inv_mode, (s & 1) != 0);
+                    self.sim.set_bus(pq.rand16, (((s as u16) << 8) | (s.wrapping_mul(29) as u16)) as u64);
+                    self.sim.set_bus(pq.msg_bits, (s & 0xF) as u64);
+                    for k in 0..4 {
+                        self.sim.set_bus(pq.noisy_c[k], ((s.wrapping_mul((k as u8) * 17 + 13)) as u64) & 0xFF);
+                    }
+                    self.sim.set_input(pq.sram_we, (s & 3) == 0);
+                    self.sim.set_bus(pq.sram_wdata, s as u64);
+                    self.sim.settle_instrumented();
+                    self.sim.clock_tick_instrumented(pq.clk);
+                }
             }
             self.total_cycles += 1;
         }
@@ -737,7 +761,8 @@ impl SignOffWasmApp {
             28 => 64.0, // SiCore-RagVectorTile 0-Mul Binary Hamming + Top-2 Rerank + 3-Hash Bloom32
             29 => 48.0, // SiCore-GraphGnnTile 0-Mul EdgeGate + S4-Invariant Agg4 + NodeUpdateRes4
             30 => 56.0, // SiCore-DspRadarTile 0-Mul 2xDopplerFIR4 + D4 IQ Envelope + CA-CFAR4
-            _ => 64.0,  // SiCore-GenomeAlignTile 0-Mul DNA k-mer + Smith-Waterman4 + Phred4
+            31 => 64.0, // SiCore-GenomeAlignTile 0-Mul DNA k-mer + Smith-Waterman4 + Phred4
+            _ => 48.0,  // SiCore-PqcKyberTile 0-Mul Fermat Z_257 NTT/INTT + CBD2 + PolyComp1b
         };
         let eff_gops = (self.thermal.effective_freq_mhz.min(fmax) / 1000.0) * ops_per_cyc;
 
@@ -1298,6 +1323,18 @@ fn init_chip_sim(chip: &ActiveChip, sim: &mut FastSiliconSim) {
             sim.set_bus(ga.mismatch_pen, 3);
             sim.set_bus(ga.gap_pen, 2);
             sim.set_bus(ga.q_thresh, 20);
+            sim.settle();
+        }
+        ActiveChip::PqcKyber(pq) => {
+            sim.set_input(pq.clk, false);
+            sim.set_input(pq.rst_n, false);
+            sim.set_input(pq.en, false);
+            sim.set_input(pq.sram_we, false);
+            sim.settle();
+            sim.clock_tick(pq.clk);
+            sim.set_input(pq.rst_n, true);
+            sim.set_input(pq.en, true);
+            sim.set_input(pq.inv_mode, false);
             sim.settle();
         }
     }

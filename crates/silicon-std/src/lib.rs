@@ -19,6 +19,7 @@ pub mod l5_memphy;
 pub mod l5_noc;
 pub mod l5_norm;
 pub mod l5_pagemmu;
+pub mod l5_pqc_kyber;
 pub mod l5_rag_vector;
 pub mod l5_resilient;
 pub mod l5_robotics_vla;
@@ -55,6 +56,7 @@ pub mod prelude {
     pub use crate::l5_noc::*;
     pub use crate::l5_norm::*;
     pub use crate::l5_pagemmu::*;
+    pub use crate::l5_pqc_kyber::*;
     pub use crate::l5_rag_vector::*;
     pub use crate::l5_resilient::*;
     pub use crate::l5_robotics_vla::*;
