@@ -453,7 +453,10 @@ pub fn export_bio_bci_verilog() -> BTreeMap<String, String> {
 
     files.insert(
         "haar_wavelet_denoise4.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier Lossless Integer Lifting Haar Wavelet + Soft-Threshold Denoiser
+        r#"// Pure-RTL Zero-Multiplier Lossless Integer Lifting Haar Wavelet + Soft-Threshold Denoiser (v2)
+// Zero-latency algebraic identities:
+//   s = x0 + floor((x1 - x0)/2) === floor((x0 + x1)/2)  (parallel 1-adder!)
+//   |x1 - x0| >= thr  <=>  (x1 - x0 - thr >= 0) | (x0 - x1 - thr >= 0) via parallel 3:2 CSAs!
 module haar_wavelet_denoise4 (
     input  logic              clk,
     input  logic              rst_n,
@@ -464,24 +467,46 @@ module haar_wavelet_denoise4 (
     output logic signed [8:0] d0_q, d1_q,
     output logic        [1:0] denoise_mask_q
 );
-    logic signed [8:0] d0_c, d1_c;
-    logic signed [7:0] s0_c, s1_c;
-    logic        [8:0] abs0, abs1;
-    logic        [7:0] a0_sat, a1_sat;
-    logic        [1:0] m_c;
+    // Parallel difference & sum (exact lifting identity: s = (x0 + x1) >>> 1)
+    wire signed [8:0] d0_c   = {x1[7], x1} - {x0[7], x0};
+    wire signed [8:0] d1_c   = {x3[7], x3} - {x2[7], x2};
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire signed [8:0] sum0_c = {x0[7], x0} + {x1[7], x1};
+    wire signed [8:0] sum1_c = {x2[7], x2} + {x3[7], x3};
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire signed [7:0] s0_c   = sum0_c[8:1];
+    wire signed [7:0] s1_c   = sum1_c[8:1];
 
-    always_comb begin
-        d0_c   = {x1[7], x1} - {x0[7], x0};
-        d1_c   = {x3[7], x3} - {x2[7], x2};
-        s0_c   = x0 + d0_c[8:1];
-        s1_c   = x2 + d1_c[8:1];
-        abs0   = d0_c[8] ? (-d0_c) : d0_c;
-        abs1   = d1_c[8] ? (-d1_c) : d1_c;
-        a0_sat = abs0[8] ? 8'hFF : abs0[7:0];
-        a1_sat = abs1[8] ? 8'hFF : abs1[7:0];
-        m_c[0] = (a0_sat >= thr);
-        m_c[1] = (a1_sat >= thr);
-    end
+    // Parallel 3:2 CSA threshold compare: |x1 - x0| >= thr (exact for all i8 x i8 x u8)
+    wire [9:0] p0_a = {{2{x1[7]}}, x1};
+    wire [9:0] p0_b = {{2{~x0[7]}}, ~x0};
+    wire [9:0] p0_c = {2'b11, ~thr};
+    wire [9:0] p0_s = p0_a ^ p0_b ^ p0_c;
+
+    wire [9:0] n0_a = {{2{x0[7]}}, x0};
+    wire [9:0] n0_b = {{2{~x1[7]}}, ~x1};
+    wire [9:0] n0_s = n0_a ^ n0_b ^ p0_c;
+
+    wire [9:0] p1_a = {{2{x3[7]}}, x3};
+    wire [9:0] p1_b = {{2{~x2[7]}}, ~x2};
+    wire [9:0] p1_s = p1_a ^ p1_b ^ p0_c;
+
+    wire [9:0] n1_a = {{2{x2[7]}}, x2};
+    wire [9:0] n1_b = {{2{~x3[7]}}, ~x3};
+    wire [9:0] n1_s = n1_a ^ n1_b ^ p0_c;
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [9:0] p0_maj = (p0_a & p0_b) | (p0_b & p0_c) | (p0_a & p0_c);
+    wire [9:0] n0_maj = (n0_a & n0_b) | (n0_b & p0_c) | (n0_a & p0_c);
+    wire [9:0] p1_maj = (p1_a & p1_b) | (p1_b & p0_c) | (p1_a & p0_c);
+    wire [9:0] n1_maj = (n1_a & n1_b) | (n1_b & p0_c) | (n1_a & p0_c);
+    wire [9:0] t0_p   = p0_s + {p0_maj[8:0], 1'b0} + 10'd2;
+    wire [9:0] t0_n   = n0_s + {n0_maj[8:0], 1'b0} + 10'd2;
+    wire [9:0] t1_p   = p1_s + {p1_maj[8:0], 1'b0} + 10'd2;
+    wire [9:0] t1_n   = n1_s + {n1_maj[8:0], 1'b0} + 10'd2;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    wire [1:0] m_c = {((~t1_p[9]) | (~t1_n[9])), ((~t0_p[9]) | (~t0_n[9]))};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -501,7 +526,12 @@ endmodule
 
     files.insert(
         "neo_spike_detect4.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier 4-Channel L1-NEO Spike Detector (DC & Linear-Drift Invariant + Refractory)
+        r#"// Pure-RTL Zero-Multiplier 4-Channel L1-NEO Spike Detector (v3)
+// Exact zero-latency state-retimed algebraic invariant:
+//   k_q[c] === 2*p1[c] - p2[c] (exact from reset=0: on en, k_q <= 2*ch - p1, p1 <= ch)
+//   => lap = k_q - ch (2-operand sub, eliminates 3-operand CSA & p2_0..3 registers!)
+//   + Parallel 3+3+4 CSel for (k_q - ch) & (ch - k_q) (eliminates serial abs carry chain)
+//   + 2+2+2+2 parallel-prefix uge8 comparators + 1-level max4 + LUT popcount
 module neo_spike_detect4 (
     input  logic              clk,
     input  logic              rst_n,
@@ -513,53 +543,119 @@ module neo_spike_detect4 (
     output logic        [7:0] peak_neo_q
 );
     logic signed [7:0] p1_0, p1_1, p1_2, p1_3;
-    logic signed [7:0] p2_0, p2_1, p2_2, p2_3;
+    logic signed [9:0] k_0,  k_1,  k_2,  k_3;
     logic        [3:0] refrac_q;
 
-    logic signed [9:0] lap0, lap1, lap2, lap3;
-    logic        [9:0] ab0, ab1, ab2, ab3;
-    logic        [7:0] e0, e1, e2, e3, m01, m23, pk_c;
-    logic        [3:0] fire_c;
-    logic        [2:0] cnt_c;
+    // 10-bit 3+3+4 Carry-Select adder (a + b + 1)
+    function automatic [9:0] csel10_inc(input [9:0] a, input [9:0] b);
+        logic [3:0] lo;
+        logic [3:0] m0, m1, mid;
+        logic [3:0] h0, h1;
+        begin
+            lo  = {1'b0, a[2:0]} + {1'b0, b[2:0]} + 4'd1;
+            m0  = {1'b0, a[5:3]} + {1'b0, b[5:3]};
+            m1  = {1'b0, a[5:3]} + {1'b0, b[5:3]} + 4'd1;
+            mid = lo[3] ? m1 : m0;
+            h0  = a[9:6] + b[9:6];
+            h1  = a[9:6] + b[9:6] + 4'd1;
+            csel10_inc = {mid[3] ? h1 : h0, mid[2:0], lo[2:0]};
+        end
+    endfunction
 
-    always_comb begin
-        lap0 = ({{2{p1_0[7]}}, p1_0} - {{2{p2_0[7]}}, p2_0}) + ({{2{p1_0[7]}}, p1_0} - {{2{ch0[7]}}, ch0});
-        lap1 = ({{2{p1_1[7]}}, p1_1} - {{2{p2_1[7]}}, p2_1}) + ({{2{p1_1[7]}}, p1_1} - {{2{ch1[7]}}, ch1});
-        lap2 = ({{2{p1_2[7]}}, p1_2} - {{2{p2_2[7]}}, p2_2}) + ({{2{p1_2[7]}}, p1_2} - {{2{ch2[7]}}, ch2});
-        lap3 = ({{2{p1_3[7]}}, p1_3} - {{2{p2_3[7]}}, p2_3}) + ({{2{p1_3[7]}}, p1_3} - {{2{ch3[7]}}, ch3});
+    // Parallel |k_q - ch| saturated to 8 bits (note |lap| <= 510 => ab[9] === 0 always)
+    function automatic [7:0] neo_abs_sat8(
+        input logic signed [9:0] k,
+        input logic signed [7:0] ch
+    );
+        logic [9:0] ch10, lp;
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic [9:0] ln;
+        /* verilator lint_on UNUSEDSIGNAL */
+        logic [7:0] ep, en_v;
+        begin
+            ch10 = {{2{ch[7]}}, ch};
+            lp   = csel10_inc(k, ~ch10);     // k - ch
+            ln   = csel10_inc(ch10, ~k);     // ch - k
+            ep   = lp[8] ? 8'hFF : lp[7:0];
+            en_v = ln[8] ? 8'hFF : ln[7:0];
+            neo_abs_sat8 = lp[9] ? en_v : ep;
+        end
+    endfunction
 
-        ab0 = lap0[9] ? (-lap0) : lap0;
-        ab1 = lap1[9] ? (-lap1) : lap1;
-        ab2 = lap2[9] ? (-lap2) : lap2;
-        ab3 = lap3[9] ? (-lap3) : lap3;
+    // 2+2+2+2 parallel-prefix unsigned >= comparator (zero ripple-carry!)
+    function automatic logic uge8(input [7:0] a, input [7:0] b);
+        logic g3, e3, g2, e2, g1, e1, ge0;
+        logic g32, e32, ge10;
+        begin
+            g3  = (a[7] & ~b[7]) | (~(a[7] ^ b[7]) & a[6] & ~b[6]);
+            e3  = ~(a[7] ^ b[7]) & ~(a[6] ^ b[6]);
+            g2  = (a[5] & ~b[5]) | (~(a[5] ^ b[5]) & a[4] & ~b[4]);
+            e2  = ~(a[5] ^ b[5]) & ~(a[4] ^ b[4]);
+            g1  = (a[3] & ~b[3]) | (~(a[3] ^ b[3]) & a[2] & ~b[2]);
+            e1  = ~(a[3] ^ b[3]) & ~(a[2] ^ b[2]);
+            ge0 = (a[1] & ~b[1]) | (~(a[1] ^ b[1]) & (a[0] | ~b[0]));
 
-        e0 = (|ab0[9:8]) ? 8'hFF : ab0[7:0];
-        e1 = (|ab1[9:8]) ? 8'hFF : ab1[7:0];
-        e2 = (|ab2[9:8]) ? 8'hFF : ab2[7:0];
-        e3 = (|ab3[9:8]) ? 8'hFF : ab3[7:0];
+            g32  = g3 | (e3 & g2);
+            e32  = e3 & e2;
+            ge10 = g1 | (e1 & ge0);
+            uge8 = g32 | (e32 & ge10);
+        end
+    endfunction
 
-        fire_c[0] = (e0 >= spike_thr) && !refrac_q[0];
-        fire_c[1] = (e1 >= spike_thr) && !refrac_q[1];
-        fire_c[2] = (e2 >= spike_thr) && !refrac_q[2];
-        fire_c[3] = (e3 >= spike_thr) && !refrac_q[3];
+    // Next-cycle precomputed k_next = 2*ch - p1 (runs completely in parallel!)
+    wire signed [9:0] kn_0 = {ch0[7], ch0, 1'b0} - {{2{p1_0[7]}}, p1_0};
+    wire signed [9:0] kn_1 = {ch1[7], ch1, 1'b0} - {{2{p1_1[7]}}, p1_1};
+    wire signed [9:0] kn_2 = {ch2[7], ch2, 1'b0} - {{2{p1_2[7]}}, p1_2};
+    wire signed [9:0] kn_3 = {ch3[7], ch3, 1'b0} - {{2{p1_3[7]}}, p1_3};
 
-        cnt_c = {2'd0, fire_c[0]} + {2'd0, fire_c[1]} + {2'd0, fire_c[2]} + {2'd0, fire_c[3]};
-        m01   = (e0 >= e1) ? e0 : e1;
-        m23   = (e2 >= e3) ? e2 : e3;
-        pk_c  = (m01 >= m23) ? m01 : m23;
-    end
+    wire [7:0] e0 = neo_abs_sat8(k_0, ch0);
+    wire [7:0] e1 = neo_abs_sat8(k_1, ch1);
+    wire [7:0] e2 = neo_abs_sat8(k_2, ch2);
+    wire [7:0] e3 = neo_abs_sat8(k_3, ch3);
+
+    wire [3:0] fire_c = {
+        uge8(e3, spike_thr) & (~refrac_q[3]),
+        uge8(e2, spike_thr) & (~refrac_q[2]),
+        uge8(e1, spike_thr) & (~refrac_q[1]),
+        uge8(e0, spike_thr) & (~refrac_q[0])
+    };
+
+    // Direct 4-input popcount
+    wire p01_s = fire_c[0] ^ fire_c[1];
+    wire p01_c = fire_c[0] & fire_c[1];
+    wire p23_s = fire_c[2] ^ fire_c[3];
+    wire p23_c = fire_c[2] & fire_c[3];
+    wire [2:0] cnt_c = {
+        (p01_c & p23_c),
+        (p01_c ^ p23_c) ^ (p01_s & p23_s),
+        (p01_s ^ p23_s)
+    };
+
+    // 1-level 6-pair parallel max4 with 2+2+2+2 prefix comparators + strictly one-hot AOI mux!
+    wire g01 = uge8(e0, e1);
+    wire g02 = uge8(e0, e2);
+    wire g03 = uge8(e0, e3);
+    wire g12 = uge8(e1, e2);
+    wire g13 = uge8(e1, e3);
+    wire g23 = uge8(e2, e3);
+
+    wire w0 =   g01  &   g02  &   g03;
+    wire w1 = (~g01) &   g12  &   g13;
+    wire w2 = (~g02) & (~g12) &   g23;
+    wire w3 = (~g03) & (~g13) & (~g23);
+    wire [7:0] pk_c = ({8{w0}} & e0) | ({8{w1}} & e1) | ({8{w2}} & e2) | ({8{w3}} & e3);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             p1_0 <= 8'sd0; p1_1 <= 8'sd0; p1_2 <= 8'sd0; p1_3 <= 8'sd0;
-            p2_0 <= 8'sd0; p2_1 <= 8'sd0; p2_2 <= 8'sd0; p2_3 <= 8'sd0;
+            k_0  <= 10'sd0; k_1 <= 10'sd0; k_2 <= 10'sd0; k_3 <= 10'sd0;
             refrac_q     <= 4'd0;
             spike_mask_q <= 4'd0;
             spike_cnt_q  <= 3'd0;
             peak_neo_q   <= 8'd0;
         end else if (en) begin
-            p2_0 <= p1_0; p2_1 <= p1_1; p2_2 <= p1_2; p2_3 <= p1_3;
             p1_0 <= ch0;  p1_1 <= ch1;  p1_2 <= ch2;  p1_3 <= ch3;
+            k_0  <= kn_0; k_1  <= kn_1; k_2  <= kn_2; k_3  <= kn_3;
             refrac_q     <= fire_c;
             spike_mask_q <= fire_c;
             spike_cnt_q  <= cnt_c;
@@ -573,7 +669,11 @@ endmodule
 
     files.insert(
         "motor_intent_dec4.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier 4-Channel W2A1 2D Motor-Intent Velocity & Neural Click Decoder
+        r#"// Pure-RTL Zero-Multiplier 4-Channel W2A1 2D Motor-Intent Velocity & Neural Click Decoder (v2)
+// Zero-latency algebraic identities:
+//   1) All W2A1 deltas are multiples of 16 ({-1,0,+1,+2}<<4): sum in 5-bit signed, zero low-4b logic!
+//   2) Split 4+6 speculative CSA+CSel for vx - (vx>>>2) + (dvx_hi<<4), zero 10-bit sat8 comparators!
+//   3) Direct 4-input popcount + 4+4 CSel saturating total_spikes counter
 module motor_intent_dec4 (
     input  logic              clk,
     input  logic              rst_n,
@@ -586,43 +686,76 @@ module motor_intent_dec4 (
     output logic              click_q,
     output logic        [7:0] total_spikes_q
 );
-    function automatic logic signed [9:0] dec_w2(input logic spk, input logic [1:0] w);
+    // W2A1 delta divided by 16: {-1, 0, +1, +2} in 3-bit signed
+    function automatic logic signed [2:0] dec_w2_hi(input logic spk, input logic [1:0] w);
         begin
-            if (!spk) dec_w2 = 10'sd0;
-            else begin
-                case (w)
-                    2'd1:    dec_w2 = 10'sd16;
-                    2'd2:    dec_w2 = -10'sd16;
-                    2'd3:    dec_w2 = 10'sd32;
-                    default: dec_w2 = 10'sd0;
-                endcase
-            end
+            // w=0 -> 000, w=1 -> 001 (+1), w=2 -> 111 (-1), w=3 -> 010 (+2)
+            dec_w2_hi[2] = spk &  w[1] & (~w[0]);
+            dec_w2_hi[1] = spk &  w[1];
+            dec_w2_hi[0] = spk & (w[1] ^ w[0]);
         end
     endfunction
 
-    function automatic logic signed [7:0] sat8(input logic signed [9:0] v);
+    // Leaky-integrate + scaled-16 delta + exact sat8 in parallel 4+6 split
+    function automatic logic signed [7:0] leak_add_sat8(
+        input logic signed [7:0] vq,
+        input logic signed [4:0] dv_hi
+    );
+        logic [4:0] lo5;
+        /* verilator lint_off UNUSEDSIGNAL */
+        logic [5:0] a6, b6, c6, s6, m6, k6, hi0, hi1, hi;
+        /* verilator lint_on UNUSEDSIGNAL */
+        logic       ov_pos, ov_neg;
         begin
-            if (v > 10'sd127)       sat8 = 8'sd127;
-            else if (v < -10'sd128) sat8 = -8'sd128;
-            else                    sat8 = v[7:0];
+            lo5 = {1'b0, vq[3:0]} + {1'b0, ~vq[5:2]} + 5'd1;
+            a6  = {{2{vq[7]}}, vq[7:4]};
+            b6  = {{4{~vq[7]}}, ~vq[7:6]};
+            c6  = {dv_hi[4], dv_hi};
+            s6  = a6 ^ b6 ^ c6;
+            m6  = (a6 & b6) | (b6 & c6) | (a6 & c6);
+            k6  = {m6[4:0], 1'b0};
+            hi0 = s6 + k6;
+            hi1 = s6 + k6 + 6'd1;
+            hi  = lo5[4] ? hi1 : hi0;
+            ov_pos = (~hi[5]) & (hi[4] | hi[3]);
+            ov_neg =   hi[5]  & (~(hi[4] & hi[3]));
+            leak_add_sat8 = ov_pos ? 8'sd127 : (ov_neg ? -8'sd128 : {hi[3:0], lo5[3:0]});
         end
     endfunction
 
-    logic signed [9:0] dvx, dvy, vx_n10, vy_n10;
-    logic        [2:0] cnt_c;
-    logic        [8:0] tot_sum;
+    wire signed [2:0] dx0 = dec_w2_hi(spike_mask[0], wx0);
+    wire signed [2:0] dx1 = dec_w2_hi(spike_mask[1], wx1);
+    wire signed [2:0] dx2 = dec_w2_hi(spike_mask[2], wx2);
+    wire signed [2:0] dx3 = dec_w2_hi(spike_mask[3], wx3);
+    wire signed [3:0] dx01 = {dx0[2], dx0} + {dx1[2], dx1};
+    wire signed [3:0] dx23 = {dx2[2], dx2} + {dx3[2], dx3};
+    wire signed [4:0] dvx_hi = {dx01[3], dx01} + {dx23[3], dx23};
 
-    always_comb begin
-        dvx    = dec_w2(spike_mask[0], wx0) + dec_w2(spike_mask[1], wx1)
-               + dec_w2(spike_mask[2], wx2) + dec_w2(spike_mask[3], wx3);
-        dvy    = dec_w2(spike_mask[0], wy0) + dec_w2(spike_mask[1], wy1)
-               + dec_w2(spike_mask[2], wy2) + dec_w2(spike_mask[3], wy3);
-        vx_n10 = {{2{vx_q[7]}}, vx_q} - {{4{vx_q[7]}}, vx_q[7:2]} + dvx;
-        vy_n10 = {{2{vy_q[7]}}, vy_q} - {{4{vy_q[7]}}, vy_q[7:2]} + dvy;
-        cnt_c  = {2'd0, spike_mask[0]} + {2'd0, spike_mask[1]}
-               + {2'd0, spike_mask[2]} + {2'd0, spike_mask[3]};
-        tot_sum = {1'b0, total_spikes_q} + {6'd0, cnt_c};
-    end
+    wire signed [2:0] dy0 = dec_w2_hi(spike_mask[0], wy0);
+    wire signed [2:0] dy1 = dec_w2_hi(spike_mask[1], wy1);
+    wire signed [2:0] dy2 = dec_w2_hi(spike_mask[2], wy2);
+    wire signed [2:0] dy3 = dec_w2_hi(spike_mask[3], wy3);
+    wire signed [3:0] dy01 = {dy0[2], dy0} + {dy1[2], dy1};
+    wire signed [3:0] dy23 = {dy2[2], dy2} + {dy3[2], dy3};
+    wire signed [4:0] dvy_hi = {dy01[3], dy01} + {dy23[3], dy23};
+
+    wire signed [7:0] vx_next = leak_add_sat8(vx_q, dvx_hi);
+    wire signed [7:0] vy_next = leak_add_sat8(vy_q, dvy_hi);
+
+    wire p01_s = spike_mask[0] ^ spike_mask[1];
+    wire p01_c = spike_mask[0] & spike_mask[1];
+    wire p23_s = spike_mask[2] ^ spike_mask[3];
+    wire p23_c = spike_mask[2] & spike_mask[3];
+    wire [2:0] cnt_c = {
+        (p01_c & p23_c),
+        (p01_c ^ p23_c) ^ (p01_s & p23_s),
+        (p01_s ^ p23_s)
+    };
+
+    wire [4:0] tot_lo = {1'b0, total_spikes_q[3:0]} + {2'b00, cnt_c};
+    wire [4:0] tot_hi1 = {1'b0, total_spikes_q[7:4]} + 5'd1;
+    wire       tot_ov = tot_lo[4] & tot_hi1[4];
+    wire [7:0] tot_next = tot_ov ? 8'hFF : {(tot_lo[4] ? tot_hi1[3:0] : total_spikes_q[7:4]), tot_lo[3:0]};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -631,10 +764,10 @@ module motor_intent_dec4 (
             click_q        <= 1'b0;
             total_spikes_q <= 8'd0;
         end else if (en) begin
-            vx_q           <= sat8(vx_n10);
-            vy_q           <= sat8(vy_n10);
+            vx_q           <= vx_next;
+            vy_q           <= vy_next;
             click_q        <= (cnt_c >= click_thr);
-            total_spikes_q <= tot_sum[8] ? 8'hFF : tot_sum[7:0];
+            total_spikes_q <= tot_next;
         end
     end
 endmodule

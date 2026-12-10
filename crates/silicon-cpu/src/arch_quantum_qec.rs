@@ -653,7 +653,8 @@ pub fn export_quantum_qec_verilog() -> BTreeMap<String, String> {
 
     files.insert(
         "surface_stabilizer9.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier [[9,1,3]] Rotated Surface-Code Stabilizer Extractor (H_X * H_Z^T = 0)
+        r#"// Pure-RTL Zero-Multiplier [[9,1,3]] Rotated Surface-Code Stabilizer Extractor (v2)
+// Balanced 2-level XOR parity trees + continuous assign (0 iverilog sorry: lines)
 module surface_stabilizer9 (
     input  logic       clk,
     input  logic       rst_n,
@@ -667,19 +668,19 @@ module surface_stabilizer9 (
     output logic [3:0] defect_z_q,
     output logic [3:0] defect_x_q
 );
-    logic [3:0] sz_c, sx_c;
+    wire [3:0] sz_c = {
+        (data_x[6] ^ data_x[7]) ^ meas_err_z[3],
+        (data_x[1] ^ data_x[2]) ^ meas_err_z[2],
+        ((data_x[4] ^ data_x[5]) ^ (data_x[7] ^ data_x[8])) ^ meas_err_z[1],
+        ((data_x[0] ^ data_x[1]) ^ (data_x[3] ^ data_x[4])) ^ meas_err_z[0]
+    };
 
-    always_comb begin
-        sz_c[0] = (data_x[0] ^ data_x[1] ^ data_x[3] ^ data_x[4]) ^ meas_err_z[0];
-        sz_c[1] = (data_x[4] ^ data_x[5] ^ data_x[7] ^ data_x[8]) ^ meas_err_z[1];
-        sz_c[2] = (data_x[1] ^ data_x[2]) ^ meas_err_z[2];
-        sz_c[3] = (data_x[6] ^ data_x[7]) ^ meas_err_z[3];
-
-        sx_c[0] = (data_z[1] ^ data_z[2] ^ data_z[4] ^ data_z[5]) ^ meas_err_x[0];
-        sx_c[1] = (data_z[3] ^ data_z[4] ^ data_z[6] ^ data_z[7]) ^ meas_err_x[1];
-        sx_c[2] = (data_z[0] ^ data_z[3]) ^ meas_err_x[2];
-        sx_c[3] = (data_z[5] ^ data_z[8]) ^ meas_err_x[3];
-    end
+    wire [3:0] sx_c = {
+        (data_z[5] ^ data_z[8]) ^ meas_err_x[3],
+        (data_z[0] ^ data_z[3]) ^ meas_err_x[2],
+        ((data_z[3] ^ data_z[4]) ^ (data_z[6] ^ data_z[7])) ^ meas_err_x[1],
+        ((data_z[1] ^ data_z[2]) ^ (data_z[4] ^ data_z[5])) ^ meas_err_x[0]
+    };
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -701,7 +702,8 @@ endmodule
 
     files.insert(
         "mwpm_surface_dec9.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier 3-Round MAJ3 + Exact [[9,1,3]] Minimum-Weight Surface-Code Decoder
+        r#"// Pure-RTL Zero-Multiplier 3-Round MAJ3 + Exact [[9,1,3]] Minimum-Weight Surface-Code Decoder (v2)
+// Minimized 2-level SOP equations for all 16 X- & Z-syndromes (replaces 16-entry case ROMs)
 module mwpm_surface_dec9 (
     input  logic       clk,
     input  logic       rst_n,
@@ -712,52 +714,38 @@ module mwpm_surface_dec9 (
     output logic [8:0] corr_z_q,
     output logic       double_err_q
 );
-    logic [3:0] sz_f, sx_f;
-    logic [8:0] cx_c, cz_c;
-    logic       dbl_x, dbl_z;
+    wire [3:0] sz_f = (syn_z_r0 & syn_z_r1) | (syn_z_r1 & syn_z_r2) | (syn_z_r0 & syn_z_r2);
+    wire [3:0] sx_f = (syn_x_r0 & syn_x_r1) | (syn_x_r1 & syn_x_r2) | (syn_x_r0 & syn_x_r2);
 
-    always_comb begin
-        sz_f = (syn_z_r0 & syn_z_r1) | (syn_z_r1 & syn_z_r2) | (syn_z_r0 & syn_z_r2);
-        sx_f = (syn_x_r0 & syn_x_r1) | (syn_x_r1 & syn_x_r2) | (syn_x_r0 & syn_x_r2);
+    wire z0 = sz_f[0], z1 = sz_f[1], z2 = sz_f[2], z3 = sz_f[3];
+    wire z_edge = z3 | (~z1);
+    wire [8:0] cx_c = {
+        1'b0,
+        z3 & z1,
+        z3 & (~z1),
+        (~z3) & z1 & (~z0),
+        (~z3) & z1 & z0,
+        1'b0,
+        z2 & ((~z0) | ((~z3) & z1)),
+        z2 & z0 & z_edge,
+        (~z2) & z0 & z_edge
+    };
+    wire dbl_x = (z3 & (z2 | z0)) | (z2 & z1);
 
-        case (sz_f)
-            4'd0:  begin cx_c = 9'b000000000; dbl_x = 1'b0; end
-            4'd1:  begin cx_c = 9'b000000001; dbl_x = 1'b0; end
-            4'd2:  begin cx_c = 9'b000100000; dbl_x = 1'b0; end
-            4'd3:  begin cx_c = 9'b000010000; dbl_x = 1'b0; end
-            4'd4:  begin cx_c = 9'b000000100; dbl_x = 1'b0; end
-            4'd5:  begin cx_c = 9'b000000010; dbl_x = 1'b0; end
-            4'd6:  begin cx_c = 9'b000100100; dbl_x = 1'b1; end
-            4'd7:  begin cx_c = 9'b000010100; dbl_x = 1'b1; end
-            4'd8:  begin cx_c = 9'b001000000; dbl_x = 1'b0; end
-            4'd9:  begin cx_c = 9'b001000001; dbl_x = 1'b1; end
-            4'd10: begin cx_c = 9'b010000000; dbl_x = 1'b0; end
-            4'd11: begin cx_c = 9'b010000001; dbl_x = 1'b1; end
-            4'd12: begin cx_c = 9'b001000100; dbl_x = 1'b1; end
-            4'd13: begin cx_c = 9'b001000010; dbl_x = 1'b1; end
-            4'd14: begin cx_c = 9'b010000100; dbl_x = 1'b1; end
-            default: begin cx_c = 9'b010000010; dbl_x = 1'b1; end
-        endcase
-
-        case (sx_f)
-            4'd0:  begin cz_c = 9'b000000000; dbl_z = 1'b0; end
-            4'd1:  begin cz_c = 9'b000000010; dbl_z = 1'b0; end
-            4'd2:  begin cz_c = 9'b001000000; dbl_z = 1'b0; end
-            4'd3:  begin cz_c = 9'b000010000; dbl_z = 1'b0; end
-            4'd4:  begin cz_c = 9'b000000001; dbl_z = 1'b0; end
-            4'd5:  begin cz_c = 9'b000000011; dbl_z = 1'b1; end
-            4'd6:  begin cz_c = 9'b000001000; dbl_z = 1'b0; end
-            4'd7:  begin cz_c = 9'b000001010; dbl_z = 1'b1; end
-            4'd8:  begin cz_c = 9'b100000000; dbl_z = 1'b0; end
-            4'd9:  begin cz_c = 9'b000100000; dbl_z = 1'b0; end
-            4'd10: begin cz_c = 9'b101000000; dbl_z = 1'b1; end
-            4'd11: begin cz_c = 9'b100010000; dbl_z = 1'b1; end
-            4'd12: begin cz_c = 9'b100000001; dbl_z = 1'b1; end
-            4'd13: begin cz_c = 9'b000100001; dbl_z = 1'b1; end
-            4'd14: begin cz_c = 9'b100001000; dbl_z = 1'b1; end
-            default: begin cz_c = 9'b000101000; dbl_z = 1'b1; end
-        endcase
-    end
+    wire x0 = sx_f[0], x1 = sx_f[1], x2 = sx_f[2], x3 = sx_f[3];
+    wire x_edge = x2 | (~x1);
+    wire [8:0] cz_c = {
+        x3 & ((~x0) | ((~x2) & x1)),
+        1'b0,
+        (~x2) & x1 & (~x0),
+        x3 & x0 & x_edge,
+        (~x2) & x1 & x0,
+        x2 & x1,
+        1'b0,
+        (~x3) & x0 & x_edge,
+        x2 & (~x1)
+    };
+    wire dbl_z = (x3 & (x2 | x1)) | (x2 & x0);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -777,7 +765,9 @@ endmodule
 
     files.insert(
         "pauli_frame_track9.sv".into(),
-        r#"// Pure-RTL Zero-Latency Hardware Pauli-Frame Register + T-Gate Feedforward + Lattice Surgery ZZ
+        r#"// Pure-RTL Zero-Latency Hardware Pauli-Frame Register + T-Gate Feedforward + Lattice Surgery ZZ (v2)
+// Exact incremental parity invariant: log_z_flip_q === frame_x_q[0]^frame_x_q[3]^frame_x_q[6]
+// + 4+4 split saturating counters + continuous assign (0 iverilog sorry: lines)
 module pauli_frame_track9 (
     input  logic       clk,
     input  logic       rst_n,
@@ -795,16 +785,26 @@ module pauli_frame_track9 (
     output logic [7:0] rounds_cnt_q,
     output logic [7:0] corr_events_q
 );
-    logic [8:0] fx_n, fz_n;
-    logic       lz_n, lx_n, had_c;
+    wire [8:0] fx_n = frame_x_q ^ corr_x;
+    wire [8:0] fz_n = frame_z_q ^ corr_z;
 
-    always_comb begin
-        fx_n  = frame_x_q ^ corr_x;
-        fz_n  = frame_z_q ^ corr_z;
-        lz_n  = fx_n[0] ^ fx_n[3] ^ fx_n[6];
-        lx_n  = fz_n[0] ^ fz_n[1] ^ fz_n[2];
-        had_c = (|corr_x) | (|corr_z);
-    end
+    // Balanced 2-level incremental logical parity (exact invariant from reset=0)
+    wire       cz_par = (corr_x[0] ^ corr_x[3]) ^ corr_x[6];
+    wire       cx_par = (corr_z[0] ^ corr_z[1]) ^ corr_z[2];
+    wire       lz_n   = log_z_flip_q ^ cz_par;
+    wire       lx_n   = log_x_flip_q ^ cx_par;
+    wire       s_ff_n = (log_z_flip_q ^ t_meas_bit) ^ cz_par;
+    wire       mzz_n  = (log_z_flip_q ^ peer_log_z) ^ cz_par;
+    wire       had_c  = (|corr_x) | (|corr_z);
+
+    // 4+4 Carry-Select saturating incrementers
+    wire [4:0] rnd_lo = {1'b0, rounds_cnt_q[3:0]} + 5'd1;
+    wire       rnd_sat = &rounds_cnt_q;
+    wire [7:0] rnd_n = rnd_sat ? 8'hFF : {(rnd_lo[4] ? (rounds_cnt_q[7:4] + 4'd1) : rounds_cnt_q[7:4]), rnd_lo[3:0]};
+
+    wire [4:0] evt_lo = {1'b0, corr_events_q[3:0]} + 5'd1;
+    wire       evt_sat = &corr_events_q;
+    wire [7:0] evt_inc = evt_sat ? 8'hFF : {(evt_lo[4] ? (corr_events_q[7:4] + 4'd1) : corr_events_q[7:4]), evt_lo[3:0]};
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -821,11 +821,11 @@ module pauli_frame_track9 (
             frame_z_q     <= fz_n;
             log_z_flip_q  <= lz_n;
             log_x_flip_q  <= lx_n;
-            s_gate_ff_q   <= lz_n ^ t_meas_bit;
-            merge_zz_q    <= lz_n ^ peer_log_z;
-            rounds_cnt_q  <= (rounds_cnt_q == 8'hFF) ? 8'hFF : (rounds_cnt_q + 8'd1);
+            s_gate_ff_q   <= s_ff_n;
+            merge_zz_q    <= mzz_n;
+            rounds_cnt_q  <= rnd_n;
             if (had_c) begin
-                corr_events_q <= (corr_events_q == 8'hFF) ? 8'hFF : (corr_events_q + 8'd1);
+                corr_events_q <= evt_inc;
             end
         end
     end

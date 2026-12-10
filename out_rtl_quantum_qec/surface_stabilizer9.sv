@@ -1,4 +1,5 @@
-// Pure-RTL Zero-Multiplier [[9,1,3]] Rotated Surface-Code Stabilizer Extractor (H_X * H_Z^T = 0)
+// Pure-RTL Zero-Multiplier [[9,1,3]] Rotated Surface-Code Stabilizer Extractor (v2)
+// Balanced 2-level XOR parity trees + continuous assign (0 iverilog sorry: lines)
 module surface_stabilizer9 (
     input  logic       clk,
     input  logic       rst_n,
@@ -12,19 +13,19 @@ module surface_stabilizer9 (
     output logic [3:0] defect_z_q,
     output logic [3:0] defect_x_q
 );
-    logic [3:0] sz_c, sx_c;
+    wire [3:0] sz_c = {
+        (data_x[6] ^ data_x[7]) ^ meas_err_z[3],
+        (data_x[1] ^ data_x[2]) ^ meas_err_z[2],
+        ((data_x[4] ^ data_x[5]) ^ (data_x[7] ^ data_x[8])) ^ meas_err_z[1],
+        ((data_x[0] ^ data_x[1]) ^ (data_x[3] ^ data_x[4])) ^ meas_err_z[0]
+    };
 
-    always_comb begin
-        sz_c[0] = (data_x[0] ^ data_x[1] ^ data_x[3] ^ data_x[4]) ^ meas_err_z[0];
-        sz_c[1] = (data_x[4] ^ data_x[5] ^ data_x[7] ^ data_x[8]) ^ meas_err_z[1];
-        sz_c[2] = (data_x[1] ^ data_x[2]) ^ meas_err_z[2];
-        sz_c[3] = (data_x[6] ^ data_x[7]) ^ meas_err_z[3];
-
-        sx_c[0] = (data_z[1] ^ data_z[2] ^ data_z[4] ^ data_z[5]) ^ meas_err_x[0];
-        sx_c[1] = (data_z[3] ^ data_z[4] ^ data_z[6] ^ data_z[7]) ^ meas_err_x[1];
-        sx_c[2] = (data_z[0] ^ data_z[3]) ^ meas_err_x[2];
-        sx_c[3] = (data_z[5] ^ data_z[8]) ^ meas_err_x[3];
-    end
+    wire [3:0] sx_c = {
+        (data_z[5] ^ data_z[8]) ^ meas_err_x[3],
+        (data_z[0] ^ data_z[3]) ^ meas_err_x[2],
+        ((data_z[3] ^ data_z[4]) ^ (data_z[6] ^ data_z[7])) ^ meas_err_x[1],
+        ((data_z[1] ^ data_z[2]) ^ (data_z[4] ^ data_z[5])) ^ meas_err_x[0]
+    };
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
