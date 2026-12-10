@@ -623,61 +623,67 @@ module gnn_msg_agg4 (
     output logic signed [7:0] mean_q,
     output logic [2:0]        deg_q
 );
-    logic signed [9:0] sum10, mean10, sum_div3;
-    logic signed [7:0] x0, x1, x2, x3, max_all, max_c, sum_c, mean_c;
-    logic [2:0] deg_c;
+    // 4:2 CSA + 3+3+4 Prefix CSel for sum10
+    wire [9:0] s0  = valid[0] ? {{2{m0[7]}}, m0} : 10'd0;
+    wire [9:0] s1  = valid[1] ? {{2{m1[7]}}, m1} : 10'd0;
+    wire [9:0] s2  = valid[2] ? {{2{m2[7]}}, m2} : 10'd0;
+    wire [9:0] s3  = valid[3] ? {{2{m3[7]}}, m3} : 10'd0;
+    wire [9:0] sa1 = s0 ^ s1 ^ s2;
+    wire [9:0] ca1 = {((s0[8:0] & s1[8:0]) | (s0[8:0] & s2[8:0]) | (s1[8:0] & s2[8:0])), 1'b0};
+    wire [9:0] sa2 = sa1 ^ ca1 ^ s3;
+    wire [9:0] ca2 = {((sa1[8:0] & ca1[8:0]) | (sa1[8:0] & s3[8:0]) | (ca1[8:0] & s3[8:0])), 1'b0};
 
+    wire [3:0] p_lo = {1'b0, sa2[2:0]} + {1'b0, ca2[2:0]};
+    wire [3:0] p_m0 = {1'b0, sa2[5:3]} + {1'b0, ca2[5:3]};
+    wire [3:0] p_m1 = {1'b0, sa2[5:3]} + {1'b0, ca2[5:3]} + 4'd1;
+    wire [3:0] p_h0 = sa2[9:6] + ca2[9:6];
+    wire [3:0] p_h1 = sa2[9:6] + ca2[9:6] + 4'd1;
+    wire       p_c6 = p_lo[3] ? p_m1[3] : p_m0[3];
+    wire [9:0] sum_u = {(p_c6 ? p_h1 : p_h0), (p_lo[3] ? p_m1[2:0] : p_m0[2:0]), p_lo[2:0]};
+
+    wire       sp_ovf = ~sum_u[9] & (sum_u[8] | sum_u[7]);
+    wire       sn_ovf =  sum_u[9] & ~(sum_u[8] & sum_u[7]);
+    wire signed [7:0] sum_c = sp_ovf ? 8'sd127 : (sn_ovf ? -8'sd128 : $signed(sum_u[7:0]));
+
+    // Exact 4-bit popcount for deg_c
+    wire [1:0] v_ab = {1'b0, valid[0]} + {1'b0, valid[1]};
+    wire [1:0] v_cd = {1'b0, valid[2]} + {1'b0, valid[3]};
+    wire [2:0] deg_c = {1'b0, v_ab} + {1'b0, v_cd};
+
+    // 1-level 6-pair parallel Max4
+    wire signed [7:0] x0 = valid[0] ? m0 : -8'sd128;
+    wire signed [7:0] x1 = valid[1] ? m1 : -8'sd128;
+    wire signed [7:0] x2 = valid[2] ? m2 : -8'sd128;
+    wire signed [7:0] x3 = valid[3] ? m3 : -8'sd128;
+    wire g01 = (x0 >= x1); wire g02 = (x0 >= x2); wire g03 = (x0 >= x3);
+    wire g12 = (x1 >= x2); wire g13 = (x1 >= x3); wire g23 = (x2 >= x3);
+    wire w0 =  g01 &  g02 &  g03;
+    wire w1 = ~g01 &  g12 &  g13;
+    wire w2 = ~g02 & ~g12 &  g23;
+    wire w3 = ~g03 & ~g13 & ~g23;
+    wire signed [7:0] max_all = $signed(({8{w0}} & x0) | ({8{w1}} & x1) | ({8{w2}} & x2) | ({8{w3}} & x3));
+    wire signed [7:0] max_c   = (|valid) ? max_all : 8'sd0;
+
+    // Exact 2+4+4 CSel for sum_div3 = ((sum10 + (sum10 >>> 2)) >>> 2)[7:0]
+    // Proven theorem: for all deg in {0,1,2,3,4}, mean is strictly in [-128, +127] (zero saturation needed!)
+    wire [9:0] sh2_u = {{2{sum_u[9]}}, sum_u[9:2]};
+    wire       d_c2  = (sum_u[1] & sh2_u[1]) | ((sum_u[1] ^ sh2_u[1]) & (sum_u[0] & sh2_u[0]));
+    wire [4:0] d_m0  = {1'b0, sum_u[5:2]} + {1'b0, sh2_u[5:2]};
+    wire [4:0] d_m1  = {1'b0, sum_u[5:2]} + {1'b0, sh2_u[5:2]} + 5'd1;
+    wire [3:0] d_h0  = sum_u[9:6] + sh2_u[9:6];
+    wire [3:0] d_h1  = sum_u[9:6] + sh2_u[9:6] + 4'd1;
+    wire       d_c6  = d_c2 ? d_m1[4] : d_m0[4];
+    wire signed [7:0] div3_8 = $signed({(d_c6 ? d_h1 : d_h0), (d_c2 ? d_m1[3:0] : d_m0[3:0])});
+
+    logic signed [7:0] mean_c;
     always_comb begin
-        logic [9:0] s0, s1, s2, s3, sa1, ca1, sa2, ca2;
-        logic [5:0] lo;
-        logic [4:0] hi0, hi1;
-        logic g01, g02, g03, g12, g13, g23;
-        logic w0, w1, w2, w3;
-        logic sp_ovf, sn_ovf, mp_ovf, mn_ovf;
-
-        s0 = valid[0] ? {{2{m0[7]}}, m0} : 10'd0;
-        s1 = valid[1] ? {{2{m1[7]}}, m1} : 10'd0;
-        s2 = valid[2] ? {{2{m2[7]}}, m2} : 10'd0;
-        s3 = valid[3] ? {{2{m3[7]}}, m3} : 10'd0;
-        sa1 = s0 ^ s1 ^ s2;
-        ca1 = {((s0[8:0] & s1[8:0]) | (s0[8:0] & s2[8:0]) | (s1[8:0] & s2[8:0])), 1'b0};
-        sa2 = sa1 ^ ca1 ^ s3;
-        ca2 = {((sa1[8:0] & ca1[8:0]) | (sa1[8:0] & s3[8:0]) | (ca1[8:0] & s3[8:0])), 1'b0};
-        lo  = {1'b0, sa2[4:0]} + {1'b0, ca2[4:0]};
-        hi0 = sa2[9:5] + ca2[9:5];
-        hi1 = sa2[9:5] + ca2[9:5] + 5'd1;
-        sum10 = $signed({(lo[5] ? hi1 : hi0), lo[4:0]});
-
-        sp_ovf = ~sum10[9] & (sum10[8] | sum10[7]);
-        sn_ovf =  sum10[9] & ~(sum10[8] & sum10[7]);
-        sum_c  = sp_ovf ? 8'sd127 : (sn_ovf ? -8'sd128 : sum10[7:0]);
-
-        deg_c = {2'd0, valid[0]} + {2'd0, valid[1]} + {2'd0, valid[2]} + {2'd0, valid[3]};
-
-        x0 = valid[0] ? m0 : -8'sd128;
-        x1 = valid[1] ? m1 : -8'sd128;
-        x2 = valid[2] ? m2 : -8'sd128;
-        x3 = valid[3] ? m3 : -8'sd128;
-        g01 = (x0 >= x1); g02 = (x0 >= x2); g03 = (x0 >= x3);
-        g12 = (x1 >= x2); g13 = (x1 >= x3); g23 = (x2 >= x3);
-        w0 =  g01 &  g02 &  g03;
-        w1 = ~g01 &  g12 &  g13;
-        w2 = ~g02 & ~g12 &  g23;
-        w3 = ~g03 & ~g13 & ~g23;
-        max_all = $signed(({8{w0}} & x0) | ({8{w1}} & x1) | ({8{w2}} & x2) | ({8{w3}} & x3));
-        max_c   = (|valid) ? max_all : 8'sd0;
-
-        sum_div3 = (sum10 + (sum10 >>> 2)) >>> 2;
         case (deg_c)
-            3'd0:    mean10 = 10'sd0;
-            3'd1:    mean10 = sum10;
-            3'd2:    mean10 = sum10 >>> 1;
-            3'd3:    mean10 = sum_div3;
-            default: mean10 = sum10 >>> 2;
+            3'd0:    mean_c = 8'sd0;
+            3'd1:    mean_c = $signed(sum_u[7:0]);
+            3'd2:    mean_c = $signed(sum_u[8:1]);
+            3'd3:    mean_c = div3_8;
+            default: mean_c = $signed(sum_u[9:2]);
         endcase
-        mp_ovf = ~mean10[9] & (mean10[8] | mean10[7]);
-        mn_ovf =  mean10[9] & ~(mean10[8] & mean10[7]);
-        mean_c = mp_ovf ? 8'sd127 : (mn_ovf ? -8'sd128 : mean10[7:0]);
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -694,7 +700,8 @@ endmodule
 
     files.insert(
         "node_update_res4.sv".into(),
-        r#"// Auto-generated by ce-silicon — Zero-Multiplier GraphSAGE / GIN / PNA Residual Node Update
+        r#"// Auto-generated by ce-silicon — Zero-Multiplier GraphSAGE / GIN / PNA Residual Node Update v2
+// O(1) w_self saturating mux + 4+5 CSel signed PNA avg + 3:2 CSA + 3+3+4 Prefix CSel total10 + O(1) sat/ReLU!
 module node_update_res4 (
     input  logic              clk,
     input  logic              rst_n,
@@ -709,34 +716,55 @@ module node_update_res4 (
     input  logic              relu_en,
     output logic signed [7:0] h_next_q
 );
-    logic signed [9:0] self_s, agg_s, total10, pna_s;
-    logic signed [7:0] self_c, clamped, next_c;
+    // 1. O(1) saturating w_self * h_self (zero 10-bit comparators!)
+    wire [7:0] h_inv     = ~h_self;
+    wire [4:0] neg_lo    = {1'b0, h_inv[3:0]} + 5'd1;
+    wire [3:0] neg_hi    = neg_lo[4] ? (h_inv[7:4] + 4'd1) : h_inv[7:4];
+    wire       is_m128   = h_self[7] & ~(|h_self[6:0]);
+    wire [7:0] neg_sat8  = is_m128 ? 8'h7F : {neg_hi, neg_lo[3:0]};
+    wire       dbl_ovf   = h_self[7] ^ h_self[6];
+    wire [7:0] dbl_sat8  = dbl_ovf ? (h_self[7] ? 8'h80 : 8'h7F) : {h_self[6:0], 1'b0};
 
-    always_comb begin
-        unique case (w_self)
-            2'b00: self_s = 10'sd0;
-            2'b01: self_s = {{2{h_self[7]}}, h_self};
-            2'b10: self_s = -{{2{h_self[7]}}, h_self};
-            2'b11: self_s = {{1{h_self[7]}}, h_self, 1'b0};
-        endcase
-        if (self_s > 127)       self_c = 8'sd127;
-        else if (self_s < -128) self_c = -8'sd128;
-        else                    self_c = self_s[7:0];
+    wire [7:0] self_c = (w_self == 2'b00) ? 8'd0 :
+                        (w_self == 2'b01) ? h_self :
+                        (w_self == 2'b10) ? neg_sat8 :
+                                            dbl_sat8;
 
-        pna_s = ({{2{agg_sum[7]}}, agg_sum} + {{2{agg_max[7]}}, agg_max}) >>> 1;
-        unique case (agg_mode)
-            2'b00: agg_s = {{2{agg_sum[7]}}, agg_sum};
-            2'b01: agg_s = {{2{agg_mean[7]}}, agg_mean};
-            2'b10: agg_s = {{2{agg_max[7]}}, agg_max};
-            2'b11: agg_s = pna_s;
-        endcase
+    // 2. Fast 4+5 CSel for pna8 = (agg_sum + agg_max) >>> 1 (exact signed arithmetic shift matching l5_graph_gnn.rs!)
+    wire [8:0] as9       = {agg_sum[7], agg_sum};
+    wire [8:0] am9       = {agg_max[7], agg_max};
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire [4:0] pna_lo    = {1'b0, as9[3:0]} + {1'b0, am9[3:0]};
+    /* verilator lint_on UNUSEDSIGNAL */
+    wire [4:0] pna_h0    = as9[8:4] + am9[8:4];
+    wire [4:0] pna_h1    = as9[8:4] + am9[8:4] + 5'd1;
+    wire [7:0] pna8      = {(pna_lo[4] ? pna_h1 : pna_h0), pna_lo[3:1]};
 
-        total10 = {{2{self_c[7]}}, self_c} + agg_s + {{2{bias[7]}}, bias};
-        if (total10 > 127)       clamped = 8'sd127;
-        else if (total10 < -128) clamped = -8'sd128;
-        else                     clamped = total10[7:0];
-        next_c = (relu_en && clamped[7]) ? 8'sd0 : clamped;
-    end
+    wire [7:0] agg_c = (agg_mode == 2'b00) ? agg_sum :
+                       (agg_mode == 2'b01) ? agg_mean :
+                       (agg_mode == 2'b10) ? agg_max :
+                                             pna8;
+
+    // 3. 3:2 CSA + 3+3+4 Prefix CSel for total10 = self_c + agg_c + bias
+    wire [9:0] a10 = {{2{self_c[7]}}, self_c};
+    wire [9:0] b10 = {{2{agg_c[7]}},  agg_c};
+    wire [9:0] c10 = {{2{bias[7]}},   bias};
+    wire [9:0] s1  = a10 ^ b10 ^ c10;
+    wire [9:0] k1  = {((a10[8:0] & b10[8:0]) | (a10[8:0] & c10[8:0]) | (b10[8:0] & c10[8:0])), 1'b0};
+
+    wire [3:0] t_lo = {1'b0, s1[2:0]} + {1'b0, k1[2:0]};
+    wire [3:0] t_m0 = {1'b0, s1[5:3]} + {1'b0, k1[5:3]};
+    wire [3:0] t_m1 = {1'b0, s1[5:3]} + {1'b0, k1[5:3]} + 4'd1;
+    wire [3:0] t_h0 = s1[9:6] + k1[9:6];
+    wire [3:0] t_h1 = s1[9:6] + k1[9:6] + 4'd1;
+    wire       t_c6 = t_lo[3] ? t_m1[3] : t_m0[3];
+    wire [9:0] tot  = {(t_c6 ? t_h1 : t_h0), (t_lo[3] ? t_m1[2:0] : t_m0[2:0]), t_lo[2:0]};
+
+    // 4. O(1) signed saturation + ReLU
+    wire       pos_ovf = ~tot[9] & (tot[8] | tot[7]);
+    wire       neg_ovf =  tot[9] & ~(tot[8] & tot[7]);
+    wire [7:0] clamped = pos_ovf ? 8'h7F : (neg_ovf ? 8'h80 : tot[7:0]);
+    wire signed [7:0] next_c = (relu_en & clamped[7]) ? 8'sd0 : $signed(clamped);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n)   h_next_q <= 8'sd0;
