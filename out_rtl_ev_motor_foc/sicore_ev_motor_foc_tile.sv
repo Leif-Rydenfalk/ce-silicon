@@ -1,8 +1,12 @@
-// Top-level SiCore-EvMotorFocTile (Clarke/Park + Dual-Axis PI + SVPWM + ISO-26262 Safety Bridge)
-module sicore_ev_motor_foc_tile (
+// Top-level SiCore-EvMotorFocTile (Clarke/Park + Dual-Axis PI + Inverse Park + SVPWM + Safety Bridge)
+// SIMULATION / FORMAL-VERIFICATION RTL ONLY. Not silicon, not a certified safety element.
+module sicore_ev_motor_foc_tile #(
+    parameter int DEADTIME_CLKS = 2
+) (
     input  logic              clk,
     input  logic              rst_n,
     input  logic              en,
+    input  logic              clear_fault,
     input  logic signed [7:0] ia, ib,
     input  logic        [2:0] oct,
     input  logic signed [7:0] id_ref, iq_ref,
@@ -18,6 +22,7 @@ module sicore_ev_motor_foc_tile (
     /* verilator lint_off UNUSEDSIGNAL */
     logic signed [7:0] int_d_q, int_q_q;
     /* verilator lint_on UNUSEDSIGNAL */
+    logic signed [7:0] v_alpha, v_beta;
 
     clarke_park_zeromul u_cp (
         .clk(clk), .rst_n(rst_n), .en(en),
@@ -29,9 +34,14 @@ module sicore_ev_motor_foc_tile (
         .id_in(id_q), .iq_in(iq_q), .id_ref(id_ref), .iq_ref(iq_ref), .reset_int(reset_int),
         .vd_q(vd_q), .vq_q(vq_q), .int_d_q(int_d_q), .int_q_q(int_q_q)
     );
-    svpwm_safety_bridge u_sv (
-        .clk(clk), .rst_n(rst_n), .en(en),
-        .v_alpha(vd_q), .v_beta(vq_q), .pwm_cnt(pwm_cnt),
+    // PI outputs are voltages in the rotating d/q frame; SVPWM needs the stationary alpha/beta frame.
+    inv_park_zeromul u_ip (
+        .d_in(vd_q), .q_in(vq_q), .oct(oct),
+        .alpha_o(v_alpha), .beta_o(v_beta)
+    );
+    svpwm_safety_bridge #(.DEADTIME_CLKS(DEADTIME_CLKS)) u_sv (
+        .clk(clk), .rst_n(rst_n), .en(en), .clear_fault(clear_fault),
+        .v_alpha(v_alpha), .v_beta(v_beta), .pwm_cnt(pwm_cnt),
         .ia(ia), .ib(ib), .i_max(i_max),
         .deadtime_blank(deadtime_blank), .desat_trip_n(desat_trip_n),
         .duty_a_q(duty_a_q), .duty_b_q(duty_b_q), .duty_c_q(duty_c_q),
