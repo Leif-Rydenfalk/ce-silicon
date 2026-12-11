@@ -1,3 +1,9 @@
+//! WARNING (2026-12): this Rust gate-level model still has the OLD, UNSAFE gate behaviour (gates held while `en=0`,
+//! fault not latched, no dead-time generator, no inverse Park). The corrected design is the SystemVerilog in
+//! `out_rtl_ev_motor_foc/`. The MOSFET counts below describe this Rust netlist (including a calibration SRAM that
+//! the SystemVerilog does not have), not that RTL; the SAT proof here covers only combinational trip / overlap logic
+//! on 12 free input bits. Nothing here is silicon or ISO 26262 assessed.
+//!
 //! `SiCore-EvMotorFocTile` — Zero-Multiplier EV / Humanoid / Drone 3-Phase PMSM Field-Oriented
 //! Control (FOC), Space-Vector PWM (SVPWM) & ISO-26262 ASIL-D Inverter Safety Firewall
 //! (`ClarkeParkZeroMul` + `FocPiCtrl2` + `SvpwmSafetyBridge`) & Live **30-Chiplet `875,000+`-MOSFET** Full-SoC!
@@ -490,300 +496,29 @@ pub fn run_ev_motor_foc_roofline() -> Vec<EvMotorFocRooflineRow> {
         .collect()
 }
 
-/// Export pure IEEE-1800 SystemVerilog for `SiCore-EvMotorFocTile` (`0` Verilator `-Wall` warnings, `0 DSP48E2`)!
+/// Export the SystemVerilog of `SiCore-EvMotorFocTile`.
+///
+/// The files in `out_rtl_ev_motor_foc/` are the single source: they are embedded at compile time, so running
+/// `ce-silicon ev-foc` cannot overwrite the safety fixes with an older copy. NOTE: the Rust gate-level model in this
+/// crate (`SiCoreEvMotorFocTile`, `ref_svpwm_safety`) still has the OLD behaviour (no fault latch, no dead-time
+/// generator, no inverse Park, gates held while `en=0`) and does not describe this SystemVerilog.
 pub fn export_ev_motor_foc_verilog() -> BTreeMap<String, String> {
-    let mut files = BTreeMap::new();
-
-    files.insert(
-        "clarke_park_zeromul.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier 3-Phase Balanced Clarke + 8-Octant Rotor Park Transform
-module clarke_park_zeromul (
-    input  logic              clk,
-    input  logic              rst_n,
-    input  logic              en,
-    input  logic signed [7:0] ia, ib,
-    input  logic        [2:0] oct,
-    output logic signed [7:0] i_alpha_q, i_beta_q,
-    output logic signed [7:0] id_q, iq_q
-);
-    function automatic logic signed [7:0] sat8(input logic signed [9:0] v);
-        begin
-            if (v > 10'sd127)       sat8 = 8'sd127;
-            else if (v < -10'sd128) sat8 = -8'sd128;
-            else                    sat8 = v[7:0];
-        end
-    endfunction
-
-    function automatic logic signed [7:0] sneg8(input logic signed [7:0] v);
-        begin
-            sneg8 = sat8(-$signed({{2{v[7]}}, v}));
-        end
-    endfunction
-
-    logic signed [9:0] sum_ab, ibeta10, sd, sq, d45_10, q45_10;
-    logic signed [7:0] ibeta_c, d0, q0, d1, q1, id_c, iq_c;
-
-    always_comb begin
-        sum_ab  = $signed({{2{ia[7]}}, ia}) + $signed({{1{ib[7]}}, ib, 1'b0});
-        ibeta10 = (sum_ab >>> 1) + (sum_ab >>> 4) + (sum_ab >>> 6);
-        ibeta_c = sat8(ibeta10);
-
-        sd     = $signed({{2{ia[7]}}, ia}) + $signed({{2{ibeta_c[7]}}, ibeta_c});
-        sq     = $signed({{2{ibeta_c[7]}}, ibeta_c}) - $signed({{2{ia[7]}}, ia});
-        d45_10 = (sd >>> 1) + (sd >>> 2) - (sd >>> 5);
-        q45_10 = (sq >>> 1) + (sq >>> 2) - (sq >>> 5);
-
-        d0 = oct[0] ? sat8(d45_10) : ia;
-        q0 = oct[0] ? sat8(q45_10) : ibeta_c;
-
-        d1 = oct[1] ? q0 : d0;
-        q1 = oct[1] ? sneg8(d0) : q0;
-
-        id_c = oct[2] ? sneg8(d1) : d1;
-        iq_c = oct[2] ? sneg8(q1) : q1;
-    end
-
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            i_alpha_q <= 8'sd0; i_beta_q <= 8'sd0;
-            id_q      <= 8'sd0; iq_q     <= 8'sd0;
-        end else if (en) begin
-            i_alpha_q <= ia;
-            i_beta_q  <= ibeta_c;
-            id_q      <= id_c;
-            iq_q      <= iq_c;
-        end
-    end
-endmodule
-"#
-        .into(),
-    );
-
-    files.insert(
-        "foc_pi_ctrl2.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier Dual-Axis Id/Iq Shift-Add PI Current Regulators
-module foc_pi_ctrl2 (
-    input  logic              clk,
-    input  logic              rst_n,
-    input  logic              en,
-    input  logic signed [7:0] id_in, iq_in, id_ref, iq_ref,
-    input  logic              reset_int,
-    output logic signed [7:0] vd_q, vq_q, int_d_q, int_q_q
-);
-    function automatic logic signed [7:0] sat8(input logic signed [9:0] v);
-        begin
-            if (v > 10'sd127)       sat8 = 8'sd127;
-            else if (v < -10'sd128) sat8 = -8'sd128;
-            else                    sat8 = v[7:0];
-        end
-    endfunction
-
-    logic signed [9:0] ed, eq, nd10, nq10, vd10, vq10;
-    logic signed [7:0] nd_c, nq_c;
-
-    always_comb begin
-        ed   = $signed({{2{id_ref[7]}}, id_ref}) - $signed({{2{id_in[7]}}, id_in});
-        eq   = $signed({{2{iq_ref[7]}}, iq_ref}) - $signed({{2{iq_in[7]}}, iq_in});
-        nd10 = $signed({{2{int_d_q[7]}}, int_d_q}) + (ed >>> 3);
-        nq10 = $signed({{2{int_q_q[7]}}, int_q_q}) + (eq >>> 3);
-        nd_c = reset_int ? 8'sd0 : sat8(nd10);
-        nq_c = reset_int ? 8'sd0 : sat8(nq10);
-        vd10 = ed + $signed({{2{nd_c[7]}}, nd_c});
-        vq10 = eq + $signed({{2{nq_c[7]}}, nq_c});
-    end
-
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            vd_q <= 8'sd0; vq_q <= 8'sd0;
-            int_d_q <= 8'sd0; int_q_q <= 8'sd0;
-        end else if (en) begin
-            int_d_q <= nd_c;
-            int_q_q <= nq_c;
-            vd_q    <= sat8(vd10);
-            vq_q    <= sat8(vq10);
-        end
-    end
-endmodule
-"#
-        .into(),
-    );
-
-    files.insert(
-        "svpwm_safety_bridge.sv".into(),
-        r#"// Pure-RTL Zero-Multiplier 3-Phase SVPWM Modulator + ISO-26262 Shoot-Through & Overcurrent Firewall
-module svpwm_safety_bridge (
-    input  logic              clk,
-    input  logic              rst_n,
-    input  logic              en,
-    input  logic signed [7:0] v_alpha, v_beta,
-    input  logic        [7:0] pwm_cnt,
-    input  logic signed [7:0] ia, ib,
-    input  logic        [7:0] i_max,
-    input  logic              deadtime_blank,
-    input  logic              desat_trip_n,
-    output logic        [7:0] duty_a_q, duty_b_q, duty_c_q,
-    output logic        [2:0] gate_hi_q, gate_lo_q,
-    output logic              fault_trip_q
-);
-    function automatic logic [7:0] sat_u8(input logic signed [9:0] v);
-        begin
-            if (v < 10'sd0)        sat_u8 = 8'd0;
-            else if (v > 10'sd255) sat_u8 = 8'd255;
-            else                   sat_u8 = v[7:0];
-        end
-    endfunction
-
-    logic signed [9:0] va, vb_in, vb_t, neg_ha, vb, vc, mn01, vmin, mx01, vmax, voff;
-    logic        [7:0] da_c, db_c, dc_c, abs_a, abs_b, abs_c;
-    logic signed [8:0] ic9;
-    logic        [8:0] ic_mag;
-    logic              trip_c, allow_c, ra, rb, rc;
-
-    always_comb begin
-        va     = $signed({{2{v_alpha[7]}}, v_alpha});
-        vb_in  = $signed({{2{v_beta[7]}}, v_beta});
-        vb_t   = (vb_in >>> 1) + (vb_in >>> 2) + (vb_in >>> 3);
-        neg_ha = -(va >>> 1);
-        vb     = neg_ha + vb_t;
-        vc     = neg_ha - vb_t;
-
-        mn01 = (va <= vb) ? va : vb;
-        vmin = (mn01 <= vc) ? mn01 : vc;
-        mx01 = (va >= vb) ? va : vb;
-        vmax = (mx01 >= vc) ? mx01 : vc;
-        voff = (vmin + vmax) >>> 1;
-
-        da_c = sat_u8(10'sd128 + (va - voff));
-        db_c = sat_u8(10'sd128 + (vb - voff));
-        dc_c = sat_u8(10'sd128 + (vc - voff));
-
-        abs_a  = ia[7] ? (-ia) : ia;
-        abs_b  = ib[7] ? (-ib) : ib;
-        ic9    = $signed({ia[7], ia}) + $signed({ib[7], ib});
-        ic_mag = ic9[8] ? (-ic9) : ic9;
-        abs_c  = ic_mag[8] ? 8'hFF : ic_mag[7:0];
-
-        trip_c  = (abs_a > i_max) || (abs_b > i_max) || (abs_c > i_max) || !desat_trip_n;
-        allow_c = !trip_c && !deadtime_blank;
-        ra      = (da_c > pwm_cnt);
-        rb      = (db_c > pwm_cnt);
-        rc      = (dc_c > pwm_cnt);
-    end
-
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            duty_a_q <= 8'd0; duty_b_q <= 8'd0; duty_c_q <= 8'd0;
-            gate_hi_q <= 3'd0; gate_lo_q <= 3'd0; fault_trip_q <= 1'b0;
-        end else if (en) begin
-            duty_a_q     <= da_c;
-            duty_b_q     <= db_c;
-            duty_c_q     <= dc_c;
-            gate_hi_q    <= allow_c ? {rc, rb, ra} : 3'd0;
-            gate_lo_q    <= allow_c ? {~rc, ~rb, ~ra} : 3'd0;
-            fault_trip_q <= trip_c;
-        end
-    end
-endmodule
-"#
-        .into(),
-    );
-
-    files.insert(
-        "sicore_ev_motor_foc_tile.sv".into(),
-        r#"// Top-level SiCore-EvMotorFocTile (Clarke/Park + Dual-Axis PI + SVPWM + ISO-26262 Safety Bridge)
-module sicore_ev_motor_foc_tile (
-    input  logic              clk,
-    input  logic              rst_n,
-    input  logic              en,
-    input  logic signed [7:0] ia, ib,
-    input  logic        [2:0] oct,
-    input  logic signed [7:0] id_ref, iq_ref,
-    input  logic              reset_int,
-    input  logic        [7:0] pwm_cnt, i_max,
-    input  logic              deadtime_blank, desat_trip_n,
-    output logic signed [7:0] i_alpha_q, i_beta_q, id_q, iq_q,
-    output logic signed [7:0] vd_q, vq_q,
-    output logic        [7:0] duty_a_q, duty_b_q, duty_c_q,
-    output logic        [2:0] gate_hi_q, gate_lo_q,
-    output logic              fault_trip_q
-);
-    /* verilator lint_off UNUSEDSIGNAL */
-    logic signed [7:0] int_d_q, int_q_q;
-    /* verilator lint_on UNUSEDSIGNAL */
-
-    clarke_park_zeromul u_cp (
-        .clk(clk), .rst_n(rst_n), .en(en),
-        .ia(ia), .ib(ib), .oct(oct),
-        .i_alpha_q(i_alpha_q), .i_beta_q(i_beta_q), .id_q(id_q), .iq_q(iq_q)
-    );
-    foc_pi_ctrl2 u_pi (
-        .clk(clk), .rst_n(rst_n), .en(en),
-        .id_in(id_q), .iq_in(iq_q), .id_ref(id_ref), .iq_ref(iq_ref), .reset_int(reset_int),
-        .vd_q(vd_q), .vq_q(vq_q), .int_d_q(int_d_q), .int_q_q(int_q_q)
-    );
-    svpwm_safety_bridge u_sv (
-        .clk(clk), .rst_n(rst_n), .en(en),
-        .v_alpha(vd_q), .v_beta(vq_q), .pwm_cnt(pwm_cnt),
-        .ia(ia), .ib(ib), .i_max(i_max),
-        .deadtime_blank(deadtime_blank), .desat_trip_n(desat_trip_n),
-        .duty_a_q(duty_a_q), .duty_b_q(duty_b_q), .duty_c_q(duty_c_q),
-        .gate_hi_q(gate_hi_q), .gate_lo_q(gate_lo_q), .fault_trip_q(fault_trip_q)
-    );
-endmodule
-"#
-        .into(),
-    );
-
-    files.insert(
-        "tb_ev_motor_foc.sv".into(),
-        r#"// Self-checking testbench for SiCore-EvMotorFocTile
-module tb_ev_motor_foc;
-    logic              clk, rst_n, en, reset_int, deadtime_blank, desat_trip_n, fault_trip_q;
-    logic signed [7:0] ia, ib, id_ref, iq_ref, i_alpha_q, i_beta_q, id_q, iq_q, vd_q, vq_q;
-    logic        [2:0] oct, gate_hi_q, gate_lo_q;
-    logic        [7:0] pwm_cnt, i_max, duty_a_q, duty_b_q, duty_c_q;
-
-    sicore_ev_motor_foc_tile dut (.*);
-    initial clk = 1'b0;
-    always #5 clk = ~clk;
-
-    initial begin
-        rst_n = 0; en = 0; reset_int = 1;
-        ia = 8'sd40; ib = 8'sd20; oct = 3'd1;
-        id_ref = 8'sd0; iq_ref = 8'sd60;
-        pwm_cnt = 8'd128; i_max = 8'd90;
-        deadtime_blank = 1'b0; desat_trip_n = 1'b1;
-        @(posedge clk); #1; rst_n = 1; en = 1;
-        @(posedge clk); #1;
-        if (i_alpha_q !== 8'sd40 || i_beta_q !== 8'sd46 || id_q !== 8'sd62 || iq_q !== 8'sd4) begin
-            $display("FAIL C1: ia=%0d ib=%0d id=%0d iq=%0d", i_alpha_q, i_beta_q, id_q, iq_q); $fatal(1);
-        end
-        reset_int = 0;
-        @(posedge clk); #1;
-        if (vd_q !== -8'sd70 || vq_q !== 8'sd63) begin
-            $display("FAIL C2: vd=%0d vq=%0d", vd_q, vq_q); $fatal(1);
-        end
-        @(posedge clk); #1;
-        if (duty_a_q !== 8'd49 || duty_b_q !== 8'd207 || duty_c_q !== 8'd101 ||
-            gate_hi_q !== 3'b010 || gate_lo_q !== 3'b101 || fault_trip_q !== 1'b0) begin
-            $display("FAIL C3: d=%0d,%0d,%0d hi=%b lo=%b tr=%b",
-                     duty_a_q, duty_b_q, duty_c_q, gate_hi_q, gate_lo_q, fault_trip_q);
-            $fatal(1);
-        end
-        ia = 8'sd60; ib = 8'sd50; // |ic| = 110 > i_max=90 -> ISO-26262 TRIP!
-        @(posedge clk); #1;
-        if (fault_trip_q !== 1'b1 || gate_hi_q !== 3'b000 || gate_lo_q !== 3'b000) begin
-            $display("FAIL C4: tr=%b hi=%b lo=%b", fault_trip_q, gate_hi_q, gate_lo_q); $fatal(1);
-        end
-        $display("PASS: SiCore-EvMotorFocTile (Clarke/Park + PI + SVPWM[49,207,101] + ISO-26262 Overcurrent Trip PASS)!");
-        $finish;
-    end
-endmodule
-"#
-        .into(),
-    );
-
-    files
+    macro_rules! rtl {
+        ($($name:literal),+) => {
+            [$(($name, include_str!(concat!("../../../out_rtl_ev_motor_foc/", $name)))),+]
+        };
+    }
+    rtl!(
+        "clarke_park_zeromul.sv",
+        "foc_pi_ctrl2.sv",
+        "inv_park_zeromul.sv",
+        "svpwm_safety_bridge.sv",
+        "sicore_ev_motor_foc_tile.sv",
+        "tb_ev_motor_foc.sv"
+    )
+    .into_iter()
+    .map(|(name, src)| (name.to_string(), src.to_string()))
+    .collect()
 }
 
 #[cfg(test)]
