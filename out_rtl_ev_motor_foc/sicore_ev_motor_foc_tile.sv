@@ -31,7 +31,7 @@ module sicore_ev_motor_foc_tile #(
     );
     foc_pi_ctrl2 u_pi (
         .clk(clk), .rst_n(rst_n), .en(en),
-        .id_in(id_q), .iq_in(iq_q), .id_ref(id_ref), .iq_ref(iq_ref), .reset_int(reset_int),
+        .id_in(id_q), .iq_in(iq_q), .id_ref(id_ref), .iq_ref(iq_ref), .reset_int(reset_int | fault_trip_q),   // anti-windup: hold the integrators at 0 while a fault is latched
         .vd_q(vd_q), .vq_q(vq_q), .int_d_q(int_d_q), .int_q_q(int_q_q)
     );
     // PI outputs are voltages in the rotating d/q frame; SVPWM needs the stationary alpha/beta frame.
