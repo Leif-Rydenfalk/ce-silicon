@@ -1387,32 +1387,34 @@ ce-silicon tapeout --arch sat-gnss --out out_tapeout/sat_gnss_costas_viterbi4_13
 
 ---
 
-### 45. `SiCore-EvMotorFocTile`: Zero-Multiplier 3-Phase PMSM Field-Oriented Control (`ClarkeParkZeroMul` + `FocPiCtrl2` + ISO-26262 `SvpwmSafetyBridge`) & Live **30-Chiplet `870,878`-MOSFET** Full-SoC (`885 MHz` SS N3E, `0 DSP48E2`, `0` Shoot-Through + `16/16` Fault Trip PASS, 43-Arch WASM!)
-Built in [l5_ev_motor_foc.rs](crates/silicon-std/src/l5_ev_motor_foc.rs), [arch_ev_motor_foc.rs](crates/silicon-cpu/src/arch_ev_motor_foc.rs), [ml_reality_bench.rs](crates/silicon-llm/src/ml_reality_bench.rs), [ce-silicon-rt/src/lib.rs](crates/ce-silicon-rt/src/lib.rs), [silicon-wasm/src/lib.rs](crates/silicon-wasm/src/lib.rs), and [out_rtl_ev_motor_foc/](out_rtl_ev_motor_foc/sicore_ev_motor_foc_tile.sv):
-- **Hardware EV / Humanoid / Drone 3-Phase PMSM FOC & ASIL-D Inverter Safety Engine in Pure Static CMOS (`21,858` MOSFETs: `10,929` PMOS + `10,929` NMOS, `3,294` compiled ops, depth `155` stages — `0` Multipliers, `0` Dividers, `0` FPUs, `0` trig LUT ROMs)**:
-  - **Stage 0 (`ClarkeParkZeroMul`)**: 1-cycle zero-multiplier 3-phase Clarke (`1/√3 ≈ 37/64 = 1/2 + 1/16 + 1/64`) + factored 8-octant rotor Park transform (`1/√2 ≈ 23/32 = 1/2 + 1/4 - 1/32`).
-  - **Stage 1 (`FocPiCtrl2`)**: 1-cycle dual-axis Direct/Quadrature (`Id/Iq`) shift-add PI current regulators (`Kp = 1`, `Ki = 1/8`) with hardware anti-windup clamping (`[-128, +127]`).
-  - **Stage 2 (`SvpwmSafetyBridge`) + Tier-1 SoIC-X Calibration SRAM**: 1-cycle zero-multiplier 3-phase Inverse Clarke + Min-Max Zero-Sequence SVPWM (`+15.47%` DC-bus boost!) + **Formally SAT-Proven ISO-26262 ASIL-D Inverter Shoot-Through, Deadtime & 3-Phase Overcurrent/Desat Safety Interlock**, stacked `< 15 µm` below Tier-1 Calibration SRAM.
-- **Live **30-Chiplet** `870,878`-MOSFET Complete Full-SoC (`870,878` Real Static CMOS MOSFETs, `0` Hardware Multipliers)**:
-  - Reaches **30 live zero-multiplier chiplets** chained end-to-end (`EvMotorFoc (21,858T) + 29-Chiplet SoC (849,020T) = 870,878 MOSFETs`): `DQ=(62,4) | Vdq=(-70,63) | SVPWM=[49,207,101] | Gates=(0b010,0b101) | OC_Trip=true` (**`100% BIT-EXACT PASS`** in `493.9–870.5 ms`, `#![no_std]` runtime parity `100% BIT-EXACT`).
-- **Gate 2 Real-Physics 256-Tick 3-Phase PMSM Closed-Loop FOC & ISO-26262 Fault-Trip Benchmark (`run_ev_motor_foc_benchmark`)**:
-  - 3-phase PMSM RL stator dynamics regulating `Id → 0` (MTPA) and `Iq → 60` while injecting `16` SiC overcurrent & desat hardware faults: **`|Id_err| = 6.43` | `|Iq_err| = 1.61` (`97.3%` torque accuracy!) | `Faults = 16/16 (100.0%) Blocked` | `ShootThrough = 0` → `Gate=[PASS]`**!
-- **All-Gates Physical Sign-Off, Formal SAT ISO-26262 Safety Proof & EV/Humanoid FOC Roofline**:
-  - **TSMC N3E (2T `4×4` SoIC-X)**: `0.00167 mm²`, `AvgWire 25.5 µm`, **`TT 1,240.0 MHz` / `SS 885.1 MHz`**, `IR-drop 7.13 mV < 5%`, `ERC=[PASS]`, `PVT=[PASS]`, `DRC=[PASS]`.
-  - **SkyWater 130nm (1T Planar)**: `0.22044 mm²`, **`TT 105.3 MHz` / `SS 75.8 MHz`**, `DRC=[PASS]`.
-  - **Zero-Dep Formal SAT ISO-26262 ASIL-D Inverter Safety Proof (`SvpwmSafetyBridge`, all `4,096` symbolic fault & carrier states)**: **UNSAT / PROVEN EXACT** (Zero Shoot-Through `(gate_hi[k] & gate_lo[k]) == 0` across all 3 phases + Mandatory Overcurrent/Desat/Deadtime All-Gates-OFF, `4,128` vars, `6,125` clauses, `433` decisions, `173.9 ms`) + Phase-B Shoot-Through Mutant caught (**SAT**, `22` decisions).
-  - **128-Way `u128` SIMD Farm (`1,024` parallel tiles)**: **`8.36–10.31 MHz` aggregate = `182.6–225.4 billion` transistor-evals/sec**.
-  - **Honest EV / Humanoid / Drone Motor FOC Roofline (`0` Physics Violations)**: `Edge30 Micro-Drone Quad-BLDC 100 kHz ESC` (`4` axes, `0.08 W`); `4-Die 100W Humanoid 48-DOF Actuator Hub` (`200 kHz`, `0.96 W`); `16-Die 400W 800V SiC Quad-Motor EV Inverter` (`250 kHz`, `64` axes, `1.80 W`).
-- **Independent External EDA + Real Analog `ngspice` BSIM4 Sign-Off (`out_rtl_ev_motor_foc/`)**:
-  - **Verilator `5.054 --lint-only -Wall`**: **0 warnings, 0 errors**; **Verilator C++** (`-Wall` 0 warnings) & **Icarus `13.0`**: **PASS** (`Clarke/Park + PI + SVPWM[49,207,101] + ISO-26262 Overcurrent Trip PASS`).
-  - **Yosys `0.71` Xilinx `xcup`**: **`0 DSP48E2`**, `445 LUTs / 83 CARRY / 95 FF`; **Yosys `0.71` Sky130 Liberty**: **`11,337.12 µm²`** (`20.97%` seq); **`ngspice-47` 130nm BSIM4**: **PASS** (`I_vdd=0.477 mA`, `t_period=150.46 ps`).
-- **13-Layer Sky130A 6-Family DRC Physical Tapeout (`ce-silicon tapeout --arch ev-foc`)**: [ev_motor_foc_svpwm_safe_130nm.gds](out_tapeout/ev_motor_foc_svpwm_safe_130nm.gds) — `9,418` MOSFETs → `1,391` std cells (`37` rows), `2.75086 mm²`, `804/804` LVS PASS, `23,410` polygons / `13` layers, **`0/0/0/0/0/0` DRC PASS**, `1.50 MB` valid GDSII 6.0; exported 5 synthesizable IEEE-1800 SV files + 130nm BSIM4 ngspice deck to [out_rtl_ev_motor_foc/](out_rtl_ev_motor_foc/sicore_ev_motor_foc_tile.sv).
-- **Live 43-Architecture Zero-Dep WASM Workbench (`visualizer/silicon_wasm.wasm`, `1.50 MB`)**: `SiCoreEvMotorFocTile` (`arch 42`) verified live in Node.js WebAssembly (`erc_pass=true`, `drc.passed=true`, `21,858` MOSFETs, `2` tiers); **163/163** workspace release unit tests passing.
+### 45. `SiCore-EvMotorFocTile`: Zero-Multiplier 3-Phase PMSM Field-Oriented Control (RTL, simulation and formal checks only)
+**This is a simulation result, not silicon.** Nothing here has been fabricated, timed on a real process, or assessed against ISO 26262 / ASIL.
+
+SystemVerilog in [out_rtl_ev_motor_foc/](out_rtl_ev_motor_foc/sicore_ev_motor_foc_tile.sv): Clarke + 8-octant Park (`clarke_park_zeromul.sv`, `1/√3 ≈ 37/64`, `1/√2 ≈ 23/32`), dual-axis PI (`foc_pi_ctrl2.sv`, `Kp=1`, `Ki=1/8`, integrators held at 0 while a fault is latched), 8-octant inverse Park (`inv_park_zeromul.sv`), min-max SVPWM and gate safety bridge (`svpwm_safety_bridge.sv`). The rotor angle resolution is 45 degrees, too coarse for a real motor.
+
+**Gate safety behaviour** (the first version failed review: gates stayed on with `en=0` during a fault, the fault was not latched, there was no inverse Park and no dead-time generator):
+- Gates are switched off combinationally when `en=0`, `rst_n=0`, `deadtime_blank=1`, overcurrent, `desat_trip_n=0`, or a latched fault.
+- A fault stays latched until `clear_fault` while `en=0` and the fault condition is gone (reset also clears it).
+- Each phase has at least `DEADTIME_CLKS` (default 2) clocks with both switches off between high and low, also across disable and re-enable.
+
+**What was checked** (Yosys 0.23, Icarus 11, Verilator 5.006 `--lint-only -Wall` with no messages; commands in [verif/](out_rtl_ev_motor_foc/verif/)):
+- Formal, temporal induction (`verif/formal.sh`): the gate-off conditions, no hi/lo overlap, the latch/clear rules and the minimum dead time. Proven for the bridge with `DEADTIME_CLKS` = 1, 2, 3, 16 and for the whole tile with 2. The model is cycle-based: inputs are assumed synchronous to `clk`.
+- Simulation: `tb_ev_motor_foc.sv`; 3 x 100,000 random cycles compared bit-exactly with an independent Python model (`verif/tb_cosim.sv`, `check_cosim.py`); all 524,288 inverse Park inputs compared with that model and with floating point (largest error 2.98 LSB, from the 23/32 constant).
+- Not checked: timing, glitches on the combinational gate path, metastability of the asynchronous fault inputs, reset release timing, gate-level netlist equivalence, any analog behaviour, closed-loop motor behaviour of this RTL.
+
+**Size.** Yosys 0.23 `synth -flatten; abc -g NAND,NOR` of this RTL: 107 flip-flops, 1,626 NAND2, 1,811 NOR2, 707 inverters. At 4T per NAND2/NOR2, 2T per inverter and an assumed ~30T per flip-flop that is **about 18,000 transistors (an estimate, no cell library, no layout)**.
+
+**Numbers in earlier text and in commit `fb7191a` that do not describe this RTL:**
+- `21,858` MOSFETs is the count of a separate Rust gate-level netlist that also contains a calibration SRAM that is not in the SystemVerilog. `870,878` is that number added to the sum for 29 other tiles; no such combined chip exists.
+- `11,337.12 µm²` (Sky130), `0.22044 mm²` and `2.75086 mm²` (GDS, `9,418` MOSFETs) are three different areas for different netlists. None was reproduced here (no Sky130 library available) and none is the area of this RTL.
+- The "ISO-26262 ASIL-D SAT proof" covered shoot-through and trip in the combinational logic of the Rust model, with 12 free input bits and the other inputs fixed. It did not cover disable, latching or dead time. The ngspice deck is a 5-stage ring oscillator, not this tile.
+- Fmax, power, roofline and torque-accuracy figures came from the Rust model of the old design and are not evidence about this RTL.
+
+The Rust model (`l5_ev_motor_foc.rs`, `arch_ev_motor_foc.rs`), the `ev-foc` CLI report, the WASM workbench and the GDS file still reflect the **old, unsafe** behaviour. Only the SystemVerilog export was changed (it now copies the files above). Improvement ideas: [docs/EV-MOTOR-FOC-IMPROVEMENT-IDEAS.md](docs/EV-MOTOR-FOC-IMPROVEMENT-IDEAS.md).
 
 ```bash
-# Run SiCore-EvMotorFocTile sign-off, live 30-chiplet 870K-MOSFET SoC, SAT ISO-26262 proof & PMSM FOC bench
-ce-silicon ev-foc --steps 256 --out out_rtl_ev_motor_foc
-
-# Physical 13-layer Sky130A GDSII tapeout of SvpwmSafetyBridge
-ce-silicon tapeout --arch ev-foc --out out_tapeout/ev_motor_foc_svpwm_safe_130nm.gds
+S=$(mktemp -d)                                           # scratch folder for logs
+out_rtl_ev_motor_foc/verif/formal.sh "$S" 2              # bridge proof
+TOP=tile out_rtl_ev_motor_foc/verif/formal.sh "$S" 2     # whole-tile proof
+out_rtl_ev_motor_foc/verif/run_mutants.sh "$S"           # every injected bug must be caught
 ```
